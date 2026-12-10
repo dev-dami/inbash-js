@@ -34,7 +34,6 @@ export interface ExecResult {
 export type ExecOptions = Omit<ExecSpec, "command"> & {
   /** Default true. false creates the controller `idle`; call `start()`. */
   readonly start?: boolean;
-  readonly parent?: ControllerId;
 };
 
 export interface Process extends Controller<"process">, PromiseLike<ExecResult> {

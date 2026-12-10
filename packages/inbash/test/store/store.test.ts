@@ -177,13 +177,21 @@ describe("store fixes (S-fix)", () => {
     expect(sent?.type === "op.dispatched" && sent.data.envelope.op).toMatchObject({ op: "store.set", ifRev: 0 });
   });
 
+  it("R2 delete event carries the db rev and ns", async () => {
+    const store = h.runtime.store("flights");
+    await store.set("a", 1);
+    await store.set("a", 2);
+    expect(await store.delete("a")).toBe(true);
+    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { ns: "flights", key: "a", op: "delete", rev: 2 } });
+  });
+
   it("R2 sweeps an unopened namespace without opening a handle", async () => {
     await h.db.kvSet("hotels", "k", 1, { ttl: 1 });
     h.clock.now += 1_000;
     expect(await h.runtime.sweep()).toBe(1);
     expect(h.runtime.store.list()).toEqual([]);
     expect(h.state.get("store:hotels")).toBeUndefined();
-    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { key: "k", op: "expire", rev: 1 } });
+    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { ns: "hotels", key: "k", op: "expire", rev: 1 } });
   });
 
   it("R2 sweeps a closed namespace without reopening it", async () => {
@@ -208,7 +216,7 @@ describe("store fixes (S-fix)", () => {
     await second.set("a", 2);
     const kvGet = vi.spyOn(h.db, "kvGet");
     await h.db.kvSet("flights", "a", 3);
-    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "set", rev: 3 } }]);
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { ns: "flights", key: "a", op: "set", rev: 3 } }]);
     await flush();
     expect(seen).toEqual([]);
     expect(kvGet).toHaveBeenCalledTimes(1); // the open handle only, not the closed one
@@ -229,13 +237,13 @@ describe("store fixes (S-fix)", () => {
     const seen: unknown[] = [];
     store.watch("a", (e) => seen.push(e?.value));
     await h.db.kvSet("flights", "a", 9);
-    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "set", rev: 2 } }]);
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { ns: "flights", key: "a", op: "set", rev: 2 } }]);
     expect(store.peek("a")).toBeUndefined(); // invalidated at once
     await flush();
     expect(store.peek("a")).toMatchObject({ value: 9, rev: 2 });
     expect(seen).toEqual([9]);
     await h.db.kvDelete("flights", "a");
-    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "delete", rev: 2 } }]);
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { ns: "flights", key: "a", op: "delete", rev: 2 } }]);
     await flush();
     expect(store.peek("a")).toBeUndefined();
     expect(seen).toEqual([9, undefined]);

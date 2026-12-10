@@ -19,13 +19,13 @@ export class TestStore extends ControllerMachine<"store"> {
 
   write(key: string): void {
     const keys = this.inspect().detail.keys + 1;
-    const event: PendingEvent = { type: "store.written", data: { key, op: "set", rev: keys } };
+    const event: PendingEvent = { type: "store.written", data: { ns: this.inspect().detail.namespace, key, op: "set", rev: keys } };
     this.update({ detail: { ...this.inspect().detail, keys } }, [event]);
   }
 
   /** Emit an event without changing the snapshot. */
   note(key: string): void {
-    this.update({}, [{ type: "store.written", data: { key, op: "delete", rev: 0 } }]);
+    this.update({}, [{ type: "store.written", data: { ns: this.inspect().detail.namespace, key, op: "delete", rev: 0 } }]);
   }
 
   /** Emit a store.opened event without changing the snapshot. */
