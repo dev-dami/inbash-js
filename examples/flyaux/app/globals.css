@@ -213,7 +213,8 @@ code {
   grid-template-columns: 240px minmax(0, 1fr) 400px;
   max-width: 1600px;
   margin: 0 auto;
-  align-items: start;
+  /* stretch: the rail rule and the device paper run the full results height */
+  align-items: stretch;
 }
 
 /* ---------- rail ---------- */
@@ -620,6 +621,8 @@ legend {
     display: none;
   }
   .opt {
+    /* contains the hidden absolute input; without it the inputs widen the page */
+    position: relative;
     flex: none;
     display: inline-flex;
     min-height: 36px;
@@ -668,6 +671,11 @@ legend {
   }
   .f-times {
     grid-area: times;
+  }
+  .f-price .tag {
+    display: block;
+    width: fit-content;
+    margin: 4px 0 0 auto;
   }
   .f-price {
     grid-area: price;

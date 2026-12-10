@@ -13,6 +13,10 @@ const config: NextConfig = {
     resolveAlias: {
       inbash: "../../packages/inbash/src/index.ts",
       "@inbash/react": "../../packages/react/src/index.ts",
+      // F0 never boots a machine; see lib/stubs/runtime-deps.ts. B2 removes these.
+      v86: "./lib/stubs/runtime-deps.ts",
+      "v86/build/v86.wasm": "./lib/stubs/runtime-deps.ts",
+      "@sqlite.org/sqlite-wasm": "./lib/stubs/runtime-deps.ts",
     },
   },
 };
