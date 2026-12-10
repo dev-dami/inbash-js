@@ -1,105 +1,52 @@
 #!/bin/sh
-# inbash: in-guest CLI. Each call becomes an RPC frame to the host (on the bulk
-# channel /dev/hvc0); the host turns it into an Op (policy, event stream) and answers with RES.
+# inbash: in-guest CLI. Each call is one INB2 RPCQ frame to the host on virtio-console
+# port 1 (/dev/hvc1); the host maps argv to an Op (policy, event stream) and answers
+# with an RPCR frame that inbashd's port-1 reader drops into $R/<pid>.res.
 #   inbash store get <ns> <key>
 #   inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string
 #   inbash store delete <ns> <key>
 #   inbash store list <ns> [prefix]
 #   inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
-# Requests and replies are limited to 8 MiB of JSON. Values travel in files, not
-# argv (one argv string is capped at 128 KiB).
+# Requests and replies are limited to 8 MiB. Raw bytes, no base64, no jq: the host
+# validates argv and formats the output (exit 0 stdout, 1 op error, 2 usage).
+# Request payload: NUL-terminated INBASH_PROC, argc, argv..., then the store set value.
 D=/tmp/inbash
-F=$D/out.fifo
 R=$D/rpc
-H=/dev/hvc0
+B=/dev/hvc1
 MAX=8388608
-PFX="$(printf '\036')INB1"
 
-usage() { sed -n '4,8p' "$0" | sed 's/^#  */usage: /' >&2; exit 2; }
 die() { echo "inbash: $*" >&2; exit 2; }
-[ -p "$F" ] || die "agent not running"
-T=$(mktemp -d) || die "no temp dir"
-trap 'rm -rf "$T"' EXIT
+[ -p "$D/out.fifo" ] && [ -c "$B" ] || die "agent not running"
+q=$R/$$.q
+w=$R/$$.w
+trap 'rm -f "$q" "$w" "$R/$$.res" "$R/$$.part"' EXIT
 
-# $1 = file with the request JSON (without "from"); the reply JSON lands in $T/res.
-# Request frame on the bulk channel: "<PFX> RPC <n> <len>\n" then <len> bytes,
-# under bulk.lock so frames from concurrent writers never interleave.
-call() {
-  jq -c --arg from "${INBASH_PROC:-}" '. + {from: (if $from == "" then null else $from end)}' "$1" > "$T/req" || die "bad request"
-  size=$(stat -c %s "$T/req")
-  [ "$size" -gt $MAX ] && die "request too large ($size > $MAX bytes)"
-  n=$$
-  rm -f "$R/$n.res" "$R/$n.part"
-  { flock 6; echo "$PFX RPC $n $size"; dd if="$T/req" bs=65536 2>/dev/null; } >"$H" 6>"$D/bulk.lock" || die "cannot write $H"
-  # Give up after ~30 s without progress (a long reply grows $n.part chunk by chunk).
-  i=0; last=-1
-  while [ ! -e "$R/$n.res" ]; do
-    sleep 0.05; i=$((i + 1))
-    if [ $i -ge 600 ]; then
-      s=$(stat -c %s "$R/$n.part" 2>/dev/null || echo -1)
-      [ "$s" = "$last" ] && die "timeout waiting for host"
-      last=$s; i=0
-    fi
-  done
-  base64 -d < "$R/$n.res" > "$T/res"
-  rm -f "$R/$n.res"
-}
-
-# jq -n args -> request file -> call
-req() { jq -cn "$@" > "$T/q" || die "bad request"; call "$T/q"; }
-
-# $1 = how to print a value (value|none|body)
-finish() {
-  if [ "$(jq -r '.ok' "$T/res")" = true ]; then
-    case $1 in
-      value) jq -r '.value | if type == "string" then . else tojson end' "$T/res" ;;
-      body) jq -j '.value | if type == "object" and has("body") then .body else tojson end' "$T/res" ;;
-    esac
-    exit 0
+# store set: the value (arg, else stdin) leaves argv and becomes the body.
+if [ "$1" = store ] && [ "$2" = set ] && [ $# -ge 4 ]; then
+  ns=$3 key=$4
+  shift 4
+  if [ $# -gt 0 ] && [ "$1" != --ttl ]; then
+    v=$1
+    shift
+    set -- store set "$ns" "$key" "$@"
+    { printf '%s\0' "${INBASH_PROC:-}" $# "$@"; printf '%s' "$v"; } > "$q"
+  else
+    set -- store set "$ns" "$key" "$@"
+    { printf '%s\0' "${INBASH_PROC:-}" $# "$@"; cat; } > "$q"
   fi
-  jq -r '"inbash: \(.code): \(.message)"' "$T/res" >&2
-  exit 1
-}
+else
+  printf '%s\0' "${INBASH_PROC:-}" $# "$@" > "$q"
+fi || die "cannot write $q"
+size=$(stat -c %s "$q")
+[ "$size" -gt $MAX ] && die "request too large ($size > $MAX bytes)"
 
-cmd=$1; shift 2>/dev/null
-case $cmd in
-  store)
-    sub=$1; shift 2>/dev/null
-    case $sub in
-      get) [ $# -eq 2 ] || usage
-        req --arg ns "$1" --arg key "$2" '{call:"store.get",ns:$ns,key:$key}'; finish value ;;
-      delete) [ $# -eq 2 ] || usage
-        req --arg ns "$1" --arg key "$2" '{call:"store.delete",ns:$ns,key:$key}'; finish none ;;
-      list) [ $# -ge 1 ] && [ $# -le 2 ] || usage
-        req --arg ns "$1" --arg p "${2-}" --argjson hp $# '{call:"store.list",ns:$ns} + (if $hp == 2 then {prefix:$p} else {} end)'; finish value ;;
-      set) [ $# -ge 2 ] || usage
-        ns=$1; key=$2; shift 2; ttl=
-        if [ $# -gt 0 ] && [ "$1" != --ttl ]; then printf '%s' "$1" > "$T/val"; shift; else cat > "$T/val"; fi
-        [ "${1-}" = --ttl ] && { ttl=${2-}; case $ttl in ''|*[!0-9]*) usage;; esac; }
-        size=$(stat -c %s "$T/val")
-        [ "$size" -gt $MAX ] && die "value too large ($size > $MAX bytes)"
-        # One JSON value -> as is; anything else -> a string without trailing newlines.
-        if jq -c . "$T/val" > "$T/v" 2>/dev/null && [ "$(wc -l < "$T/v")" -eq 1 ]; then :; else
-          jq -Rs 'sub("\n+$"; "")' "$T/val" > "$T/v" || die "bad value"
-        fi
-        req --arg ns "$ns" --arg key "$key" --slurpfile v "$T/v" --arg ttl "$ttl" \
-          '{call:"store.set",ns:$ns,key:$key,value:$v[0]} + (if $ttl == "" then {} else {ttl:($ttl|tonumber)} end)'
-        finish none ;;
-      *) usage ;;
-    esac ;;
-  fetch)
-    method=GET; hb=; headers='[]'; : > "$T/body"
-    while [ $# -gt 1 ]; do
-      case $1 in
-        -X) method=$2; shift 2 ;;
-        -H) headers=$(printf '%s' "$headers" | jq -c --arg h "$2" '. + [[($h | sub(":.*$"; "")), ($h | sub("^[^:]*: ?"; ""))]]'); shift 2 ;;
-        -d) printf '%s' "$2" > "$T/body"; hb=1; shift 2 ;;
-        *) break ;;
-      esac
-    done
-    [ $# -eq 1 ] || usage
-    req --arg url "$1" --arg m "$method" --argjson h "$headers" --rawfile b "$T/body" --arg hb "$hb" \
-      '{call:"net.fetch",url:$url,method:$m,headers:$h} + (if $hb == "1" then {body:$b} else {} end)'
-    finish body ;;
-  *) usage ;;
-esac
+rm -f "$R/$$.res" "$w"
+mkfifo "$w" || die "cannot create $w"
+exec 9<>"$w"
+# rpc.lock keeps a header and its payload contiguous on hvc1.
+{ flock 6; printf 'INB2 %s %10s %10s\n' RPCQ $$ "$size"; dd if="$q" bs=65536 2>/dev/null; } >"$B" 6>"$D/rpc.lock" || die "cannot write $B"
+read -t 120 -r _ <&9 || die "timeout waiting for host"
+exec 3<"$R/$$.res" || die "no reply"
+read -r st <&3
+case $st in 0) cat <&3 ;; [12]) cat <&3 >&2 ;; *) die "bad reply" ;; esac
+exit "$st"
