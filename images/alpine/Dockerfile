@@ -43,7 +43,15 @@ COPY inbash /usr/bin/inbash
 COPY --from=kernel /mods/lib/modules /lib/modules
 RUN chmod 755 /usr/sbin/inbashd /usr/bin/inbash && \
     echo localhost > /etc/hostname && \
-    passwd -d root && ln -s /sbin/init /init && \
+    ln -s /sbin/init /init && \
+    sed -i 's/^root:[^:]*:/root:!:/' /etc/shadow && grep -q '^root:!:' /etc/shadow && \
+    for i in $(seq 1 16); do \
+      addgroup -g $((10000 + i)) inb$i && adduser -D -H -h /tmp -s /bin/sh -u $((10000 + i)) -G inb$i inb$i; done && \
+    find / -xdev -perm -4000 -type f -exec chmod u-s {} + && \
+    find / -xdev -perm -2000 -type f -exec chmod g-s {} + && \
+    test -z "$(find / -xdev -perm /6000 -type f)" && \
+    ww=$(find / -xdev \( -perm -0002 -type f \) -o \( -perm -0002 -type d ! -perm -1000 \)) && \
+    { [ -z "$ww" ] || { echo "world-writable (non-sticky): $ww" >&2; false; }; } && \
     busybox --list | grep -qx setsid && busybox --list | grep -qx stat && \
     busybox --list | grep -qx base64 && echo | base64 -w0 >/dev/null
 

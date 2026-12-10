@@ -78,7 +78,7 @@ export const V86_CAPS: Capabilities = {
   signals: true,
   snapshots: true,
   posix: true,
-  users: false,
+  users: true,
   networking: ["gateway", "fetch", "wisp"],
   bulk: false,
 };
