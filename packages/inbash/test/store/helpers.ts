@@ -42,7 +42,7 @@ export async function harness(): Promise<Harness> {
   new TestMachine(state);
   const db = await createMemoryDb({ now });
   let dispatch: Dispatch = () => Promise.reject(new Error("dispatch not wired"));
-  const runtime = createStoreRuntime({ state, db, now, dispatch: (env) => dispatch(env), sweepMs: 0 });
+  const runtime = createStoreRuntime({ state, db, now, dispatch: (env) => dispatch(env), sweepMs: 0, source: "machine:main" });
   const handlers: OpHandlers = {
     exec: unused,
     "cron.register": unused,

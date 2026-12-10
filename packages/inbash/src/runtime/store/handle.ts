@@ -4,8 +4,15 @@
  * calls back into `applySet/applyDelete/applyClear` here. Each applied write
  * commits `store.written` with the new StoreDetail, refreshes the `peek`
  * cache and fires that key's watchers, in that order.
+ *
+ * The handle also listens to every `store.written` from its id: one it did
+ * not commit itself (another tab's write mirrored into this state) drops the
+ * key from the cache at once, then re-reads it and fires its watchers.
+ * Opening commits `store.opened` with the namespace's real keys and bytes.
+ * Close clears the cache, the watchers and that listener; reopening
+ * re-registers the same id `store:<ns>` as a new lifetime.
  */
-import { defaultOnError } from "../../core/events.ts";
+import { defaultOnError, type RuntimeEvent } from "../../core/events.ts";
 import type { Caps, Listener, StoreDetail, Unsubscribe, Verb } from "../../core/controller.ts";
 import { ControllerMachine } from "../../core/machine.ts";
 import type { Json, Op } from "../../core/ops.ts";
@@ -26,7 +33,7 @@ export interface HandleDeps {
   readonly db: Db;
   readonly now: () => number;
   /** Dispatch a store op (origin local) and resolve with what its handler did. */
-  readonly write: (op: Op, ifRev?: number) => Promise<Outcome>;
+  readonly write: (op: Op) => Promise<Outcome>;
   /** Called once when the handle closes, so the controller forgets it. */
   readonly onClose: (handle: StoreHandle) => void;
 }
@@ -49,21 +56,33 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
   /** Byte size per live key, for StoreDetail. Filled from the db on open. */
   readonly #sizes = new Map<string, number>();
   readonly #loaded: Promise<void>;
+  /** Seqs of the store.written events this handle committed, so the listener skips them. */
+  readonly #own = new Set<number>();
+  /** True while `#written` commits; delivery is synchronous then, unless the commit nests in another delivery. */
+  #committing = false;
+  #heard = false;
+  readonly #unlisten: () => void;
   #bytes = 0;
   #closed = false;
 
-  constructor(deps: HandleDeps, namespace: string, generation: number) {
+  constructor(deps: HandleDeps, namespace: string) {
     const detail: StoreDetail = { namespace, keys: 0, bytes: 0, lastWriteAt: null };
-    const id = generation === 1 ? (`store:${namespace}` as const) : (`store:${namespace}#${generation}` as const);
-    super(deps.state, { id, kind: "store", caps: STORE_CAPS, label: namespace, detail });
+    super(deps.state, { id: `store:${namespace}`, kind: "store", caps: STORE_CAPS, label: namespace, detail });
     this.namespace = namespace;
     this.#deps = deps;
     // Opening is `start`, committed now so the handle comes back running.
     this.update({ status: "running" }, [
       { type: "controller.transition", data: { verb: "start", from: "idle", to: "running", reason: "open", error: null } },
     ]);
+    this.#unlisten = deps.state.events.subscribe((event) => this.#foreign(event), {
+      since: deps.state.events.seq(),
+      filter: { types: ["store.written"], source: this.id },
+    });
     this.#loaded = deps.db.kvList(namespace).then((entries) => {
       for (const e of entries) this.#resize(e.key, sizeOf(e.key, e.value));
+      if (this.#closed) return;
+      const { keys, bytes } = { keys: this.#sizes.size, bytes: this.#bytes };
+      this.update({ detail: { ...this.inspect().detail, keys, bytes } }, [{ type: "store.opened", data: { ns: namespace, keys, bytes } }]);
     });
     this.#loaded.catch(() => {}); // surfaced by the first write that awaits it
   }
@@ -78,6 +97,7 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
   };
 
   readonly peek: Store["peek"] = (key) => {
+    this.#assertOpen();
     const cached = this.#cache.get(key);
     if (cached && cached.expiresAt !== null && cached.expiresAt <= this.#deps.now()) return undefined;
     return cached;
@@ -97,26 +117,35 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
     } catch (error) {
       throw storeErrorFrom(error);
     }
-    const op: Op = options.ttl === undefined
-      ? { op: "store.set", ns: this.namespace, key, value }
-      : { op: "store.set", ns: this.namespace, key, value, ttl: options.ttl };
-    const outcome = await this.#deps.write(op, options.ifRev);
+    const op: Op = {
+      op: "store.set",
+      ns: this.namespace,
+      key,
+      value,
+      ...(options.ttl === undefined ? {} : { ttl: options.ttl }),
+      ...(options.ifRev === undefined ? {} : { ifRev: options.ifRev }),
+    };
+    await this.#loaded;
+    const outcome = await this.#deps.write(op);
     return outcome.op === "set" ? outcome.entry : this.#unexpected(outcome);
   };
 
   readonly delete: Store["delete"] = async (key) => {
     this.#assertOpen();
+    await this.#loaded;
     const outcome = await this.#deps.write({ op: "store.delete", ns: this.namespace, key });
     return outcome.op === "delete" ? outcome.deleted : this.#unexpected(outcome);
   };
 
   readonly clear: Store["clear"] = async () => {
     this.#assertOpen();
+    await this.#loaded;
     const outcome = await this.#deps.write({ op: "store.clear", ns: this.namespace });
     return outcome.op === "clear" ? outcome.count : this.#unexpected(outcome);
   };
 
   readonly watch: Store["watch"] = (key, listener): Unsubscribe => {
+    this.#assertOpen();
     const set = this.#watchers.get(key) ?? new Set();
     set.add(listener);
     this.#watchers.set(key, set);
@@ -143,12 +172,11 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
   /** Handler side of `store.delete`. */
   async applyDelete(key: string): Promise<boolean> {
     this.#assertWritable();
-    const rev = this.#cache.get(key)?.rev ?? 0;
-    const deleted = await this.#deps.db.kvDelete(this.namespace, key);
-    if (!deleted) return false;
+    const current = await this.#deps.db.kvGet(this.namespace, key);
+    if (current === undefined || !(await this.#deps.db.kvDelete(this.namespace, key))) return false;
     await this.#loaded;
     this.#resize(key, null);
-    this.#written(key, "delete", rev, undefined);
+    this.#written(key, "delete", current.rev, undefined);
     return true;
   }
 
@@ -165,7 +193,7 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
     return count;
   }
 
-  /** The sweep deleted this row. Not a user write: allowed while frozen. */
+  /** The sweep deleted this row. A system action, not a user Op: allowed while frozen. */
   async applyExpire(key: string, rev: number): Promise<void> {
     await this.#loaded;
     this.#resize(key, null);
@@ -175,12 +203,51 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
   protected effect(verb: Verb, _reason: string | null, _signal: AbortSignal): void {
     if (verb !== "cancel" || this.#closed) return;
     this.#closed = true;
+    this.#unlisten();
+    this.#watchers.clear();
+    this.#cache.clear();
+    this.#own.clear();
     this.#deps.onClose(this);
+  }
+
+  /** A store.written from this id that this handle did not commit: invalidate, re-read, notify. */
+  #foreign(event: RuntimeEvent): void {
+    if (this.#committing) {
+      this.#heard = true;
+      return;
+    }
+    if (event.type !== "store.written" || this.#own.delete(event.seq) || this.#closed) return;
+    const { key } = event.data;
+    if (key === "") {
+      const known = [...new Set([...this.#cache.keys(), ...this.#watchers.keys()])];
+      this.#cache.clear();
+      for (const k of known) void this.#reload(k);
+      return;
+    }
+    this.#cache.delete(key);
+    void this.#reload(key);
+  }
+
+  async #reload(key: string): Promise<void> {
+    try {
+      const found = await this.#deps.db.kvGet(this.namespace, key);
+      if (this.#closed) return;
+      this.#resize(key, found ? sizeOf(key, found.value) : null);
+      this.#cache.set(key, found);
+      this.#notify(key, found);
+    } catch (error) {
+      defaultOnError(error);
+    }
   }
 
   #written(key: string, op: "set" | "delete" | "expire" | "clear", rev: number, entry: Entry | undefined): void {
     const detail: StoreDetail = { namespace: this.namespace, keys: this.#sizes.size, bytes: this.#bytes, lastWriteAt: this.#deps.now() };
-    this.update({ detail }, [{ type: "store.written", data: { key, op, rev } }]);
+    this.#committing = true;
+    this.#heard = false;
+    const snapshot = this.update({ detail }, [{ type: "store.written", data: { key, op, rev } }]);
+    this.#committing = false;
+    if (!this.#heard) this.#own.add(snapshot.seq); // delivery was deferred: skip it by seq
+
     if (op === "clear") return;
     this.#cache.set(key, entry);
     this.#notify(key, entry);

@@ -14,7 +14,9 @@
  *
  * Table: kv(ns, key, value JSON, expires_at, rev, updated_at, PK(ns, key)).
  * Expired rows are invisible to reads at once and deleted by a sweep
- * (emits store.written op "expire").
+ * (emits store.written op "expire"). Expiry is a system action, not a user
+ * Op: no op.dispatched, applied even while frozen, and the sweep never opens
+ * a namespace to report it.
  */
 import type { Controller, Listener, Snapshot, Unsubscribe } from "../core/controller.ts";
 import type { Json } from "../core/ops.ts";
@@ -38,7 +40,10 @@ export interface Store<T extends Json = Json> extends Controller<"store"> {
   readonly namespace: string;
   readonly get: (key: string) => Promise<T | undefined>;
   readonly entry: (key: string) => Promise<Entry<T> | undefined>;
-  /** Sync read of the in-memory read-through cache; undefined if never loaded. For useSyncExternalStore. */
+  /**
+   * Sync read of the in-memory read-through cache; undefined if never loaded.
+   * Coherent with every store.written for this namespace. Throws StoreError("closed") after close.
+   */
   readonly peek: (key: string) => Entry<T> | undefined;
   readonly set: (key: string, value: T, options?: SetOptions) => Promise<Entry<T>>;
   readonly delete: (key: string) => Promise<boolean>;

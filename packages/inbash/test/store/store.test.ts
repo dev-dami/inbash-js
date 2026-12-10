@@ -1,10 +1,10 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeEvent } from "../../src/core/events.ts";
-import type { Json } from "../../src/core/ops.ts";
+import { envelope, type Json, type OpEnvelope } from "../../src/core/ops.ts";
 import { StoreError } from "../../src/runtime/storage.ts";
 import type { Entry } from "../../src/runtime/storage.ts";
 import { exitCode, guestStoreRequest, parseStoreArgv } from "../../src/runtime/store/index.ts";
-import { harness, type Harness } from "./helpers.ts";
+import { flush, harness, type Harness } from "./helpers.ts";
 
 let h: Harness;
 beforeEach(async () => {
@@ -89,6 +89,7 @@ describe("runtime.store", () => {
 
   it("rejects non-JSON with StoreError(not-json) before dispatch", async () => {
     const store = h.runtime.store("flights");
+    await flush(); // let store.opened land first
     const before = h.state.events.seq();
     const bad = new Map() as unknown as Json;
     await expect(store.set("k", bad)).rejects.toEqual(storeError("not-json"));
@@ -113,6 +114,7 @@ describe("runtime.store", () => {
 
   it("makes every write an op.dispatched + store.written pair with gap-free seq", async () => {
     const store = h.runtime.store("flights");
+    await flush(); // let store.opened land first
     const events: RuntimeEvent[] = [];
     const from = h.state.events.seq();
     h.state.events.subscribe((e) => events.push(e), { since: from });
@@ -159,6 +161,108 @@ describe("runtime.store", () => {
     expect(estimate.persisted).toBe(false);
     expect(estimate.usage).toBeGreaterThan(0);
     expect(estimate.quota).toBeGreaterThan(estimate.usage);
+  });
+});
+
+describe("store fixes (S-fix)", () => {
+  const clone = (env: OpEnvelope): OpEnvelope => JSON.parse(JSON.stringify(env)) as OpEnvelope;
+
+  it("R1 carries ifRev on the Op: a JSON-cloned envelope still conflicts", async () => {
+    await h.dispatch(clone(envelope({ op: "store.set", ns: "flights", key: "k", value: 1, ifRev: 0 }, "tab:b", 1)));
+    await expect(h.dispatch(clone(envelope({ op: "store.set", ns: "flights", key: "k", value: 2, ifRev: 0 }, "tab:b", 2)))).rejects.toEqual(
+      storeError("conflict"),
+    );
+    expect(await h.runtime.store("flights").get("k")).toBe(1);
+    const sent = h.state.events.tail(10, { types: ["op.dispatched"] }).at(-1);
+    expect(sent?.type === "op.dispatched" && sent.data.envelope.op).toMatchObject({ op: "store.set", ifRev: 0 });
+  });
+
+  it("R2 sweeps an unopened namespace without opening a handle", async () => {
+    await h.db.kvSet("hotels", "k", 1, { ttl: 1 });
+    h.clock.now += 1_000;
+    expect(await h.runtime.sweep()).toBe(1);
+    expect(h.runtime.store.list()).toEqual([]);
+    expect(h.state.get("store:hotels")).toBeUndefined();
+    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { key: "k", op: "expire", rev: 1 } });
+  });
+
+  it("R2 sweeps a closed namespace without reopening it", async () => {
+    const store = h.runtime.store("flights");
+    await store.set("k", 1, { ttl: 1 });
+    await store.cancel();
+    h.clock.now += 1_000;
+    expect(await h.runtime.sweep()).toBe(1);
+    expect(h.runtime.store.list()).toEqual([]);
+    expect(store.inspect().status).toBe("cancelled");
+    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { key: "k", op: "expire", rev: 1 } });
+  });
+
+  it("R3 close clears watchers and cache; peek throws closed; no leaked listeners", async () => {
+    const first = h.runtime.store("flights");
+    await first.set("a", 1);
+    const seen: unknown[] = [];
+    first.watch("a", (e) => seen.push(e));
+    await first.cancel();
+    expect(() => first.peek("a")).toThrow(expect.objectContaining({ name: "StoreError", code: "closed" }));
+    const second = h.runtime.store("flights");
+    await second.set("a", 2);
+    const kvGet = vi.spyOn(h.db, "kvGet");
+    await h.db.kvSet("flights", "a", 3);
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "set", rev: 3 } }]);
+    await flush();
+    expect(seen).toEqual([]);
+    expect(kvGet).toHaveBeenCalledTimes(1); // the open handle only, not the closed one
+  });
+
+  it("R4 peek is unchanged after a CAS conflict and empty after clear", async () => {
+    const store = h.runtime.store("flights");
+    await store.set("a", 1);
+    await expect(store.set("a", 2, { ifRev: 0 })).rejects.toEqual(storeError("conflict"));
+    expect(store.peek("a")).toMatchObject({ value: 1, rev: 1 });
+    await store.clear();
+    expect(store.peek("a")).toBeUndefined();
+  });
+
+  it("R4 peek reflects a write from a second handle (another tab, mirrored event)", async () => {
+    const store = h.runtime.store("flights");
+    await store.set("a", 1);
+    const seen: unknown[] = [];
+    store.watch("a", (e) => seen.push(e?.value));
+    await h.db.kvSet("flights", "a", 9);
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "set", rev: 2 } }]);
+    expect(store.peek("a")).toBeUndefined(); // invalidated at once
+    await flush();
+    expect(store.peek("a")).toMatchObject({ value: 9, rev: 2 });
+    expect(seen).toEqual([9]);
+    await h.db.kvDelete("flights", "a");
+    h.state.commit("store:flights", {}, [{ type: "store.written", data: { key: "a", op: "delete", rev: 2 } }]);
+    await flush();
+    expect(store.peek("a")).toBeUndefined();
+    expect(seen).toEqual([9, undefined]);
+  });
+
+  it("reopens with the same id and real counts from store.opened", async () => {
+    const first = h.runtime.store("flights");
+    await first.set("ab", { x: 1 });
+    await first.set("c", null);
+    await first.cancel();
+    const second = h.runtime.store("flights");
+    expect(second.inspect().id).toBe("store:flights");
+    await flush();
+    expect(second.inspect().detail).toMatchObject({ keys: 2, bytes: 2 + 7 + 1 + 4 });
+    expect(h.state.events.tail(10, { types: ["store.opened"] }).at(-1)).toMatchObject({
+      source: "store:flights",
+      data: { ns: "flights", keys: 2, bytes: 2 + 7 + 1 + 4 },
+    });
+  });
+
+  it("R5 delete reports the real rev even with a cold cache", async () => {
+    const first = h.runtime.store("flights");
+    await first.set("a", 1);
+    await first.set("a", 2);
+    await first.cancel();
+    expect(await h.runtime.store("flights").delete("a")).toBe(true);
+    expect(h.state.events.tail(10, { types: ["store.written"] }).at(-1)).toMatchObject({ data: { key: "a", op: "delete", rev: 2 } });
   });
 });
 
