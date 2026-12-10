@@ -53,6 +53,7 @@ const METHOD_SET: { readonly [K in DbMethod]: true } = {
   eventAppend: true,
   eventRange: true,
   eventPrune: true,
+  eventMaxSeq: true,
 };
 export const DB_METHODS: readonly DbMethod[] = Object.keys(METHOD_SET) as DbMethod[];
 export function isDbMethod(name: string): name is DbMethod {
@@ -441,6 +442,10 @@ export class SqliteDb implements DbApi {
 
   eventPrune(throughSeq: number): number {
     return this.#run("DELETE FROM events WHERE seq <= ?", [throughSeq]);
+  }
+
+  eventMaxSeq(): number {
+    return Number(this.#one("SELECT COALESCE(MAX(seq), 0) AS seq FROM events")?.["seq"] ?? 0);
   }
 
   close(): void {

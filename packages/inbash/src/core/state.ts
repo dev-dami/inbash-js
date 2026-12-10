@@ -64,11 +64,19 @@ export interface StateWriter extends RuntimeState {
   readonly observe: <K extends Kind>(id: ControllerId<K>, listener: Listener<Snapshot<K>>) => Unsubscribe;
   /** Drop terminal controllers older than `keepMs` from the live map (history keeps their events). */
   readonly evict: (keepMs: number) => number;
+  /**
+   * @internal Continue a persisted seq space: the next commit gets `max(seq, startSeq) + 1`.
+   * Seqs never move back; events already committed keep theirs (boot calls this once the
+   * db is open, after the create-time registrations).
+   */
+  readonly rebase: (startSeq: number) => void;
 }
 
 export interface StateOptions {
   /** Events kept in memory for `tail` and `subscribe({ since })`. Default 5_000. */
   readonly retain?: number;
+  /** The seq before the first commit (a previous session's highest persisted seq). Default 0. */
+  readonly startSeq?: number;
   readonly now?: () => number;
   /**
    * Mirror committed events to durable storage (the SQLite `events` table).
@@ -101,7 +109,8 @@ export function createState(options: StateOptions = {}): StateWriter {
   const kids = new Map<ControllerId, Set<ControllerId>>();
   const listeners = new Set<Listener<RuntimeSnapshot>>();
   const queue: Delivery[] = [];
-  let seq = 0;
+  let seq = Math.max(0, Math.trunc(options.startSeq ?? 0));
+  if (seq > 0) log.rebase(seq);
   let view: RuntimeSnapshot | null = null;
   let draining = false;
 
@@ -192,6 +201,12 @@ export function createState(options: StateOptions = {}): StateWriter {
       const observer = listener as unknown as Listener<AnySnapshot>;
       observers.add(observer);
       return () => observers.delete(observer);
+    },
+    rebase(startSeq) {
+      if (!(startSeq > seq)) return;
+      seq = Math.trunc(startSeq);
+      log.rebase(seq);
+      view = null;
     },
     register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
       const old = entries.get(controller.id);

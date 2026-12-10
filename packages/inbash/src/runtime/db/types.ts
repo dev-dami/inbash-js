@@ -109,6 +109,8 @@ export interface DbApi {
   readonly eventRange: (query: EventQuery) => readonly RuntimeEvent[];
   /** Delete events with seq <= throughSeq; returns the count. */
   readonly eventPrune: (throughSeq: number) => number;
+  /** The highest persisted seq, 0 when the table is empty. A new session continues above it. */
+  readonly eventMaxSeq: () => number;
 }
 
 export type DbMethod = keyof DbApi;

@@ -144,6 +144,8 @@ export interface EventLog {
   readonly stream: EventStream;
   readonly append: (events: readonly RuntimeEvent[]) => void;
   readonly deliver: (event: RuntimeEvent) => void;
+  /** Continue at `seq` (RuntimeState `startSeq` / `rebase`): later events are above it; nothing before it is in the ring. */
+  readonly rebase: (seq: number) => void;
 }
 
 interface Subscriber {
@@ -172,8 +174,10 @@ export function createEventLog(retain: number, options: EventLogOptions = {}): E
   const ring: RuntimeEvent[] = [];
   const subscribers = new Set<Subscriber>();
   let last = 0;
+  /** Events held in the ring since the last rebase (the ring array itself may be sparse). */
+  let count = 0;
 
-  const oldest = (): number => Math.max(1, last - Math.min(ring.length, size) + 1);
+  const oldest = (): number => Math.max(1, last - Math.min(count, size) + 1);
   const at = (seq: number): RuntimeEvent | undefined => (seq >= oldest() && seq <= last ? ring[(seq - 1) % size] : undefined);
 
   const deliverTo = (sub: Subscriber, event: RuntimeEvent): void => {
@@ -246,7 +250,13 @@ export function createEventLog(retain: number, options: EventLogOptions = {}): E
       for (const event of events) {
         ring[(event.seq - 1) % size] = event;
         last = event.seq;
+        count++;
       }
+    },
+    rebase(seq) {
+      if (seq <= last) return;
+      last = seq;
+      count = 0;
     },
     deliver(event) {
       for (const sub of subscribers) deliverTo(sub, event);

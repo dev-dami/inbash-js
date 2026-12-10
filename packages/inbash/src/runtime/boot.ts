@@ -132,17 +132,22 @@ export function create(options: BootOptions = {}): Runtime {
   // Node is always "memory" in v1; browsers default to "persistent" (SQLite on OPFS in a worker).
   const storage = isNode() ? "memory" : (options.storage ?? "persistent");
   const scope = options.scope ?? "default";
+  // Events committed before the db opened (create-time registrations) that are not persisted
+  // because a previous session already used their seqs.
+  let unpersistedThrough = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      opened =
-        storage === "persistent"
-          ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }).then(async (d) => {
-              // seq restarts at 1 each session; drop the previous session's events so
-              // `history` stays one seq space and appends don't collide on seq.
-              await d.eventPrune(Number.MAX_SAFE_INTEGER);
-              return d;
-            })
-          : createMemoryDb();
+      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }) : createMemoryDb();
+      // One seq space across sessions: continue above the highest persisted seq, so
+      // `history` returns this session's events after the previous sessions' ones.
+      opened = open.then(async (d) => {
+        const max = await d.eventMaxSeq();
+        if (max > 0) {
+          unpersistedThrough = state.events.seq();
+          state.rebase(max);
+        }
+        return d;
+      });
       opened.then(resolveDb, rejectDb);
     }
     return opened;
@@ -164,7 +169,8 @@ export function create(options: BootOptions = {}): Runtime {
     if (last === undefined) return;
     persisted = persisted
       .then(async () => {
-        await db.eventAppend(events);
+        const fresh = events[0]!.seq > unpersistedThrough ? events : events.filter((e) => e.seq > unpersistedThrough);
+        if (fresh.length > 0) await db.eventAppend(fresh);
         if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);
       })
       .catch(onError);
