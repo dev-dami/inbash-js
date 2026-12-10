@@ -13,7 +13,7 @@
  * restore, ~330 ms + SQLite open), then runs cron recovery. In-flight follower
  * controllers fail with ControllerError("leader-lost").
  */
-import { ControllerError, isTerminal, type Controller, type ControllerId } from "../core/controller.ts";
+import { ControllerError, isTerminal, serializeError, type Controller, type ControllerId } from "../core/controller.ts";
 import { defaultOnError, matches, type EventStream, type RuntimeEvent } from "../core/events.ts";
 import { createDispatch, envelope, type Dispatch, type Json, type Op, type OpHandlers, type OpName, type OpResult, type RequestSpec } from "../core/ops.ts";
 import { createState, type RuntimeState } from "../core/state.ts";
@@ -23,6 +23,7 @@ import type { ImageSource } from "../rootfs/image.ts";
 import { loadImage } from "./image-node.ts";
 import { createCron } from "./cron/controller.ts";
 import { createMemoryDb, type Db } from "./db/index.ts";
+import { openOpfsDb } from "./db/opfs.ts";
 import { createExecRuntime, type ExecRpcRouter } from "./exec/index.ts";
 import { MachineController } from "./machine/controller.ts";
 import { createGuestGate } from "./machine/gate.ts";
@@ -83,6 +84,35 @@ export interface Runtime {
 
 
 const DEFAULT_MEMORY = 128 * 1024 * 1024;
+/** Image download progress is committed at most once per this many bytes (and at the end). */
+const PROGRESS_STEP = 1024 * 1024;
+
+const isNode = (): boolean =>
+  typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
+
+/** The machine controller plus image download progress in `detail.image` while `fetching-image`. */
+class Machine extends MachineController {
+  #reported = -1;
+  readonly imageProgress = (fetched: number, total: number): void => {
+    const detail = this.inspect().detail;
+    if (detail.phase !== "fetching-image") return;
+    if (fetched !== total && fetched !== 0 && fetched - this.#reported < PROGRESS_STEP) return;
+    this.#reported = fetched;
+    this.update({ detail: { ...detail, image: { ...detail.image, bytesFetched: fetched, bytesTotal: total } } }, [
+      { type: "machine.phase", data: { phase: "fetching-image", detail: `${fetched}/${total} bytes` } },
+    ]);
+  };
+
+  /** The emulator died on its own (driver `onDown`): failed, code machine-down. Returns false if already terminal. */
+  crashed(error: Error): boolean {
+    const cause = new ControllerError("machine-down", this.id, `the machine is down: ${error.message}`);
+    return (
+      this.finish("failed", serializeError(cause), { detail: { ...this.inspect().detail, phase: "down" } }, [
+        { type: "machine.phase", data: { phase: "down", detail: error.message } },
+      ]) !== null
+    );
+  }
+}
 /** Events kept in the SQLite `events` table when `events.persist` is unset. */
 const DEFAULT_PERSIST = 10_000;
 const METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
@@ -109,9 +139,25 @@ export function create(options: BootOptions = {}): Runtime {
   let rejectDb!: (error: unknown) => void;
   const dbReady = new Promise<Db>((resolve, reject) => ((resolveDb = resolve), (rejectDb = reject)));
   dbReady.catch(() => {});
+  // Node is always "memory" in v1; browsers default to "persistent" (SQLite on OPFS in a worker).
+  const storage = isNode() ? "memory" : (options.storage ?? "persistent");
+  const scope = options.scope ?? "default";
+  // Events committed before the db opened (create-time registrations) that are not persisted
+  // because a previous session already used their seqs.
+  let unpersistedThrough = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      opened = createMemoryDb();
+      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope) : createMemoryDb();
+      // One seq space across sessions: continue above the highest persisted seq, so
+      // `history` returns this session's events after the previous sessions' ones.
+      opened = open.then(async (d) => {
+        const max = await d.eventMaxSeq();
+        if (max > 0) {
+          unpersistedThrough = state.events.seq();
+          state.rebase(max);
+        }
+        return d;
+      });
       opened.then(resolveDb, rejectDb);
     }
     return opened;
@@ -133,7 +179,10 @@ export function create(options: BootOptions = {}): Runtime {
     if (last === undefined) return;
     persisted = persisted
       .then(async () => {
-        await db.eventAppend(events);
+        // Wait for the open (and its rebase) before reading unpersistedThrough; a failed open was already reported by start().
+        if (!(await dbReady.then(() => true, () => false))) return;
+        const fresh = events[0]!.seq > unpersistedThrough ? events : events.filter((e) => e.seq > unpersistedThrough);
+        if (fresh.length > 0) await db.eventAppend(fresh);
         if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);
       })
       .catch(onError);
@@ -150,14 +199,14 @@ export function create(options: BootOptions = {}): Runtime {
     close: () => cron.close(),
   };
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
-  const machine = new MachineController({
+  const machine: Machine = new Machine({
     state,
     memoryBytes: options.memory ?? DEFAULT_MEMORY,
     role,
     network: guestNetwork ?? { mode: "gateway" },
     gate,
-    kernel: options.kernel ?? v86Driver(),
-    image: () => loadImage(options.image),
+    kernel: watchKernel(options.kernel ?? v86Driver()),
+    image: (signal) => loadImage(options.image, { signal, onProgress: machine.imageProgress }),
     prepare: async () => {
       await openDb();
     },
@@ -165,6 +214,24 @@ export function create(options: BootOptions = {}): Runtime {
     cron: { open: late.open, wake: late.wake, close: late.close },
     onError,
   });
+
+  // A driver that dies after boot (v86 worker crash): settle live processes machine-down,
+  // stop cron, kill the gate (later spawns reject machine-down) and fail the machine.
+  function watchKernel(kernel: KernelDriverFactory | { readonly guest: Guest }): KernelDriverFactory | { readonly guest: Guest } {
+    if (typeof kernel !== "function") return kernel;
+    return async () => {
+      const driver = await kernel();
+      driver.onDown?.((error) => {
+        if (isTerminal(machine.inspect().status)) return;
+        exec.machineDown(`the machine is down: ${error.message}`);
+        cron.close();
+        gate.close("shutdown");
+        gate.kill();
+        machine.crashed(error);
+      });
+      return driver;
+    };
+  }
 
   const notWired = (): never => {
     throw new Error("runtime handlers are not wired yet");

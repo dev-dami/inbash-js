@@ -11,7 +11,8 @@
     "check:pkg": "pnpm -r --filter \"./packages/*\" exec publint --strict && pnpm -r --filter \"./packages/*\" exec attw --pack --profile esm-only",
     "treeshake": "node scripts/treeshake.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
-    "test": "pnpm -r --parallel run test"
+    "test": "pnpm -r --parallel run test",
+    "smoke:consumer": "node scripts/consumer-smoke.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

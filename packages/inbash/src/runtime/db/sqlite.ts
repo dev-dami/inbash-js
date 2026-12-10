@@ -3,7 +3,6 @@
  * statements cached per SQL text, transactions where atomicity matters.
  * Used in-process in Node (in-memory) and inside the browser worker (opfs-sahpool).
  */
-import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
 import type { BindingSpec, Database, PreparedStatement, Sqlite3Static, SqlValue } from "@sqlite.org/sqlite-wasm";
 import type { EventType, RuntimeEvent } from "../../core/events.ts";
 import type { Json } from "../../core/ops.ts";
@@ -53,6 +52,7 @@ const METHOD_SET: { readonly [K in DbMethod]: true } = {
   eventAppend: true,
   eventRange: true,
   eventPrune: true,
+  eventMaxSeq: true,
 };
 export const DB_METHODS: readonly DbMethod[] = Object.keys(METHOD_SET) as DbMethod[];
 export function isDbMethod(name: string): name is DbMethod {
@@ -443,6 +443,10 @@ export class SqliteDb implements DbApi {
     return this.#run("DELETE FROM events WHERE seq <= ?", [throughSeq]);
   }
 
+  eventMaxSeq(): number {
+    return Number(this.#one("SELECT COALESCE(MAX(seq), 0) AS seq FROM events")?.["seq"] ?? 0);
+  }
+
   close(): void {
     for (const stmt of this.#stmts.values()) stmt.finalize();
     this.#stmts.clear();
@@ -451,9 +455,9 @@ export class SqliteDb implements DbApi {
 }
 
 let module: Promise<Sqlite3Static> | undefined;
-/** The sqlite-wasm module, initialised once per realm. */
+/** The sqlite-wasm module, initialised once per realm. Dynamic import keeps it out of the main bundle. */
 export function loadSqlite(): Promise<Sqlite3Static> {
-  module ??= sqlite3InitModule();
+  module ??= import("@sqlite.org/sqlite-wasm").then((mod) => mod.default());
   return module;
 }
 
