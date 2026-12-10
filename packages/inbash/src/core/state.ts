@@ -109,8 +109,11 @@ export function createState(options: StateOptions = {}): StateWriter {
   const kids = new Map<ControllerId, Set<ControllerId>>();
   const listeners = new Set<Listener<RuntimeSnapshot>>();
   const queue: Delivery[] = [];
-  let seq = Math.max(0, Math.trunc(options.startSeq ?? 0));
+  const startSeq = options.startSeq;
+  let seq = startSeq !== undefined && Number.isFinite(startSeq) ? Math.max(0, Math.trunc(startSeq)) : 0;
   if (seq > 0) log.rebase(seq);
+  /** The seq space below this belongs to a previous session; events above it were committed here. */
+  let base = seq;
   let view: RuntimeSnapshot | null = null;
   let draining = false;
 
@@ -203,10 +206,29 @@ export function createState(options: StateOptions = {}): StateWriter {
       return () => observers.delete(observer);
     },
     rebase(startSeq) {
-      if (!(startSeq > seq)) return;
-      seq = Math.trunc(startSeq);
-      log.rebase(seq);
+      if (!Number.isFinite(startSeq) || !(Math.trunc(startSeq) > base)) return;
+      const delta = Math.trunc(startSeq) - base;
+      const from = base;
+      base = Math.trunc(startSeq);
+      if (seq === from) {
+        seq = base;
+        log.rebase(seq);
+        view = null;
+        return;
+      }
+      // Pre-open events (create-time registrations) move above the persisted max and go to
+      // the sink again under the new seqs. Controller snapshots keep their pre-open seq
+      // until their next commit (controllers cache their snapshot; seqs only order commits).
+      const moved = log.restamp(from, delta);
+      seq += delta;
       view = null;
+      if (options.sink && moved.length > 0) {
+        try {
+          options.sink(moved);
+        } catch (error) {
+          onError(error);
+        }
+      }
     },
     register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
       const old = entries.get(controller.id);

@@ -57,8 +57,12 @@ export interface CronRuntime {
   readonly handlers: Pick<OpHandlers, "cron.register" | "cron.run">;
   /** The control-op handler for `job:*` targets. */
   readonly control: (op: Extract<Op, { readonly op: "control" }>) => Promise<ControllerId>;
-  /** Become the scheduler (leader): load jobs, recover expired runs, catch up, arm the timer. */
-  readonly open: () => Promise<void>;
+  /**
+   * Become the scheduler (leader): load jobs, recover expired runs, catch up, arm the timer.
+   * `restored`: the machine came back from a snapshot (REAP done), so every run still
+   * `running` under another tab's lease lost its process: recover it now, not at lease expiry.
+   */
+  readonly open: (options?: { readonly restored?: boolean }) => Promise<void>;
   /** Re-evaluate the timer now (visibility change, machine resume). */
   readonly wake: () => void;
   /** Stop scheduling (leader lost, tab unloading). Rows stay as they are. */
@@ -67,6 +71,8 @@ export interface CronRuntime {
 
 /** Spec fields compared on re-register; a difference emits job.updated. */
 const SPEC_FIELDS = ["schedule", "tz", "command", "catchUp", "maxRetries", "backoffMs", "timeoutMs"] as const;
+/** Newest runs per job checked for orphans after a restore (a job has at most one live run per fire). */
+const ORPHAN_SCAN = 20;
 const JOB_CAPS: Caps<"job"> = { start: "arm", pause: "disarm", resume: "rearm", cancel: "retire" };
 const DEFAULTS = { catchUp: false as CatchUp, maxRetries: 2, backoffMs: 30_000, timeoutMs: 600_000 };
 /** Skipped fires recorded as `runs` rows (and `job.skipped` events) per resume; the counter stays exact. */
@@ -549,6 +555,15 @@ export function createCron(deps: CronDeps): CronRuntime {
     }
   };
 
+  /** Runs left `running` by a previous machine (another tab id): their processes were reaped. */
+  const recoverOrphaned = async (): Promise<void> => {
+    for (const job of [...jobs.values()]) {
+      for (const run of await deps.db.runHistory(job.row.id, ORPHAN_SCAN)) {
+        if (run.status === "running" && run.lease_tab !== deps.tabId) await job.recover(run);
+      }
+    }
+  };
+
   const tick = (): Promise<void> =>
     serial(async () => {
       if (closed) return;
@@ -699,7 +714,7 @@ export function createCron(deps: CronDeps): CronRuntime {
     controller,
     handlers: { "cron.register": handleRegister, "cron.run": handleRun },
     control,
-    open: () =>
+    open: (options) =>
       serial(async () => {
         if (closed) return;
         for (const row of await deps.db.jobList()) {
@@ -709,6 +724,7 @@ export function createCron(deps: CronDeps): CronRuntime {
           }
         }
         opened = true;
+        if (options?.restored === true) await recoverOrphaned(); // 0: the restore REAPed every process
         await recoverExpired(); // 1
         await pendingRetries(); // 1b: durable retries that came due while closed
         const t = now();
