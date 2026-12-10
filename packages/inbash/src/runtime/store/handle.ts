@@ -172,11 +172,11 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
   /** Handler side of `store.delete`. */
   async applyDelete(key: string): Promise<boolean> {
     this.#assertWritable();
-    const current = await this.#deps.db.kvGet(this.namespace, key);
-    if (current === undefined || !(await this.#deps.db.kvDelete(this.namespace, key))) return false;
+    const removed = await this.#deps.db.kvDelete(this.namespace, key);
+    if (!removed.deleted) return false;
     await this.#loaded;
     this.#resize(key, null);
-    this.#written(key, "delete", current.rev, undefined);
+    this.#written(key, "delete", removed.rev, undefined);
     return true;
   }
 
@@ -244,7 +244,7 @@ export class StoreHandle extends ControllerMachine<"store"> implements Store {
     const detail: StoreDetail = { namespace: this.namespace, keys: this.#sizes.size, bytes: this.#bytes, lastWriteAt: this.#deps.now() };
     this.#committing = true;
     this.#heard = false;
-    const snapshot = this.update({ detail }, [{ type: "store.written", data: { key, op, rev } }]);
+    const snapshot = this.update({ detail }, [{ type: "store.written", data: { ns: this.namespace, key, op, rev } }]);
     this.#committing = false;
     if (!this.#heard) this.#own.add(snapshot.seq); // delivery was deferred: skip it by seq
 

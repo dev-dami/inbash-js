@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createMemoryDb, DbError, SCHEMA_VERSION, type Db } from "../../src/runtime/db/index.ts";
+import { MIGRATIONS } from "../../src/runtime/db/schema.ts";
 import { loadSqlite, openCore } from "../../src/runtime/db/sqlite.ts";
 import type { JobRow } from "../../src/runtime/cron.ts";
 import type { RuntimeEvent } from "../../src/core/events.ts";
@@ -26,6 +27,8 @@ const job = (id: string): JobRow => ({
   last_run: null,
   status: "active",
   retries: 0,
+  missed: 0,
+  skipped: 0,
   updated_at: clock,
 });
 
@@ -83,8 +86,8 @@ describe("kv", () => {
     await db.kvSet("ns", "b", 4);
     expect((await db.kvList("ns", { prefix: "a/" })).map((e) => e.key)).toEqual(["a/1", "a/2"]);
     expect((await db.kvList("ns", { prefix: "a", limit: 2 })).length).toBe(2);
-    expect(await db.kvDelete("ns", "b")).toBe(true);
-    expect(await db.kvDelete("ns", "b")).toBe(false);
+    expect(await db.kvDelete("ns", "b")).toEqual({ deleted: true, rev: 1 });
+    expect(await db.kvDelete("ns", "b")).toEqual({ deleted: false, rev: 0 });
     expect(await db.kvClear("ns")).toBe(3);
   });
 
@@ -94,7 +97,7 @@ describe("kv", () => {
     await db.kvSet("ns", "live", 2);
     await db.kvSet("ns", "live2", 2, { ttl: 10 });
     clock += 1_000;
-    expect(await db.kvDelete("ns", "gone")).toBe(false);
+    expect(await db.kvDelete("ns", "gone")).toEqual({ deleted: false, rev: 0 });
     expect(await db.kvClear("ns")).toBe(2);
     expect(await db.kvSweep()).toEqual([
       { ns: "ns", key: "gone", rev: 1 },
@@ -192,13 +195,141 @@ describe("jobs and runs", () => {
   });
 });
 
+describe("cron amendments", () => {
+  const key = { job_id: "h", scheduled_for: 1, attempt: 0 };
+  const claim = { ...key, lease_tab: "tab-a", lease_until: 1_000_100 };
+
+  it("runRenewLease extends only a running run held by the same tab", async () => {
+    await db.jobUpsert(job("h"));
+    await db.runClaim(claim);
+    expect(await db.runRenewLease(key, "tab-b", 2_000_000)).toBe(false);
+    expect(await db.runRenewLease(key, "tab-a", 2_000_000)).toBe(true);
+    clock += 500;
+    expect(await db.runsExpired()).toEqual([]);
+    expect((await db.runHistory("h", 1))[0]).toMatchObject({ lease_tab: "tab-a", lease_until: 2_000_000 });
+    expect(await db.runRenewLease({ ...key, attempt: 9 }, "tab-a", 3_000_000)).toBe(false);
+    await db.runSettle(key, { status: "succeeded", exit_code: 0 });
+    expect(await db.runRenewLease(key, "tab-a", 3_000_000)).toBe(false);
+    expect((await db.runHistory("h", 1))[0]?.lease_until).toBeNull();
+  });
+
+  it("runSetProcess records the process id of a running run only", async () => {
+    await db.jobUpsert(job("h"));
+    await db.runClaim(claim);
+    expect(await db.runSetProcess(key, "process:p1")).toBe(true);
+    expect((await db.runHistory("h", 1))[0]?.process_id).toBe("process:p1");
+    expect(await db.runSetProcess({ ...key, attempt: 1 }, "process:p2")).toBe(false);
+    await db.runSettle(key, { status: "failed", exit_code: 1 });
+    expect(await db.runSetProcess(key, "process:p3")).toBe(false);
+    expect((await db.runHistory("h", 1))[0]?.process_id).toBe("process:p1");
+  });
+
+  it("jobAddCounters increments missed and skipped; jobUpsert keeps them on update", async () => {
+    await db.jobUpsert(job("c"));
+    expect(await db.jobAddCounters("c", { missed: 3 })).toBe(true);
+    expect(await db.jobAddCounters("c", { missed: 1, skipped: 2 })).toBe(true);
+    expect(await db.jobGet("c")).toMatchObject({ missed: 4, skipped: 2 });
+    await db.jobUpsert({ ...job("c"), schedule: "0 * * * *" });
+    expect(await db.jobGet("c")).toMatchObject({ missed: 4, skipped: 2, schedule: "0 * * * *" });
+    expect(await db.jobAddCounters("nope", { missed: 1 })).toBe(false);
+    for (const bad of [{ missed: -1 }, { skipped: 1.5 }, { missed: Number.NaN }]) {
+      await expect(db.jobAddCounters("c", bad)).rejects.toMatchObject({ name: "DbError", code: "invalid" });
+    }
+  });
+
+  it("stores job status idle", async () => {
+    await db.jobUpsert({ ...job("i"), status: "idle", next_run: null });
+    expect(await db.jobGet("i")).toMatchObject({ status: "idle", next_run: null });
+  });
+
+  it("runSettle records retry_at; runsPendingRetry lists due retries without a later attempt", async () => {
+    await db.jobUpsert(job("r")); // max_retries 2
+    await db.jobUpsert({ ...job("z"), max_retries: 0 });
+    const r = (scheduled_for: number, attempt: number) => ({ job_id: "r", scheduled_for, attempt });
+    const pending = async (at: number) => (await db.runsPendingRetry(at)).map((x) => [x.job_id, x.scheduled_for, x.attempt]);
+    await db.runClaim({ ...r(1, 0), lease_tab: "t", lease_until: clock + 10 });
+    await db.runClaim({ ...r(2, 0), lease_tab: "t", lease_until: clock + 10 });
+    await db.runClaim({ ...r(3, 0), lease_tab: "t", lease_until: clock + 10 });
+    await db.runClaim({ job_id: "z", scheduled_for: 1, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    expect(await db.runSettle(r(1, 0), { status: "failed", exit_code: 1 }, clock + 30_000)).toBe(true);
+    expect(await db.runSettle(r(2, 0), { status: "interrupted" }, clock + 60_000)).toBe(true);
+    expect(await db.runSettle(r(3, 0), { status: "succeeded", exit_code: 0 })).toBe(true);
+    expect(await db.runSettle({ job_id: "z", scheduled_for: 1, attempt: 0 }, { status: "failed", exit_code: 1 }, clock + 1)).toBe(true);
+    expect((await db.runHistory("r", 10)).find((x) => x.scheduled_for === 1)?.retry_at).toBe(clock + 30_000);
+    expect(await pending(clock)).toEqual([]);
+    expect(await pending(clock + 30_000)).toEqual([["r", 1, 0]]);
+    expect(await pending(clock + 60_000)).toEqual([
+      ["r", 1, 0],
+      ["r", 2, 0],
+    ]);
+    // A later attempt row supersedes; the last allowed attempt is never pending.
+    await db.runClaim({ ...r(1, 1), lease_tab: "t", lease_until: clock + 10 });
+    expect(await pending(clock + 60_000)).toEqual([["r", 2, 0]]);
+    await db.runSettle(r(1, 1), { status: "failed", exit_code: 1 }, clock + 1);
+    expect(await pending(clock + 60_000)).toEqual([
+      ["r", 1, 1],
+      ["r", 2, 0],
+    ]);
+    await db.runClaim({ ...r(1, 2), lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle(r(1, 2), { status: "failed", exit_code: 1 }, clock + 1);
+    expect(await pending(clock + 60_000)).toEqual([["r", 2, 0]]);
+  });
+
+  it("an interrupted run with no retry_at is due at once, within a 24 h cap", async () => {
+    await db.jobUpsert(job("n"));
+    await db.runClaim({ job_id: "n", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle({ job_id: "n", scheduled_for: 5, attempt: 0 }, { status: "interrupted" });
+    expect((await db.runsPendingRetry(clock)).map((x) => x.retry_at)).toEqual([null]);
+    expect(await db.runsPendingRetry(clock + 86_400_000)).toHaveLength(1);
+    expect(await db.runsPendingRetry(clock + 86_400_001)).toEqual([]);
+  });
+
+  it("a failed run with no retry_at is never pending (v1-upgrade rows)", async () => {
+    await db.jobUpsert(job("v"));
+    await db.runClaim({ job_id: "v", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle({ job_id: "v", scheduled_for: 5, attempt: 0 }, { status: "failed", exit_code: 1 });
+    expect(await db.runsPendingRetry(clock + 1_000_000)).toEqual([]);
+  });
+
+  it("only active jobs have pending retries", async () => {
+    for (const status of ["paused", "cancelled", "idle", "active"] as const) {
+      await db.jobUpsert({ ...job(status), status });
+      await db.runClaim({ job_id: status, scheduled_for: 1, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+      await db.runSettle({ job_id: status, scheduled_for: 1, attempt: 0 }, { status: "failed", exit_code: 1 }, clock);
+    }
+    expect((await db.runsPendingRetry(clock)).map((x) => x.job_id)).toEqual(["active"]);
+  });
+
+  it("runSettle rejects a bad retryAt", async () => {
+    await db.jobUpsert(job("b"));
+    await db.runClaim({ job_id: "b", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await expect(db.runSettle({ job_id: "b", scheduled_for: 5, attempt: 0 }, { status: "failed" }, Number.NaN)).rejects.toMatchObject({
+      code: "invalid",
+    });
+  });
+
+  it("pending retries survive a reload of the same database", async () => {
+    const raw = new (await loadSqlite()).oo1.DB(":memory:", "c");
+    const first = openCore(raw, now);
+    first.jobUpsert(job("s"));
+    first.runClaim({ job_id: "s", scheduled_for: 7, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    first.runSettle({ job_id: "s", scheduled_for: 7, attempt: 0 }, { status: "failed", exit_code: 2 }, clock + 5_000);
+    first.jobAddCounters("s", { missed: 2, skipped: 1 });
+    const again = openCore(raw, now);
+    expect(again.runsPendingRetry(clock + 4_999)).toEqual([]);
+    expect(again.runsPendingRetry(clock + 5_000)).toMatchObject([{ job_id: "s", scheduled_for: 7, attempt: 0, retry_at: clock + 5_000, exit_code: 2 }]);
+    expect(again.jobGet("s")).toMatchObject({ missed: 2, skipped: 1 });
+    raw.close();
+  });
+});
+
 describe("events", () => {
   const event = (seq: number): RuntimeEvent => ({
     seq,
     at: 10 + seq,
     source: "store:flights",
     type: "store.written",
-    data: { key: `k${seq}`, op: "set", rev: seq },
+    data: { ns: "flights", key: `k${seq}`, op: "set", rev: seq },
   });
 
   it("appends and reads a range by seq", async () => {
@@ -235,6 +366,23 @@ describe("migrations", () => {
     expect(again.migrate()).toBe(SCHEMA_VERSION);
     expect(again.schemaVersion()).toBe(SCHEMA_VERSION);
     expect(again.kvGet("ns", "k")?.value).toBe("v");
+    raw.close();
+  });
+
+  it("upgrades a v1 database in place: counters default 0, retry_at null, data kept", async () => {
+    const raw = new (await loadSqlite()).oo1.DB(":memory:", "c");
+    raw.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    raw.exec(MIGRATIONS[0]!);
+    raw.exec("INSERT INTO meta (key, value) VALUES ('schema_version', '1')");
+    raw.exec("INSERT INTO jobs (id, schedule, command, status, updated_at) VALUES ('old', '* * * * *', '{\"argv\":[\"true\"]}', 'active', 1)");
+    raw.exec("INSERT INTO runs (job_id, scheduled_for, attempt, status) VALUES ('old', 1, 0, 'failed')");
+    const core = openCore(raw, now);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
+    expect(core.schemaVersion()).toBe(SCHEMA_VERSION);
+    expect(core.jobGet("old")).toMatchObject({ missed: 0, skipped: 0, status: "active" });
+    expect(core.runHistory("old", 1)[0]).toMatchObject({ status: "failed", retry_at: null });
+    expect(core.migrate()).toBe(SCHEMA_VERSION);
+    expect(openCore(raw, now).jobGet("old")?.missed).toBe(0);
     raw.close();
   });
 

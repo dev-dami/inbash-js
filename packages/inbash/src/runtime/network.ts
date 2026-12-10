@@ -7,6 +7,20 @@
  * fetch. It cannot reach providers that do not allow your origin, and it never
  * holds provider credentials. Flyaux points it at its own backend routes, which
  * keep credentials and talk to providers server side.
+ *
+ * Redirects are followed by hand (`redirect: "manual"`, at most 5 hops): every
+ * hop is re-checked against the policy and re-stripped, and a cross-origin hop
+ * also drops Authorization, Cookie and Proxy-*. In a browser, a manual redirect
+ * comes back as an `opaqueredirect` response with no status or Location (the
+ * browser hides the target so page code cannot read cross-origin redirects).
+ * The gateway cannot check a target it cannot see, so it fails closed with
+ * NetError("blocked"); point the request at the final URL instead.
+ *
+ * SSRF: `*` and `*.domain` patterns never match private or loopback addresses
+ * (127.0.0.0/8, 0.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16, ::1,
+ * fc00::/7, fe80::/10, localhost) unless `private: true`. List such a host
+ * explicitly (`127.0.0.1`, `10.0.0.5:8080`) to allow it. The check sees the
+ * URL only: a public name that resolves to a private address is not caught.
  */
 import type { Controller, Listener, Snapshot, Unsubscribe } from "../core/controller.ts";
 import type { RequestSpec } from "../core/ops.ts";
@@ -19,9 +33,15 @@ export interface NetPolicy {
   readonly allow: readonly string[];
   /** Hosts the guest may reach via `inbash fetch` or the fetch NIC. Default []. */
   readonly guest?: readonly string[];
-  /** Request headers dropped from guest requests. Default authorization, cookie, proxy-*. */
+  /** Extra request headers dropped from guest requests, added to the defaults (authorization, cookie, proxy-*), never replacing them. */
   readonly stripFromGuest?: readonly string[];
   readonly maxConcurrent?: number;
+  /** Response body cap in bytes. Default 8 MiB. Over it: upstream aborted, NetError("too-large"), nothing cached. */
+  readonly maxBytes?: number;
+  /** fetch `credentials` for host requests. Default "omit". Guest requests always use "omit". */
+  readonly credentials?: "omit" | "same-origin" | "include";
+  /** Let `*` / `*.domain` patterns match private and loopback addresses. Default false. */
+  readonly private?: boolean;
 }
 
 export interface NetResponseData {
@@ -37,6 +57,8 @@ export interface NetResponse extends NetResponseData {
   readonly ok: boolean;
   readonly json: <T = unknown>() => T;
   readonly text: () => string;
+  /** The raw body bytes (for binary bodies, where `body` text is lossy). */
+  readonly bytes: () => Uint8Array;
 }
 
 export interface Request extends Controller<"request">, PromiseLike<NetResponse> {
@@ -52,7 +74,7 @@ export interface NetController {
   readonly observe: (listener: Listener<readonly Snapshot<"request">[]>) => Unsubscribe;
 }
 
-export type NetErrorCode = "blocked" | "timeout" | "aborted" | "network" | "cors";
+export type NetErrorCode = "blocked" | "timeout" | "aborted" | "network" | "cors" | "too-large";
 
 export class NetError extends Error {
   readonly code: NetErrorCode;

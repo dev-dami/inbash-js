@@ -10,7 +10,8 @@
  *   jobs(id PK, schedule, tz, command JSON, catch_up JSON, max_retries, backoff_ms,
  *        timeout_ms, next_run, last_run, status, retries, updated_at)
  *   runs(job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until,
- *        started_at, ended_at, exit_code, PK(job_id, scheduled_for, attempt))
+ *        started_at, ended_at, exit_code, retry_at, PK(job_id, scheduled_for, attempt))
+ *   (schema v2 adds jobs.missed, jobs.skipped and runs.retry_at)
  *
  * Reopen (when this tab becomes leader):
  *  1. runs with status=running and lease_until < now -> interrupted. retries < max_retries
@@ -40,8 +41,13 @@ export interface JobRow {
   readonly timeout_ms: number;
   readonly next_run: number | null;
   readonly last_run: number | null;
-  readonly status: "active" | "paused" | "cancelled";
+  /** `idle`: registered with `start: false`, never armed. */
+  readonly status: "idle" | "active" | "paused" | "cancelled";
   readonly retries: number;
+  /** Fires due while closed and not run. Owned by `jobAddCounters`; `jobUpsert` keeps it on update. */
+  readonly missed: number;
+  /** Fires due while paused or idle. Owned by `jobAddCounters`; `jobUpsert` keeps it on update. */
+  readonly skipped: number;
   readonly updated_at: number;
 }
 
@@ -56,6 +62,8 @@ export interface RunRow {
   readonly started_at: number | null;
   readonly ended_at: number | null;
   readonly exit_code: number | null;
+  /** When the retry this failed/interrupted run scheduled is due; null = none set (due at once if attempts remain). */
+  readonly retry_at: number | null;
 }
 
 export interface Job extends Controller<"job"> {

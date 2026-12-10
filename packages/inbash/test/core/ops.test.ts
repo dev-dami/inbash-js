@@ -27,6 +27,8 @@ describe("ops", () => {
     const good: Op[] = [
       exec,
       { op: "cron.register", spec: { id: "refresh", schedule: "*/5 * * * *", command: argv("true") } },
+      { op: "cron.register", spec: { id: "refresh", schedule: "*/5 * * * *", command: argv("true") }, start: false },
+      { op: "exec", spec: { command: argv("true"), parent: "job:refresh" } },
       { op: "cron.run", id: "refresh" },
       { op: "store.set", ns: "a", key: "k", value: { x: [1, "two", null, true] }, ttl: 5 },
       { op: "store.set", ns: "a", key: "k", value: 1, ifRev: 0 },
@@ -46,6 +48,10 @@ describe("ops", () => {
       { op: "store.set", ns: "a", key: "k", value: 1, ifRev: 1.5 },
       { op: "store.set", ns: "a", key: "k", value: 1, ifRev: "2" },
       { op: "control", verb: "explode", target: "process:7" },
+      { op: "exec", spec: { command: argv("true"), parent: "rocket:1" } },
+      { op: "exec", spec: { command: argv("true"), parent: 7 } },
+      { op: "cron.register", spec: { id: "refresh", schedule: "* * * * *", command: argv("true") }, start: "no" },
+      { op: "cron.register", spec: { id: "refresh", schedule: "* * * * *", command: argv("true"), start: false } },
       { op: "control", verb: "start", target: "rocket:1" },
       { op: "net.fetch", spec: { url: "x", method: "BREW" } },
     ];
