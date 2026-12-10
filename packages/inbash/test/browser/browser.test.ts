@@ -13,7 +13,8 @@ interface BootReport {
 }
 
 type Harness = {
-  boot(scope?: string): Promise<BootReport>;
+  boot(scope?: string, storage?: "persistent" | "memory"): Promise<BootReport>;
+  opfsRoot(): Promise<string[]>;
   historySeqs(): Promise<number[]>;
   exec(cmd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
   storeSet(name: string, key: string, value: unknown): Promise<void>;
@@ -144,6 +145,30 @@ describe("browser: built package in Chromium", () => {
     const r = await h((x) => x.exec("echo still"));
     expect(r.stdout.trim()).toBe("still");
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
+  });
+
+  it('storage "memory": exec and store work, no OPFS scope directory is created', async () => {
+    // A fresh context has its own, empty OPFS.
+    const ctx = await browser.newContext();
+    const mem = await ctx.newPage();
+    mem.on("pageerror", (e) => errors.push(`[pageerror] ${e.message}`));
+    try {
+      await mem.goto(server.url);
+      await openPage(mem);
+      expect(await h((x) => x.opfsRoot(), undefined, mem)).toEqual([]);
+      const r = await h((x) => x.boot("mem", "memory"), undefined, mem);
+      expect(r.phase).toBe("ready");
+      const echo = await h((x) => x.exec("echo hi"), undefined, mem);
+      expect(echo.exitCode).toBe(0);
+      expect(echo.stdout.trim()).toBe("hi");
+      await h((x) => x.storeSet("flights", "k", { v: 2 }), undefined, mem);
+      expect(await h((x) => x.storeGet("flights", "k"), undefined, mem)).toEqual({ v: 2 });
+      const root = await h((x) => x.opfsRoot(), undefined, mem);
+      expect(root.filter((n) => n.startsWith(".inbash"))).toEqual([]);
+      await h((x) => x.shutdown(), undefined, mem);
+    } finally {
+      await ctx.close();
+    }
   });
 
   it("no console errors in the page or its workers", () => {

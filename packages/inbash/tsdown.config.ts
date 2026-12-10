@@ -44,6 +44,9 @@ const SQLITE_HIDE: readonly (readonly [string, string])[] = [
   ['new URL("sqlite3-opfs-async-proxy.js", import.meta.url)', 'new URL("sqlite3-opfs-async-proxy.js", globalThis.location.href)'],
   ['new URL("sqlite3-worker1.mjs", import.meta.url)', 'new URL("sqlite3-worker1.mjs", globalThis.location.href)'],
 ];
+// `new Worker(` occurrences in sqlite-wasm's index.mjs (opfs async proxy, worker1 promiser).
+const SQLITE_WORKER_COUNT = 2;
+const NOTICE_BANNER = "/* Bundles third-party code; licences in THIRD_PARTY_NOTICES.md */";
 const sqliteWasm = {
   name: "inbash:sqlite-wasm",
   transform(code: string, id: string) {
@@ -53,6 +56,8 @@ const sqliteWasm = {
       if (!out.includes(from)) throw new Error(`inbash:sqlite-wasm: "${from}" not found; re-check the sqlite-wasm upgrade`);
       out = out.replaceAll(from, to);
     }
+    const workers = out.split("new Worker(").length - 1;
+    if (workers !== SQLITE_WORKER_COUNT) throw new Error(`inbash:sqlite-wasm: expected ${SQLITE_WORKER_COUNT} "new Worker(" in index.mjs, found ${workers}; re-check the sqlite-wasm upgrade`);
     out = out.replaceAll("new Worker(", "new globalThis.Worker(");
     return { code: out, map: null };
   },
@@ -90,6 +95,7 @@ export default defineConfig([
     clean: false,
     deps: { alwaysBundle: ["v86"], onlyBundle: ["v86"] },
     plugins: [stubNodeBuiltins],
+    banner: NOTICE_BANNER,
     // The bundle has no imports or exports left; `export {}` marks it as ESM for publint
     // (it would otherwise read rolldown's `typeof require` helper as CJS).
     outputOptions: { codeSplitting: false, footer: "export {};" },
@@ -103,6 +109,7 @@ export default defineConfig([
     clean: false,
     deps: { alwaysBundle: ["@sqlite.org/sqlite-wasm"], onlyBundle: ["@sqlite.org/sqlite-wasm"] },
     plugins: [sqliteWasm],
+    banner: NOTICE_BANNER,
     outputOptions: { codeSplitting: false, footer: "export {};" },
   },
 ]);
