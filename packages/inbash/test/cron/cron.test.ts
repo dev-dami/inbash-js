@@ -90,6 +90,29 @@ describe("runtime.cron", () => {
     expect(runs.every((id) => t.state.get(id as never)!.inspect().parent === "job:flight-search")).toBe(true);
   });
 
+  it("SEC-b: fires run with the job's trust and grants (default agent, none), persisted and exported", async () => {
+    const t = await tab("a");
+    const grants = { store: ["flights"], net: ["https://api.example.com"] };
+    await t.cron.controller.register({ id: "granted", schedule: "*/5 * * * *", command: SEARCH, grants });
+    await t.cron.controller.register({ id: "plain", schedule: "*/5 * * * *", command: SEARCH });
+    await t.cron.controller.register({ id: "root", schedule: "*/5 * * * *", command: SEARCH, trust: "app" });
+    await advance(5 * MIN + 1_000);
+    type ExecOp = { op: string; spec?: { parent?: string; trust?: string; grants?: unknown } };
+    const execs = t.events("op.dispatched").map((e) => (e.data as { envelope: { op: ExecOp } }).envelope.op).filter((o) => o.op === "exec");
+    const by = (job: string) => execs.find((o) => o.spec?.parent === `job:${job}`)?.spec;
+    expect(by("granted")).toMatchObject({ trust: "agent", grants });
+    expect(by("plain")).toMatchObject({ trust: "agent" });
+    expect(by("plain")).not.toHaveProperty("grants");
+    expect(by("root")).toMatchObject({ trust: "app" });
+    expect((await db.jobGet("granted"))).toMatchObject({ trust: "agent", grants: JSON.stringify(grants) });
+    const exported = await t.cron.controller.export();
+    expect(exported.find((j) => j.id === "granted")).toMatchObject({ trust: "agent", grants });
+    expect(exported.find((j) => j.id === "plain")).not.toHaveProperty("grants");
+    // A grants change is a spec change (job.updated) and applies to the next fire.
+    await t.cron.controller.register({ id: "granted", schedule: "*/5 * * * *", command: SEARCH, grants: { store: ["other"] } });
+    expect((await db.jobGet("granted"))?.grants).toBe(JSON.stringify({ store: ["other"] }));
+  });
+
   it("two schedulers on one db never double-fire a slot", async () => {
     const a = await tab("a");
     await a.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH });
@@ -264,7 +287,7 @@ describe("runtime.cron", () => {
     expect(t.cron.controller.get("flight-search")).toBe(revived);
     expect((await db.jobGet("flight-search"))!.status).toBe("active");
     expect(await t.cron.controller.export()).toEqual([
-      { id: "flight-search", schedule: "*/5 * * * *", command: toCommand(SEARCH), catchUp: false, maxRetries: 2, backoffMs: 30_000, timeoutMs: 600_000 },
+      { id: "flight-search", schedule: "*/5 * * * *", command: toCommand(SEARCH), catchUp: false, maxRetries: 2, backoffMs: 30_000, timeoutMs: 600_000, trust: "agent" },
     ]);
   });
 

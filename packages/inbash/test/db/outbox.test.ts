@@ -25,6 +25,8 @@ function job(id: string): JobRow {
     max_retries: 2,
     backoff_ms: 30_000,
     timeout_ms: 600_000,
+    trust: "agent",
+    grants: null,
     next_run: null,
     last_run: null,
     status: "active",
@@ -112,7 +114,7 @@ describe("outbox", () => {
 
 describe("migration v3", () => {
   it("upgrades a v2 database with data in place, idempotently", async () => {
-    expect(SCHEMA_VERSION).toBe(3);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(3);
     const raw = new (await loadSqlite()).oo1.DB(":memory:", "c");
     raw.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     raw.exec(MIGRATIONS[0]!);
@@ -121,14 +123,33 @@ describe("migration v3", () => {
     raw.exec("INSERT INTO jobs (id, schedule, command, status, updated_at, missed) VALUES ('old', '* * * * *', '{\"argv\":[\"true\"]}', 'active', 1, 4)");
     raw.exec("INSERT INTO runs (job_id, scheduled_for, attempt, status, retry_at) VALUES ('old', 1, 0, 'running', NULL)");
     const core = openCore(raw, now);
-    expect(core.schemaVersion()).toBe(3);
+    expect(core.schemaVersion()).toBe(SCHEMA_VERSION);
     expect(core.jobGet("old")?.missed).toBe(4);
     expect(core.outboxStats().rows).toBe(0);
     expect(core.outboxAppendInSettle({ job_id: "old", scheduled_for: 1, attempt: 0 }, { status: "succeeded", exit_code: 0 })).toBe(true);
-    expect(core.migrate()).toBe(3);
+    expect(core.migrate()).toBe(SCHEMA_VERSION);
     const again = openCore(raw, now);
     expect(again.outboxStats().rows).toBe(1);
     expect(again.jobGet("old")?.missed).toBe(4);
+    raw.close();
+  });
+});
+
+describe("migration v4 (SEC-b)", () => {
+  it("upgrades a v3 database: existing jobs become ungranted agents; idempotent", async () => {
+    expect(SCHEMA_VERSION).toBe(4);
+    const raw = new (await loadSqlite()).oo1.DB(":memory:", "c");
+    raw.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    for (const sql of MIGRATIONS.slice(0, 3)) raw.exec(sql);
+    raw.exec("INSERT INTO meta (key, value) VALUES ('schema_version', '3')");
+    raw.exec("INSERT INTO jobs (id, schedule, command, status, updated_at, missed) VALUES ('old', '* * * * *', '{\"argv\":[\"true\"]}', 'active', 1, 2)");
+    const core = openCore(raw, now);
+    expect(core.schemaVersion()).toBe(4);
+    expect(core.jobGet("old")).toMatchObject({ trust: "agent", grants: null, missed: 2 });
+    core.jobUpsert({ ...core.jobGet("old")!, trust: "app", grants: JSON.stringify({ store: ["a"] }) });
+    expect(core.migrate()).toBe(4);
+    const again = openCore(raw, now);
+    expect(again.jobGet("old")).toMatchObject({ trust: "app", grants: '{"store":["a"]}', missed: 2 });
     raw.close();
   });
 });
