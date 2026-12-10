@@ -8,12 +8,14 @@
  *  - `spawn` while the gate is closed (not booted yet, or machine paused)
  *    returns a deferred SpawnHandle and queues the RUN; `open()` sends queued
  *    RUNs in order and relays pid, exit and output.
+ *  - `close("shutdown")` drains the queue (each settles cancelled); `kill()` then marks the
+ *    gate dead: later spawns reject at once with ControllerError "machine-down".
  *  - `signal` on a queued id drops it: its exit settles
  *    `{ exitCode: null, signal, reason: "cancelled" }` and its pid rejects.
  *
  * @internal
  */
-import type { Signal, Unsubscribe } from "../../core/controller.ts";
+import { ControllerError, type Signal, type Unsubscribe } from "../../core/controller.ts";
 import type { Guest, GuestExit, GuestRpcCall, GuestRpcResult, SpawnHandle, SpawnRequest } from "../../kernel/guest.ts";
 
 type OutputListener = (stream: "stdout" | "stderr", bytes: Uint8Array, offset: number) => void;
@@ -33,14 +35,17 @@ export interface GuestGate extends Guest {
   readonly attach: (inner: Guest) => void;
   /** Send queued RUNs in order; later spawns go straight through. */
   readonly open: () => void;
-  /** Queue spawns from now on (pause, shutdown). */
-  readonly close: () => void;
+  /** Queue spawns from now on (pause). "shutdown" also settles the queue as cancelled. */
+  readonly close: (reason?: "shutdown") => void;
+  /** End of shutdown: spawns reject with machine-down from now on. */
+  readonly kill: () => void;
   readonly isOpen: () => boolean;
 }
 
 export function createGuestGate(): GuestGate {
   let inner: Guest | null = null;
   let isOpen = false;
+  let dead = false;
   let rpc: RpcHandler | null = null;
   let offInner: Unsubscribe | null = null;
   const queue: Queued[] = [];
@@ -76,13 +81,30 @@ export function createGuestGate(): GuestGate {
       isOpen = true;
       while (isOpen && queue.length > 0) send(queue.shift()!);
     },
-    close() {
+    close(reason) {
+      isOpen = false;
+      if (reason !== "shutdown") return;
+      for (const q of queue.splice(0)) {
+        q.rejectPid(new Error(`spawn ${q.request.id} cancelled: the machine shut down`));
+        q.resolveExit({ exitCode: null, signal: "KILL", reason: "cancelled" });
+      }
+    },
+    kill() {
+      dead = true;
       isOpen = false;
     },
     isOpen: () => isOpen,
 
     handshake: (via, timeoutMs) => need().handshake(via, timeoutMs),
     spawn(request) {
+      if (dead) {
+        const error = new ControllerError("machine-down", "machine:main", "the machine is down");
+        const pid = Promise.reject<number>(error);
+        const exit = Promise.reject<GuestExit>(error);
+        pid.catch(() => {});
+        exit.catch(() => {});
+        return { id: request.id, pid, exit, onOutput: () => () => {} };
+      }
       if (isOpen && inner !== null) return inner.spawn(request);
       const listeners = new Set<OutputListener>();
       let resolvePid!: (pid: number) => void;

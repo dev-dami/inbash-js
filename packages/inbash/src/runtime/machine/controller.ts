@@ -140,8 +140,9 @@ export class MachineController extends ControllerMachine<"machine"> {
     await Promise.race([Promise.all(live.map((p) => p.cancel("machine shutdown").catch(() => undefined))), late]);
     clearTimeout(timer);
     deps.exec.machineDown("the machine shut down");
-    deps.gate.close();
+    deps.gate.close("shutdown");
     await this.#teardown();
+    deps.gate.kill();
     if (this.inspect().detail.phase !== "down") this.#phase("down");
   }
 

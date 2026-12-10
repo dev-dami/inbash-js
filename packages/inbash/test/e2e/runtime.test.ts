@@ -7,6 +7,8 @@ import { Inbash, type Process, type Runtime, type RuntimeEvent } from "../../src
 let runtime: Runtime;
 let server: Server;
 let port = 0;
+let other: Server;
+let otherHits = 0;
 
 const FLIGHTS = { flights: [{ id: "BA75", price: 412 }], meta: { page: 1 } };
 
@@ -31,6 +33,11 @@ beforeAll(async () => {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   port = (server.address() as AddressInfo).port;
+  other = createServer((_req, res) => {
+    otherHits++;
+    res.writeHead(200).end("nope");
+  });
+  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
   runtime = await Inbash.boot({
     storage: "memory",
     memory: 128 * 1024 * 1024,
@@ -42,6 +49,7 @@ afterAll(async () => {
   await runtime?.shutdown();
   await runtime?.shutdown(); // idempotent
   await new Promise<void>((resolve) => server?.close(() => resolve()));
+  await new Promise<void>((resolve) => other?.close(() => resolve()));
 });
 
 describe("e2e: one real runtime", () => {
@@ -69,6 +77,14 @@ describe("e2e: one real runtime", () => {
     expect(r.stdout.trim()).toBe(JSON.stringify(FLIGHTS.flights));
   });
 
+  it("guest `inbash fetch` to a host outside the guest allowlist is blocked", async () => {
+    const otherPort = (other.address() as AddressInfo).port;
+    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${otherPort}/`, { reject: false });
+    expect(r.exitCode).not.toBe(0);
+    expect(`${r.stdout}${r.stderr}`).toMatch(/policy|blocked|not allowed|denied/i);
+    expect(otherHits).toBe(0);
+  });
+
   it("cron job writes the store from the guest; the host reads it", async () => {
     // `@every` has a 10 s floor (JobSpec contract), so the job fires at ~10 s.
     const job = await runtime.cron.register({
@@ -91,6 +107,11 @@ describe("e2e: one real runtime", () => {
     await new Promise((r) => setTimeout(r, 1_000));
     expect(["idle", "running"]).toContain(p.inspect().status);
     expect(p.inspect().detail.pid ?? null).toBeNull();
+    // Guest stats are not reachable through the public API; a halted guest also emits no runtime events.
+    const seq = runtime.events.seq();
+    await new Promise((r) => setTimeout(r, 1_000));
+    expect(p.inspect().detail.pid ?? null).toBeNull();
+    expect(runtime.events.seq()).toBe(seq);
     await runtime.machine.resume();
     const r = await p;
     expect(r.stdout).toBe("queued\n");
@@ -119,5 +140,13 @@ describe("e2e: one real runtime", () => {
     expect(p.inspect().status).toBe("cancelled");
     expect(runtime.machine.inspect().status).toBe("cancelled");
     expect(runtime.machine.inspect().detail.phase).toBe("down");
+  });
+
+  it("exec after shutdown rejects promptly", async () => {
+    const t0 = Date.now();
+    const p = runtime.exec("true");
+    await expect(p).rejects.toThrow();
+    expect(p.inspect().status).toBe("failed");
+    expect(Date.now() - t0).toBeLessThan(2_000);
   });
 });
