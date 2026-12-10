@@ -13,5 +13,5 @@ Next, in order:
 
 ## SEC-b2 progress (baton)
 Done + committed: guest-rpc agent policy (store/net grants, call-kind deny, per-run bucket 20/s burst 40, `BootOptions.guestRpcRate`, op.rejected with code denied|rate-limited), boot passes caller; cron trust/grants (JobRow fields, db v4 migration + test, fire exec spec); callers (exec.real/browser/e2e use trust app where root needed; flyaux install app, search+cron grants, $TMPDIR in search.sh); new real-v86 SEC-b tests in test/e2e/runtime.test.ts.
-Not yet verified: `vitest --project e2e` (was running at handoff), flyaux e2e, `pnpm -r build && pnpm -r run typecheck && pnpm check:graph`, k2/store/net suites. Package typecheck + assemble/exec/cron/k3 units are green.
+e2e project green (15/15). Not yet verified: flyaux e2e, `pnpm -r build && pnpm -r run typecheck && pnpm check:graph`, k2/store/net suites. Package typecheck + assemble/exec/cron/k3 units are green.
 Watch: agent TMPDIR must exist for search.sh; the e2e `store get` output format; rate test assumes 8 RPCs take < ~6 s.
