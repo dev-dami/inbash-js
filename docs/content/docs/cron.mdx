@@ -1,6 +1,139 @@
 ---
 title: cron
-description: Recurring execution with durable state in SQLite. The leader tab is the only clock.
+description: Recurring execution with durable state in SQLite. The tab that owns the scope is the only clock.
 ---
 
-Written in wave 4.
+`runtime.cron.register(spec)` stores a job in SQLite and arms it. A job is a `Controller<"job">`: you pause, resume and cancel it like any other controller, and each fire starts a [process](/docs/exec) whose parent is `job:<id>`.
+
+There is no `crond` in the guest. The scheduler runs on the host, in the one tab that owns the scope, and it is the only clock. Today one tab owns a scope; multi-tab leader election is designed but not built (see [one tab per scope](/docs/browser-limits#one-tab-per-scope)). What happens to fires that came due while the tab was closed is on [durable cron](/docs/durable-cron).
+
+## Registering a job
+
+```ts
+import { sh } from "inbash";
+
+const route = "LOS-LHR";
+
+const job = await runtime.cron.register({
+  id: "flight-search",
+  schedule: "*/5 * * * *",
+  command: sh`jq -c . /data/${route}.json`,
+  catchUp: true,
+});
+
+job.inspect().detail;   // { nextRun, missed, skipped, … }
+```
+
+| field | default | meaning |
+|---|---|---|
+| `id` | required | stable, caller-chosen: `[a-z0-9][a-z0-9-]{0,63}`; the controller id is `job:<id>` |
+| `schedule` | required | 5-field cron, a nickname such as `@hourly`, or an interval such as `@every 30s` |
+| `command` | required | a `Command` or a plain string; stored as data, rendered on each fire |
+| `tz` | UTC | IANA zone the schedule is read in, e.g. `"Africa/Lagos"` |
+| `catchUp` | `false` | what to do with fires missed while the tab was closed; see below |
+| `maxRetries` | `2` | retries per fire after a failure or an interruption |
+| `backoffMs` | `30000` | retry delay base, doubled per attempt |
+| `timeoutMs` | 10 min | per-run timeout |
+
+`register` is an upsert by `id`. Registering an existing id with a different spec updates the row and emits `job.updated`: `schedule` and `catchUp` always, any other field only if it changed. Registering a cancelled id revives it as a new lifetime. Pass `{ start: false }` as the second argument to store the job `idle` without arming it.
+
+The command is stored as canonical JSON, never as a glued string. That is why a cron row can be exported, diffed and checked on a server; see [commands are data](/docs/exec#commands-are-data).
+
+## Schedules
+
+| form | example | notes |
+|---|---|---|
+| 5-field cron | `0 7 * * 1-5` | minute, hour, day of month, month, day of week; parsed by croner |
+| nickname | `@hourly`, `@daily` | croner's nicknames |
+| `@every` | `@every 30s`, `@every 15m` | a fixed interval for while-open refresh loops; units `s`, `m` or `h`, epoch-aligned; minimum 10 s |
+
+A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every` under 10 s, rejects `register`.
+
+Two pure helpers let you preview a schedule without a runtime:
+
+```ts
+import { nextFires, catchUpCount } from "inbash";
+
+// the next three fire times, ms epoch
+nextFires("0 7 * * 1-5", Date.now(), 3, "Africa/Lagos");
+// 3: of 12 missed fires, the last 3 run
+catchUpCount({ max: 3 }, 12);
+```
+
+## Catch-up
+
+`catchUp` decides what happens to fires that came due while no tab was running the scheduler. It applies when a tab reopens and takes the scope, and also when a timer tick arrives late: a fire more than min(60 s, one period) late counts as missed and follows the same policy.
+
+| `catchUp` | missed fires | runs |
+|---|---|---|
+| `false` | all skipped | none; the next fire is the first one after now |
+| `true` | coalesced | one run, now |
+| `{ max: n }` | the last `n` kept | up to `n` runs |
+
+Every policy emits `job.missed` with `count` (fires missed) and `ran` (fires run), and adds the fires that did not run (`count - ran`) to the job's `missed` column. `job.missed` is emitted only when the tick was late or more than one fire was missed. `false` is the default because a run that was due at 03:00 is usually wrong to run at 09:00. Use `true` for "make sure it ran today" and `{ max }` when each fire carries its own work.
+
+Catch-up is only for fires missed while closed. Fires missed while the job was paused are a different thing; see the next section.
+
+## The job controller
+
+| verb | label | what happens |
+|---|---|---|
+| `start` | `arm` | persist `active`, compute `next_run`, arm the scheduler |
+| `pause` | `disarm` | no new runs; a run already executing continues |
+| `resume` | `rearm` | fires that came due while paused count as `skipped`, never caught up |
+| `cancel` | `retire` | the row is kept for audit; the active run is cancelled |
+
+```ts
+const job = runtime.cron.get("flight-search")!;
+
+// the search running now finishes; nothing new starts
+await job.pause("maintenance");
+await job.resume();               // fires due in between were skipped, not queued
+// fire now, outside the schedule (reason "manual")
+await job.run();
+await job.history(20);            // the last 20 runs as RunRow
+
+// row and runs stay; register("flight-search") revives it
+await job.cancel("retired");
+await runtime.cron.remove("flight-search");   // deletes the row and its runs
+```
+
+Pause also drops the job's pending durable retries. Pause is disarm, not freeze. It does not pause the process the job already started, because pause never cascades ([rule 5](/docs/controllers#rules)). If you want the run stopped too, pause or cancel its process. Cancel does cascade: retiring a job cancels its active run.
+
+A paused job does not remember its fires. Each fire that comes due while paused (or while `idle`) emits `job.skipped`, adds to the job's `skipped` column, and is gone. `rearm` computes the next fire after now.
+
+<div className="ib-inline-only">
+  <PageLedger page="cron" />
+</div>
+
+The job is disarmed while `process:12` is still running. The process finishes on its own. The 09:05 and 09:10 fires are skipped, and after `rearm` the next fire is a normal scheduled one.
+
+`runtime.cron` is also a namespace over every job: `list()`, `get(id)`, `observe(fn)` and `export()`.
+
+## Fires are idempotent
+
+A fire is a row in `runs` keyed by `(job_id, scheduled_for, attempt)`. Starting a run inserts that row first. A second tab, or the same tab after a reload, that tries to start the same attempt of the same fire hits the primary key and does not run it. A fire runs at most once per attempt, whatever the number of tabs and reloads.
+
+The process still has to be safe to run more than once in total: a retry is a second attempt of the same fire. Write commands so that running them again is harmless.
+
+## Retries and backoff
+
+A fire that fails (non-zero exit, a signal, `timeoutMs`) or is interrupted (its tab died mid-run) gets another attempt until its `maxRetries` retries are used up.
+
+| setting | default | effect |
+|---|---|---|
+| `maxRetries` | `2` | up to three attempts per fire in total |
+| `backoffMs` | `30000` | the first retry is due 30 s after the failure, the second 60 s after the next |
+| `timeoutMs` | 10 min | a run past this is `failed` `timeout` and counts as a failure |
+
+A retry is a `job.fired` with `reason: "retry"` and the next `attempt`. Each attempt ends in `job.settled` with `outcome` and `exitCode`. When the last attempt fails, the fire is `failed` and the job moves on to its next scheduled fire. A retry's due time is persisted in `runs.retry_at`, so a pending retry survives a reload.
+
+## Exporting jobs
+
+```ts
+// readonly JobSpec[]: id, schedule, tz, command, catchUp,
+// maxRetries, backoffMs, timeoutMs
+const specs = await runtime.cron.export();
+```
+
+`export()` returns every job definition as plain data, with the command as a `Command` value. It exists for one reason: a browser tab cannot guarantee a schedule. If a job must run whether or not anyone has the page open, hand these specs to a server and let it run them. [Durable cron](/docs/durable-cron#the-honest-limits) explains why and how.

@@ -29,7 +29,9 @@
 import type { CommandInput } from "../core/command.ts";
 import type { CatchUp, Controller, Listener, Snapshot, Unsubscribe } from "../core/controller.ts";
 import type { JobSpec } from "../core/ops.ts";
+import type { ReportOptions } from "./cron/report.ts";
 
+/** Includes JobSpec's `trust`/`grants` (DESIGNED, §11: default "agent"; ignored today). */
 export type JobInput = Omit<JobSpec, "command"> & { readonly command: CommandInput };
 
 /** The row as persisted. Column names match the spec's jobs table, plus policy columns. */
@@ -85,9 +87,16 @@ export interface CronController {
   /** Job definitions as data, for a server fallback that must guarantee the schedule. */
   readonly export: () => Promise<readonly JobSpec[]>;
   readonly observe: (listener: Listener<readonly Snapshot<"job">[]>) => Unsubscribe;
+  /**
+   * Send confirmed runs to `options.url` through the durable outbox (queued offline,
+   * flushed when the network is back, deleted only when the server acks them).
+   * `null` stops reporting; rows already queued stay for a later `report(options)`.
+   */
+  readonly report: (options: ReportOptions | null) => void;
 }
 
 /** Next fire times after `from` (ms), and how many missed fires a policy runs. Pure. */
 export { nextFires, catchUpCount, ScheduleError } from "./cron/schedule.ts";
 export { createCron } from "./cron/controller.ts";
 export type { CronDeps, CronRuntime } from "./cron/controller.ts";
+export type { ReportOptions } from "./cron/report.ts";

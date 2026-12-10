@@ -1,5 +1,5 @@
 export { DbError } from "./types.ts";
-export type { Db, DbApi, DbErrorCode, DbMethod, EventQuery, KvExpired, KvSetResult, RunClaim, RunKey, RunOutcome } from "./types.ts";
+export type { Db, DbApi, DbErrorCode, DbMethod, EventQuery, KvExpired, KvSetResult, OutboxRow, OutboxStats, RunClaim, RunKey, RunOutcome } from "./types.ts";
 export { SCHEMA_VERSION } from "./schema.ts";
 export { canonicalJsonText, toJsonText } from "./json.ts";
 export { createMemoryDb, type Clock } from "./sqlite.ts";

@@ -17,7 +17,7 @@ import type { Db } from "../../src/runtime/db/index.ts";
 import { createTestGuest } from "../../src/testing/index.ts";
 import type { TestGuest } from "../../src/testing/index.ts";
 import { createCron } from "../../src/runtime/cron.ts";
-import type { CronRuntime } from "../../src/runtime/cron.ts";
+import type { CronDeps, CronRuntime } from "../../src/runtime/cron.ts";
 
 const MACHINE_DETAIL: MachineDetail = {
   phase: "ready",
@@ -152,6 +152,8 @@ export interface TabOptions {
   readonly db?: (db: Db) => Db;
   /** Where cron reports background write errors. */
   readonly onError?: (error: unknown) => void;
+  /** Extra cron deps (report transport, jitter source, online target). */
+  readonly cron?: Pick<CronDeps, "net" | "random" | "onlineTarget">;
 }
 
 /** A db view that stops answering once `dead()` is true. */
@@ -175,7 +177,7 @@ export function createTab(shared: Db, tabId: string, guest: TestGuest = createTe
   const view = gated(shared, () => dead);
   const db = options.db ? options.db(view) : view;
   let dispatch!: Dispatch;
-  const cron = createCron({ state, db, exec, tabId, dispatch: (env) => dispatch(env), ...(options.onError ? { onError: options.onError } : {}) });
+  const cron = createCron({ state, db, exec, tabId, dispatch: (env) => dispatch(env), ...(options.onError ? { onError: options.onError } : {}), ...options.cron });
   const fail = (): never => {
     throw new Error("not wired in cron tests");
   };

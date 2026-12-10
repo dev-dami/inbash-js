@@ -69,7 +69,7 @@ These hold for every kind.
 ## A cancel cascade, as events
 
 <div className="ib-inline-only">
-  <Ledger title="ledger · cancel cascade" replay={false} />
+  <PageLedger page="controllers" />
 </div>
 
 Every change above is one line in the event stream: `seq`, then the `source` controller, then the event type and its data. A cron job fires `process:7`; the process is paused; then the job is cancelled. The job reaches `cancelled` and the cancel cascades to its paused child, which reaches `cancelled` too. Pausing the process did not pause the job, and pausing the job would not have paused the process.
@@ -93,4 +93,4 @@ Each controller change and its events are committed together with a gap-free `se
 
 ## Errors
 
-Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is what a follower tab's in-flight controllers get when the leader tab dies.
+Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is reserved for multi-tab operation, which is designed but not built: today one tab owns a scope and nothing produces it.
