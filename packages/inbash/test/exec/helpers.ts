@@ -15,6 +15,7 @@ class TestMachine extends ControllerMachine<"machine"> {
       memoryBytes: 0,
       image: { id: "test", bytesFetched: 0, bytesTotal: null },
       bootMs: null,
+      restoreMs: null,
       role: "leader",
     };
     super(state, { id: "machine:main", kind: "machine", caps: MACHINE_CAPS, label: "main", detail });

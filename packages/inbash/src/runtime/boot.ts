@@ -29,7 +29,7 @@ import { MachineController } from "./machine/controller.ts";
 import { createGuestGate } from "./machine/gate.ts";
 import { createNet } from "./net/index.ts";
 import { createStoreRuntime, isStoreRpc } from "./store/index.ts";
-import type { SnapshotMode } from "../rootfs/snapshot.ts";
+import { snapshotStore, type SnapshotMode } from "../rootfs/snapshot.ts";
 import type { CronController } from "./cron.ts";
 import type { NetController, NetPolicy } from "./network.ts";
 import type { ExecController } from "./process.ts";
@@ -59,6 +59,8 @@ export interface BootOptions {
   /** Inject a driver (default v86Driver()) or a whole Guest (tests: TestGuest). */
   readonly kernel?: KernelDriverFactory | { readonly guest: Guest };
   readonly signal?: AbortSignal;
+  /** @internal Use this Db instead of opening one (Node tests: two boots share one Db). The runtime never closes it. */
+  readonly db?: Db;
 }
 
 export interface Runtime {
@@ -142,18 +144,24 @@ export function create(options: BootOptions = {}): Runtime {
   // Node is always "memory" in v1; browsers default to "persistent" (SQLite on OPFS in a worker).
   const storage = isNode() ? "memory" : (options.storage ?? "persistent");
   const scope = options.scope ?? "default";
-  // Events committed before the db opened (create-time registrations) that are not persisted
-  // because a previous session already used their seqs.
-  let unpersistedThrough = 0;
+  // Sink batches carry the epoch they were queued in. Rebase re-stamps the pre-open events
+  // (create-time registrations) and sinks them again under new seqs, so the batches queued
+  // before it are stale: bump the epoch first and drop them.
+  let epoch = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope) : createMemoryDb();
+      const open =
+        options.db !== undefined
+          ? Promise.resolve(options.db)
+          : storage === "persistent"
+            ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope)
+            : createMemoryDb();
       // One seq space across sessions: continue above the highest persisted seq, so
       // `history` returns this session's events after the previous sessions' ones.
       opened = open.then(async (d) => {
         const max = await d.eventMaxSeq();
         if (max > 0) {
-          unpersistedThrough = state.events.seq();
+          epoch++;
           state.rebase(max);
         }
         return d;
@@ -174,15 +182,23 @@ export function create(options: BootOptions = {}): Runtime {
 
   // Committed events are mirrored to the db in order, then pruned to `persistKeep`.
   let persisted: Promise<void> = Promise.resolve();
+  /** Wait until every batch queued so far is in the db, including batches queued while waiting. */
+  const drained = async (): Promise<void> => {
+    for (let tail = persisted; ; tail = persisted) {
+      await tail;
+      if (tail === persisted) return;
+    }
+  };
   const sink = (events: readonly RuntimeEvent[]): void => {
     const last = events[events.length - 1];
     if (last === undefined) return;
+    const queuedIn = epoch;
     persisted = persisted
       .then(async () => {
-        // Wait for the open (and its rebase) before reading unpersistedThrough; a failed open was already reported by start().
+        // Wait for the open (and its rebase); a failed open was already reported by start().
         if (!(await dbReady.then(() => true, () => false))) return;
-        const fresh = events[0]!.seq > unpersistedThrough ? events : events.filter((e) => e.seq > unpersistedThrough);
-        if (fresh.length > 0) await db.eventAppend(fresh);
+        if (queuedIn !== epoch) return;
+        await db.eventAppend(events);
         if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);
       })
       .catch(onError);
@@ -191,14 +207,27 @@ export function create(options: BootOptions = {}): Runtime {
 
   // Pieces are late-bound into the machine and the handlers: the machine is the dispatch source, so it comes first.
   const gate = createGuestGate();
-  const late: { machineUp: () => void; machineDown: (m?: string) => void; open: () => Promise<void>; wake: () => void; close: () => void } = {
+  const late: {
+    machineUp: () => void;
+    machineDown: (m?: string) => void;
+    open: (o?: { readonly restored?: boolean }) => Promise<void>;
+    wake: () => void;
+    close: () => void;
+  } = {
     machineUp: () => exec.machineUp(),
     machineDown: (m) => exec.machineDown(m),
-    open: () => cron.open(),
+    open: (o) => cron.open(o),
     wake: () => cron.wake(),
     close: () => cron.close(),
   };
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
+  // Session snapshots keep the guest filesystem across reloads; golden ones only skip the cold boot.
+  const snapshotMode: SnapshotMode = options.snapshot ?? (storage === "persistent" ? "session" : "golden");
+  const hasOpfs = typeof (globalThis as { navigator?: { storage?: { getDirectory?: unknown } } }).navigator?.storage?.getDirectory === "function";
+  const snapshots =
+    snapshotMode === "off"
+      ? undefined
+      : { store: snapshotStore({ scope, backend: isNode() ? "fs" : hasOpfs ? "opfs" : "memory" }), mode: snapshotMode };
   const machine: Machine = new Machine({
     state,
     memoryBytes: options.memory ?? DEFAULT_MEMORY,
@@ -212,6 +241,7 @@ export function create(options: BootOptions = {}): Runtime {
     },
     exec: { machineUp: late.machineUp, machineDown: late.machineDown },
     cron: { open: late.open, wake: late.wake, close: late.close },
+    ...(snapshots === undefined ? {} : { snapshots }),
     onError,
   });
 
@@ -222,7 +252,8 @@ export function create(options: BootOptions = {}): Runtime {
     return async () => {
       const driver = await kernel();
       driver.onDown?.((error) => {
-        if (isTerminal(machine.inspect().status)) return;
+        // A snapshot that kills the emulator fails its restore; start tries the next on a fresh driver.
+        if (isTerminal(machine.inspect().status) || machine.inspect().detail.phase === "restoring") return;
         exec.machineDown(`the machine is down: ${error.message}`);
         cron.close();
         gate.close("shutdown");
@@ -287,7 +318,7 @@ export function create(options: BootOptions = {}): Runtime {
     tail: (limit, filter) => state.events.tail(limit, filter),
     history: async ({ after = 0, limit, filter }) => {
       if (opened === null) return state.events.history({ after, limit, ...(filter === undefined ? {} : { filter }) });
-      await persisted;
+      await drained();
       const rows = await db.eventRange({ after, limit: filter === undefined ? limit : limit * 4, ...(filter?.types === undefined ? {} : { types: filter.types }) });
       return (filter === undefined ? rows : rows.filter((e) => matches(e, filter))).slice(0, limit);
     },
@@ -301,8 +332,10 @@ export function create(options: BootOptions = {}): Runtime {
       store.dispose();
       exec.dispose();
       if (opened !== null) {
-        await persisted;
-        await (await opened).close().catch(onError);
+        // Hand over only after the last batch: the next boot starts above eventMaxSeq.
+        await drained();
+        // An injected db belongs to the caller.
+        if (options.db === undefined) await (await opened).close().catch(onError);
       }
     })());
 

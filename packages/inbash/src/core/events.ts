@@ -152,6 +152,11 @@ export interface EventLog {
   readonly deliver: (event: RuntimeEvent) => void;
   /** Continue at `seq` (RuntimeState `startSeq` / `rebase`): later events are above it; nothing before it is in the ring. */
   readonly rebase: (seq: number) => void;
+  /**
+   * Move every held event with seq > `after` up by `delta` (and `seq()` with them); returns
+   * the re-stamped copies, oldest first. Subscribers past `after` move too, so none sees a copy twice.
+   */
+  readonly restamp: (after: number, delta: number) => readonly RuntimeEvent[];
 }
 
 interface Subscriber {
@@ -263,6 +268,24 @@ export function createEventLog(retain: number, options: EventLogOptions = {}): E
       if (seq <= last) return;
       last = seq;
       count = 0;
+    },
+    restamp(after, delta) {
+      if (!(delta > 0)) return [];
+      const held: RuntimeEvent[] = [];
+      for (let seq = Math.max(after + 1, oldest()); seq <= last; seq++) {
+        const event = at(seq);
+        if (event) held.push(Object.freeze({ ...event, seq: event.seq + delta }));
+      }
+      ring.length = 0;
+      count = 0;
+      last += delta;
+      // Whoever already saw a pre-open event saw it under its old seq: skip its new copy.
+      for (const sub of subscribers) if (sub.last > after) sub.last += delta;
+      for (const event of held) {
+        ring[(event.seq - 1) % size] = event;
+        count++;
+      }
+      return held;
     },
     deliver(event) {
       for (const sub of subscribers) deliverTo(sub, event);

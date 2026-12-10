@@ -118,6 +118,8 @@ export interface MachineDetail {
   readonly memoryBytes: number;
   readonly image: { readonly id: string; readonly bytesFetched: number; readonly bytesTotal: number | null };
   readonly bootMs: number | null;
+  /** ms from start to the agent's answer after a snapshot restore; null after a cold boot. */
+  readonly restoreMs: number | null;
   readonly role: "leader" | "follower";
 }
 
