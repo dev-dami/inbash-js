@@ -367,6 +367,7 @@ fsrq() {
         d=${fa%/}; set --
         for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
           { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
           case $x in *'
 '*) ;; *) set -- "$@" "$x" ;; esac
         done
@@ -375,6 +376,7 @@ fsrq() {
         # (a plain record starts with a stat type name, never N).
         for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
           { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
           case $x in *'
 '*) { printf 'N%s|' "$(stat -c '%F|%s|%a|%u|%g|%Y' -- "$x" 2>/dev/null)"
                 printf '%s\n' "$x" | sed ':a;N;$!ba;s/\\/\\\\/g;s/\n/\\n/g'; } >> "$o" ;; esac
@@ -388,6 +390,11 @@ fsrq() {
       else mkdir ${fc:+-m "$fc"} -- "$fa" > "$o" 2>&1; fi
       fsq B "$ft" $? ;;
     rm)
+      # Refuse / and anything that resolves to it ("/.", "/..", "//", "/a/..").
+      n=0; oIFS=$IFS; IFS=/; set -f
+      for x in $fa; do case $x in ''|.) ;; ..) [ $n -gt 0 ] && n=$((n - 1));; *) n=$((n + 1));; esac; done
+      IFS=$oIFS; set +f
+      [ $n -eq 0 ] && { fsq P "$ft" 1 EINVAL; return; }
       if [ "$fc" != 1 ] && [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
       if [ "$fb" != 1 ] && [ -d "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 EISDIR; return; fi
       r=; [ "$fb" = 1 ] && r=-r
@@ -397,10 +404,13 @@ fsrq() {
       if [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
       mv -f -T -- "$fa" "$fb" > "$o" 2>&1; fsq B "$ft" $? ;;
     wbeg)
-      d=${fa%/*}; d=${d:-/}; s=ok
+      d=${fa%/*}; d=${d:-/}; s=ok wt=
       [ "$fc" = 1 ] && [ ! -d "$d" ] && mkdir -p -- "$d" 2>/dev/null
-      if [ ! -d "$d" ]; then s=ENOENT; elif [ -d "$fa" ]; then s=EISDIR; else : > "$d/.inbash-w$ft" 2>/dev/null || s=EIO; fi
-      printf '%s\n%s\n%s\n%s\n' "$s" "$d/.inbash-w$ft" "$fa" "$fb" > "$R/fs.$ft.w" ;;
+      if [ ! -d "$d" ]; then s=ENOENT; elif [ -d "$fa" ]; then s=EISDIR; else
+        # Unpredictable name, created O_EXCL by mktemp (never follows a planted link).
+        wt=$(mktemp -p "$d" ".inbash-w$ft.XXXXXX" 2>/dev/null) && [ -f "$wt" ] && [ ! -L "$wt" ] || { s=EIO; wt="$d/.inbash-w$ft"; }
+      fi
+      printf '%s\n%s\n%s\n%s\n' "$s" "${wt:-$d/.inbash-w$ft}" "$fa" "$fb" > "$R/fs.$ft.w" ;;
     wsync)
       s=EPROTO; IFS= read -r s 2>/dev/null < "$R/fs.$fa.w"
       if [ -f "$R/fs.$fa.e" ]; then fsq P "$ft" 1 ENOSPC; elif [ "$s" = ok ]; then fsq P "$ft" 0; else fsq P "$ft" 1 "$s"; fi ;;
@@ -421,7 +431,7 @@ fsrq() {
       [ -e "$fa" ] || { fsq P "$ft" 1 ENOENT; return; }
       # Own session (setsid execs in place: this subshell is no group leader), so unwatch
       # and REAP kill inotifyd and its forwarding loop as one group.
-      setsid sh -c 'inotifyd - "$1:nwdmyDM" 2>/dev/null | while IFS= read -r l; do echo "E $2 $l" >> "$3"; done' sh "$fa" "$ft" "$Q" < /dev/null > /dev/null 2>&1 &
+      setsid sh -c 'inotifyd - "$1:nwdmyDM" 2>/dev/null | while IFS= read -r l; do printf '"'"'E %s %s\n'"'"' "$2" "$l" >> "$3"; done' sh "$fa" "$ft" "$Q" < /dev/null > /dev/null 2>&1 &
       echo $! > "$R/fsw.$ft"
       fsq P "$ft" 0 ;;
     unwatch)

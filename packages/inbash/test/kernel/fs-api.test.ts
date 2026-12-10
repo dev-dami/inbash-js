@@ -122,6 +122,54 @@ describe("createFs on v86", () => {
     expect(seen.some((e) => e.kind === "delete")).toBe(true);
   });
 
+  it("R1: planted /tmp/.inbash-w* symlinks never get written through (root file sha unchanged)", async () => {
+    await run(m.guest, "echo precious > /root/precious && chmod 600 /root/precious && mkdir -p /tmp/pl");
+    const before = (await run(m.guest, "sha256sum /root/precious; stat -c %a /root/precious")).stdout;
+    const plant = [
+      "for i in $(seq 0 300); do ln -sf /root/precious /tmp/.inbash-w$i; done",
+      "for i in $(seq 0 300); do ln -sf /root/precious /tmp/pl/.inbash-w$i; done",
+      "ln -sf /root/precious /tmp/.inbash-w; ln -sf /root/precious /tmp/.inbash-w.AAAAAA",
+    ].join("; ");
+    await run(m.guest, plant, undefined, "agent");
+    const planted = await run(m.guest, "ls -la /tmp/.inbash-w5 /tmp/pl/.inbash-w5");
+    expect(planted.stdout).toContain("/root/precious");
+    for (let i = 0; i < 5; i++) {
+      await fs.writeFile("/tmp/x", `data${i}`);
+      await fs.writeFile("/tmp/pl/x", `data${i}`);
+    }
+    expect(await fs.readFile("/tmp/x", { encoding: "utf8" })).toBe("data4");
+    const after = (await run(m.guest, "sha256sum /root/precious; stat -c %a /root/precious")).stdout;
+    expect(after).toBe(before);
+    expect((await fs.list("/tmp")).some((e) => /\.inbash-w\d+\./.test(e.path))).toBe(false);
+  });
+
+  it("R2: rm refuses / and anything that resolves to it", async () => {
+    for (const p of ["/", "/.", "/..", "//", "/./", "/a/..", "/../.."]) {
+      await expect(fs.rm(p, { recursive: true, force: true }), p).rejects.toMatchObject({ code: "EINVAL" });
+    }
+    // Guest-side too: send the raw verb, bypassing the host check.
+    for (const p of ["/", "/.", "//", "/a/..", "/x/../.."]) {
+      const r = await m.guest.fs!.call("rm", [p, "1", "1"]);
+      expect(r.exit, p).toBe(1);
+    }
+    expect((await run(m.guest, "ls /bin/sh /etc/passwd")).stdout).toContain("/bin/sh");
+  });
+
+  it("agent-trust process cannot inject FS frames: the host FIFO is root-only and the relay forwards only RPCA", async () => {
+    const r = await run(
+      m.guest,
+      "echo 'P 1 0' > /tmp/inbash/rpcq.fifo; echo a=$?; echo 'E 1 x' > /tmp/inbash/rpcq.fifo; echo b=$?; printf 'INB2 FSRP 0000000001 0000000003\\n0\\n' > /tmp/inbash/rpcq.fifo; echo c=$?; ls /tmp/inbash/ 2>&1 | head -3",
+      undefined,
+      "agent",
+    );
+    expect(r.stdout).toMatch(/a=[1-9]/);
+    expect(r.stdout).toMatch(/b=[1-9]/);
+    expect(r.stdout).toMatch(/c=[1-9]/);
+    // Frame types a relay forwards are numeric tags only; a forged numeric line from an
+    // agent's own FIFO is attributed to its own run (covered in sec.test.ts).
+    await expect(fs.stat("/tmp")).resolves.toMatchObject({ type: "dir" });
+  });
+
   it("fs.write events carry no content", () => {
     expect(events.length).toBeGreaterThan(3);
     for (const e of events) expect(Object.keys(e).sort()).toEqual(["path", "sha256", "size"]);

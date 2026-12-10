@@ -72,13 +72,23 @@ export interface FsDeps {
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
-const TEMP = /(^|\/)\.inbash-w\d+$/;
+const TEMP = /(^|\/)\.inbash-w\d+(\.[A-Za-z0-9]{6})?$/;
 
 function norm(path: string): string {
   if (typeof path !== "string" || !path.startsWith("/")) throw new FsError("EINVAL", `fs: path must be absolute: ${JSON.stringify(path)}`);
   if (/[\0\n]/.test(path)) throw new FsError("EINVAL", "fs: path contains NUL or newline");
   if (utf8.encode(path).length > 1024) throw new FsError("EINVAL", "fs: path longer than 1024 bytes");
   return path.length > 1 ? path.replace(/\/+$/, "") || "/" : path;
+}
+
+function resolvesToRoot(p: string): boolean {
+  let depth = 0;
+  for (const c of p.split("/")) {
+    if (c === "" || c === ".") continue;
+    if (c === "..") depth = Math.max(0, depth - 1);
+    else depth++;
+  }
+  return depth === 0;
 }
 
 function fail(r: { readonly exit: number; readonly body: Uint8Array }, what: string): never {
@@ -205,6 +215,7 @@ export function createFs(deps: FsDeps): FsApi {
     },
     async rm(path, options) {
       const p = norm(path);
+      if (resolvesToRoot(p)) throw new FsError("EINVAL", "fs rm: refusing to remove /");
       const r = await call("rm", [p, options?.recursive ? "1" : "0", options?.force ? "1" : "0"]);
       if (r.exit !== 0) fail(r, `rm ${p}`);
     },
