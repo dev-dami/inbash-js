@@ -67,6 +67,23 @@ const sqliteWasm = {
   },
 };
 
+/**
+ * Both worker entries. App bundlers (Next 16 Turbopack, webpack) compile the prebuilt
+ * workers as app code: they constant-fold `typeof window` / `typeof document` to
+ * "object" and inject a `process` polyfill, so v86 takes its DOM/Node paths inside
+ * the worker ("window is not defined"). `typeof globalThis.<name>` reads the worker's
+ * real global, has the same meaning there, and is never folded. The build fails if a
+ * bare probe survives (`pnpm check:graph` re-checks the emitted files).
+ */
+const opaqueProbes = {
+  name: "inbash:opaque-env-probes",
+  renderChunk(code: string) {
+    const out = code.replace(/\btypeof\s+(window|document|process)\b/g, "typeof globalThis.$1");
+    if (/\btypeof\s+(window|document|process)\b/.test(out)) throw new Error("inbash:opaque-env-probes: bare typeof probe survived");
+    return { code: out, map: null };
+  },
+};
+
 export default defineConfig([
   {
     ...shared,
@@ -95,7 +112,7 @@ export default defineConfig([
     // The first config cleans dist; this one only adds its file.
     clean: false,
     deps: { alwaysBundle: ["v86"], onlyBundle: ["v86"] },
-    plugins: [stubNodeBuiltins],
+    plugins: [stubNodeBuiltins, opaqueProbes],
     banner: NOTICE_BANNER,
     // The bundle has no imports or exports left; `export {}` marks it as ESM for publint
     // (it would otherwise read rolldown's `typeof require` helper as CJS).
@@ -109,7 +126,7 @@ export default defineConfig([
     platform: "browser",
     clean: false,
     deps: { alwaysBundle: ["@sqlite.org/sqlite-wasm"], onlyBundle: ["@sqlite.org/sqlite-wasm"] },
-    plugins: [sqliteWasm],
+    plugins: [sqliteWasm, opaqueProbes],
     banner: NOTICE_BANNER,
     outputOptions: { codeSplitting: false, footer: "export {};" },
   },
