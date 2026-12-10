@@ -59,6 +59,8 @@ export interface BootOptions {
   /** Inject a driver (default v86Driver()) or a whole Guest (tests: TestGuest). */
   readonly kernel?: KernelDriverFactory | { readonly guest: Guest };
   readonly signal?: AbortSignal;
+  /** @internal Use this Db instead of opening one (Node tests: two boots share one Db). The runtime never closes it. */
+  readonly db?: Db;
 }
 
 export interface Runtime {
@@ -142,18 +144,24 @@ export function create(options: BootOptions = {}): Runtime {
   // Node is always "memory" in v1; browsers default to "persistent" (SQLite on OPFS in a worker).
   const storage = isNode() ? "memory" : (options.storage ?? "persistent");
   const scope = options.scope ?? "default";
-  // Events committed before the db opened (create-time registrations) that are not persisted
-  // because a previous session already used their seqs.
-  let unpersistedThrough = 0;
+  // Sink batches carry the epoch they were queued in. Rebase re-stamps the pre-open events
+  // (create-time registrations) and sinks them again under new seqs, so the batches queued
+  // before it are stale: bump the epoch first and drop them.
+  let epoch = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope) : createMemoryDb();
+      const open =
+        options.db !== undefined
+          ? Promise.resolve(options.db)
+          : storage === "persistent"
+            ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope)
+            : createMemoryDb();
       // One seq space across sessions: continue above the highest persisted seq, so
       // `history` returns this session's events after the previous sessions' ones.
       opened = open.then(async (d) => {
         const max = await d.eventMaxSeq();
         if (max > 0) {
-          unpersistedThrough = state.events.seq();
+          epoch++;
           state.rebase(max);
         }
         return d;
@@ -177,12 +185,13 @@ export function create(options: BootOptions = {}): Runtime {
   const sink = (events: readonly RuntimeEvent[]): void => {
     const last = events[events.length - 1];
     if (last === undefined) return;
+    const queuedIn = epoch;
     persisted = persisted
       .then(async () => {
-        // Wait for the open (and its rebase) before reading unpersistedThrough; a failed open was already reported by start().
+        // Wait for the open (and its rebase); a failed open was already reported by start().
         if (!(await dbReady.then(() => true, () => false))) return;
-        const fresh = events[0]!.seq > unpersistedThrough ? events : events.filter((e) => e.seq > unpersistedThrough);
-        if (fresh.length > 0) await db.eventAppend(fresh);
+        if (queuedIn !== epoch) return;
+        await db.eventAppend(events);
         if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);
       })
       .catch(onError);
@@ -302,7 +311,8 @@ export function create(options: BootOptions = {}): Runtime {
       exec.dispose();
       if (opened !== null) {
         await persisted;
-        await (await opened).close().catch(onError);
+        // An injected db belongs to the caller.
+        if (options.db === undefined) await (await opened).close().catch(onError);
       }
     })());
 

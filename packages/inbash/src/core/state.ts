@@ -70,6 +70,8 @@ export interface StateWriter extends RuntimeState {
    * db is open, after the create-time registrations).
    */
   readonly rebase: (startSeq: number) => void;
+  /** @internal The current snapshot of `controller` (undefined once evicted or re-registered by another controller). */
+  readonly snapshotOf: <K extends Kind>(controller: Controller<K>) => Snapshot<K> | undefined;
 }
 
 export interface StateOptions {
@@ -205,6 +207,10 @@ export function createState(options: StateOptions = {}): StateWriter {
       observers.add(observer);
       return () => observers.delete(observer);
     },
+    snapshotOf<K extends Kind>(controller: Controller<K>) {
+      const entry = entries.get(controller.id);
+      return entry !== undefined && entry.controller === (controller as unknown as AnyController) ? (entry.snapshot as unknown as Snapshot<K>) : undefined;
+    },
     rebase(startSeq) {
       if (!Number.isFinite(startSeq) || !(Math.trunc(startSeq) > base)) return;
       const delta = Math.trunc(startSeq) - base;
@@ -217,10 +223,12 @@ export function createState(options: StateOptions = {}): StateWriter {
         return;
       }
       // Pre-open events (create-time registrations) move above the persisted max and go to
-      // the sink again under the new seqs. Controller snapshots keep their pre-open seq
-      // until their next commit (controllers cache their snapshot; seqs only order commits).
+      // the sink again under the new seqs; so do the snapshots committed with them.
       const moved = log.restamp(from, delta);
       seq += delta;
+      for (const entry of entries.values()) {
+        if (entry.snapshot.seq > from) entry.snapshot = Object.freeze({ ...entry.snapshot, seq: entry.snapshot.seq + delta });
+      }
       view = null;
       if (options.sink && moved.length > 0) {
         try {
