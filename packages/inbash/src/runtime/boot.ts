@@ -147,7 +147,7 @@ export function create(options: BootOptions = {}): Runtime {
   let unpersistedThrough = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }) : createMemoryDb();
+      const open = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope) : createMemoryDb();
       // One seq space across sessions: continue above the highest persisted seq, so
       // `history` returns this session's events after the previous sessions' ones.
       opened = open.then(async (d) => {
@@ -179,6 +179,8 @@ export function create(options: BootOptions = {}): Runtime {
     if (last === undefined) return;
     persisted = persisted
       .then(async () => {
+        // Wait for the open (and its rebase) before reading unpersistedThrough; a failed open was already reported by start().
+        if (!(await dbReady.then(() => true, () => false))) return;
         const fresh = events[0]!.seq > unpersistedThrough ? events : events.filter((e) => e.seq > unpersistedThrough);
         if (fresh.length > 0) await db.eventAppend(fresh);
         if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);

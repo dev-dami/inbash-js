@@ -12,11 +12,12 @@ interface BootReport {
 
 let runtime: Runtime | null = null;
 
-async function boot(): Promise<BootReport> {
+async function boot(scope?: string): Promise<BootReport> {
   if (runtime !== null) throw new Error("harness: already booted");
   const t0 = performance.now();
   const rt = create({
     storage: "persistent",
+    ...(scope === undefined ? {} : { scope }),
     image: { url: "/image/manifest.json" },
     kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
   });
@@ -32,6 +33,10 @@ async function boot(): Promise<BootReport> {
   });
   try {
     await rt.machine.start();
+  } catch (error) {
+    runtime = null;
+    await rt.shutdown().catch(() => undefined);
+    throw error;
   } finally {
     stop();
   }
@@ -63,6 +68,12 @@ async function shutdown(): Promise<void> {
   await rt?.shutdown();
 }
 
+/** Every persisted event's seq (this and previous sessions), oldest first. */
+async function historySeqs(): Promise<number[]> {
+  const events = await live().events.history({ after: 0, limit: 100_000 });
+  return events.map((e) => e.seq);
+}
+
 function detail(): unknown {
   return live().machine.inspect();
 }
@@ -78,4 +89,4 @@ async function imageCache(): Promise<string[]> {
   return names;
 }
 
-(globalThis as unknown as { harness: unknown }).harness = { boot, exec, storeSet, storeGet, shutdown, detail, imageCache };
+(globalThis as unknown as { harness: unknown }).harness = { boot, exec, storeSet, storeGet, shutdown, detail, imageCache, historySeqs };

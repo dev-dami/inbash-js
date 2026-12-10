@@ -3,7 +3,6 @@
  * statements cached per SQL text, transactions where atomicity matters.
  * Used in-process in Node (in-memory) and inside the browser worker (opfs-sahpool).
  */
-import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
 import type { BindingSpec, Database, PreparedStatement, Sqlite3Static, SqlValue } from "@sqlite.org/sqlite-wasm";
 import type { EventType, RuntimeEvent } from "../../core/events.ts";
 import type { Json } from "../../core/ops.ts";
@@ -456,9 +455,9 @@ export class SqliteDb implements DbApi {
 }
 
 let module: Promise<Sqlite3Static> | undefined;
-/** The sqlite-wasm module, initialised once per realm. */
+/** The sqlite-wasm module, initialised once per realm. Dynamic import keeps it out of the main bundle. */
 export function loadSqlite(): Promise<Sqlite3Static> {
-  module ??= sqlite3InitModule();
+  module ??= import("@sqlite.org/sqlite-wasm").then((mod) => mod.default());
   return module;
 }
 

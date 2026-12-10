@@ -1,5 +1,5 @@
 // The built package in real Chromium: v86 in a Worker, OPFS SQLite, image from a URL, persistence across a reload.
-import { chromium, type Browser, type ConsoleMessage, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type ConsoleMessage, type Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startServer, type TestServer } from "./server.ts";
 
@@ -13,7 +13,8 @@ interface BootReport {
 }
 
 type Harness = {
-  boot(): Promise<BootReport>;
+  boot(scope?: string): Promise<BootReport>;
+  historySeqs(): Promise<number[]>;
   exec(cmd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
   storeSet(name: string, key: string, value: unknown): Promise<void>;
   storeGet(name: string, key: string): Promise<unknown>;
@@ -24,12 +25,13 @@ type Harness = {
 
 let server: TestServer;
 let browser: Browser;
+let context: BrowserContext;
 let page: Page;
 const errors: string[] = [];
 const logs: string[] = [];
 
-const h = <R>(fn: (harness: Harness, arg: never) => Promise<R>, arg?: unknown): Promise<R> =>
-  page.evaluate(
+const h = <R>(fn: (harness: Harness, arg: never) => Promise<R>, arg?: unknown, on: Page = page): Promise<R> =>
+  on.evaluate(
     ([src, a]) => {
       const f = new Function(`return (${src})`)() as (harness: unknown, arg: unknown) => Promise<unknown>;
       return f((globalThis as unknown as { harness: unknown }).harness, a);
@@ -37,14 +39,14 @@ const h = <R>(fn: (harness: Harness, arg: never) => Promise<R>, arg?: unknown): 
     [fn.toString(), arg] as const,
   ) as Promise<R>;
 
-async function openPage(): Promise<void> {
-  await page.waitForFunction(() => "harness" in globalThis, undefined, { timeout: 30_000 });
+async function openPage(on: Page = page): Promise<void> {
+  await on.waitForFunction(() => "harness" in globalThis, undefined, { timeout: 30_000 });
 }
 
 beforeAll(async () => {
   server = await startServer();
   browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext();
+  context = await browser.newContext();
   page = await context.newPage();
   const onConsole = (msg: ConsoleMessage): void => {
     const line = `[${msg.type()}] ${msg.text()}`;
@@ -69,6 +71,7 @@ afterAll(async () => {
 
 describe("browser: built package in Chromium", () => {
   const bootMs: number[] = [];
+  let firstSeqs: number[] = [];
 
   it("first boot: image fetched over HTTP, machine ready", async () => {
     const r = await h((x) => x.boot());
@@ -98,6 +101,8 @@ describe("browser: built package in Chromium", () => {
   it("store set, shutdown, reload, boot again from the OPFS image cache, get", async () => {
     await h((x) => x.storeSet("flights", "k", { v: 1 }));
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
+    firstSeqs = await h((x) => x.historySeqs());
+    expect(firstSeqs.length).toBeGreaterThan(0);
     await h((x) => x.shutdown());
     const cache = await h((x) => x.imageCache());
     expect(cache.length).toBeGreaterThanOrEqual(2);
@@ -114,6 +119,31 @@ describe("browser: built package in Chromium", () => {
     expect(server.hits.get("/image/initrd.gz")).toBe(1);
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
     console.log(`bootMs: first=${bootMs[0]} second=${bootMs[1]}`);
+  });
+
+  it("reload: event seq continues above the previous session, history spans both", async () => {
+    await h((x) => x.exec("true"));
+    const seqs = await h((x) => x.historySeqs());
+    const prevMax = Math.max(...firstSeqs);
+    const newer = seqs.filter((s) => s > prevMax);
+    expect(newer.length).toBeGreaterThan(0);
+    expect(seqs.filter((s) => s <= prevMax).length).toBeGreaterThan(0);
+    expect(seqs).toEqual([...new Set(seqs)].sort((a, b) => a - b));
+  });
+
+  it("second tab on the same scope: boot rejects readably, first tab keeps working", async () => {
+    const other = await context.newPage();
+    try {
+      await other.goto(server.url);
+      await openPage(other);
+      const message = await h((x) => x.boot().then(() => "booted", (e: unknown) => String((e as Error).message ?? e)), undefined, other);
+      expect(message).toMatch(/scope default is open in another tab/);
+    } finally {
+      await other.close();
+    }
+    const r = await h((x) => x.exec("echo still"));
+    expect(r.stdout.trim()).toBe("still");
+    expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
   });
 
   it("no console errors in the page or its workers", () => {

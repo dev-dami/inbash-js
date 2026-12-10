@@ -7,7 +7,10 @@ import { connectDb } from "./client.ts";
 import type { OpenArgs } from "./protocol.ts";
 import type { Db } from "./types.ts";
 
-export async function openOpfsDb(open: OpenArgs = {}): Promise<Db> {
+/** sahpool holds OPFS sync access handles exclusively: a second tab on the same directory fails with this. */
+const TAKEN = /Access Handles cannot be created|NoModificationAllowedError/;
+
+export async function openOpfsDb(open: OpenArgs = {}, scope = "default"): Promise<Db> {
   const storage = (globalThis as { navigator?: { storage?: StorageManager } }).navigator?.storage;
   if (typeof Worker !== "function" || typeof storage?.getDirectory !== "function") {
     throw new Error('storage "persistent" needs Web Workers and OPFS (a browser); pass storage: "memory"');
@@ -26,6 +29,7 @@ export async function openOpfsDb(open: OpenArgs = {}): Promise<Db> {
     db = await Promise.race([connectDb(worker, open), failed]);
   } catch (error) {
     worker.terminate();
+    if (TAKEN.test(String((error as Error)?.message ?? error))) throw new Error(`scope ${scope} is open in another tab`, { cause: error });
     throw error;
   }
   const close = db.close;
