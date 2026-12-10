@@ -81,8 +81,8 @@ export interface Reporter {
   readonly stop: () => void;
 }
 
-export const REPORT_BASE_MS = 5_000;
-export const REPORT_CAP_MS = 15 * 60_000;
+export const REPORT_BASE_MS: number = 5_000;
+export const REPORT_CAP_MS: number = 15 * 60_000;
 /** Longest Retry-After honoured; a larger value is clamped. */
 const MAX_RETRY_AFTER_MS = 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -177,8 +177,9 @@ export function createReporter(deps: ReporterDeps): Reporter {
 
   function kick(reason: KickReason): void {
     if (!options || !active) return;
+    // Any 2xx kicks "net"; it only matters after a send failed for want of a network.
+    if (reason === "net" && (!networkDown || inFlight !== null)) return;
     if ((reason === "online" || reason === "net") && networkDown) {
-      if (reason === "net" && inFlight !== null) return;
       failures = 0;
       backoffUntil = 0;
       networkDown = false;

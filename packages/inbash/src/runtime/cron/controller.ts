@@ -26,11 +26,13 @@ import type { Dispatch, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../.
 import { defaultOnError } from "../../core/events.ts";
 import type { EventMap } from "../../core/events.ts";
 import type { PendingEvent, StateWriter } from "../../core/state.ts";
-import type { Db } from "../db/types.ts";
+import type { Db, RunKey, RunOutcome } from "../db/types.ts";
 import type { ExecController, ExecResult, Process } from "../process.ts";
 import type { CronController, Job, JobInput, JobRow, RunRow } from "../cron.ts";
 import { catchUpCount, firesIn, parseSchedule } from "./schedule.ts";
 import type { Schedule } from "./schedule.ts";
+import { createReporter } from "./report.ts";
+import type { OnlineTarget, ReportNet, ReportOptions } from "./report.ts";
 
 export interface CronDeps {
   readonly state: StateWriter;
@@ -48,6 +50,14 @@ export interface CronDeps {
   readonly leaseMs?: number;
   /** Where background write errors go (counters, lease renewals). Default `reportError`, else `console.error`. */
   readonly onError?: (error: unknown) => void;
+  /** Transport for `cron.report` (the runtime's net gateway, so its policy applies). Without it sends fail as offline. */
+  readonly net?: ReportNet;
+  /** Controller the `job.report*` events are committed on. Default "machine:main"; silent when it is not registered. */
+  readonly source?: ControllerId;
+  /** [0, 1) for report jitter. Default Math.random. */
+  readonly random?: () => number;
+  /** Fires `online` (a reporter flush trigger). Default `globalThis` when it has addEventListener (a window or worker). */
+  readonly onlineTarget?: OnlineTarget;
 }
 
 export interface CronRuntime {
@@ -67,6 +77,8 @@ export interface CronRuntime {
   readonly wake: () => void;
   /** Stop scheduling (leader lost, tab unloading). Rows stay as they are. */
   readonly close: () => void;
+  /** @internal Flush the report outbox now (respecting the token bucket and backoff). */
+  readonly flushReport: () => Promise<void>;
 }
 
 /** Spec fields compared on re-register; a difference emits job.updated. */
@@ -97,6 +109,8 @@ interface Scheduler {
   /** A durable retry is due at `at`: wake the timer for it. */
   readonly retryAt: (at: number) => void;
   readonly onError: (error: unknown) => void;
+  /** Settle a run row; with reporting on, also append its outbox row in the same transaction. */
+  readonly settle: (key: RunKey, outcome: RunOutcome, retryAt?: number | null) => Promise<boolean>;
 }
 
 type Key = { readonly job_id: string; readonly scheduled_for: number; readonly attempt: number };
@@ -251,7 +265,7 @@ class JobMachine extends ControllerMachine<"job"> {
     const events: PendingEvent[] = [];
     for (const at of last) {
       const key = { job_id: this.row.id, scheduled_for: at, attempt: 0 };
-      if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await db.runSettle(key, { status: "skipped" });
+      if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await this.#cron.settle(key, { status: "skipped" });
       events.push({ type: "job.skipped", data: { job: this.row.id, scheduledFor: at } });
     }
     await this.count({ skipped: count });
@@ -268,7 +282,7 @@ class JobMachine extends ControllerMachine<"job"> {
     for (const run of await db.runsPendingRetry(Number.MAX_SAFE_INTEGER)) {
       if (run.job_id !== this.row.id) continue;
       const key = { job_id: run.job_id, scheduled_for: run.scheduled_for, attempt: run.attempt + 1 };
-      if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await db.runSettle(key, { status: "skipped" });
+      if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await this.#cron.settle(key, { status: "skipped" });
     }
   }
 
@@ -336,7 +350,7 @@ class JobMachine extends ControllerMachine<"job"> {
   async recover(run: RunRow): Promise<void> {
     const retry = this.active && run.attempt < this.row.max_retries;
     const key = { job_id: run.job_id, scheduled_for: run.scheduled_for, attempt: run.attempt };
-    if (!(await this.#cron.deps.db.runSettle(key, { status: retry ? "interrupted" : "failed" }, retry ? this.#cron.now() : null))) return;
+    if (!(await this.#cron.settle(key, { status: retry ? "interrupted" : "failed" }, retry ? this.#cron.now() : null))) return;
     if (retry) await this.persist({ retries: this.row.retries + 1 });
     this.sync([{ type: "job.recovered", data: { scheduledFor: run.scheduled_for, outcome: retry ? "retry" : "failed" } }]);
     if (retry) this.enqueue({ scheduledFor: run.scheduled_for, attempt: run.attempt + 1, reason: "retry" }, true);
@@ -381,7 +395,7 @@ class JobMachine extends ControllerMachine<"job"> {
         // retries it even past maxRetries (it never ran, so it used no attempt).
         this.#busy = false;
         fire.started?.reject(new ControllerError("cancelled", this.id, `scheduler closed before run ${fire.scheduledFor}#${fire.attempt} of ${this.id} started`));
-        await db.runSettle(key, { status: "interrupted" }, this.#cron.now());
+        await this.#cron.settle(key, { status: "interrupted" }, this.#cron.now());
         return;
       }
       this.#beat(key);
@@ -399,7 +413,7 @@ class JobMachine extends ControllerMachine<"job"> {
       try {
         // exec failed after the claim: the run failed before it started.
         if (claimed && !this.#cron.closed()) await this.#finish(fire, key, false, null);
-        else if (claimed) await db.runSettle(key, { status: "failed" });
+        else if (claimed) await this.#cron.settle(key, { status: "failed" });
       } finally {
         this.#busy = false;
         void this.#pump();
@@ -454,7 +468,7 @@ class JobMachine extends ControllerMachine<"job"> {
     const closed = this.#cron.closed();
     try {
       if (closed) {
-        await this.#cron.deps.db.runSettle(key, { status: ok ? "succeeded" : "failed", exit_code: exitCode }, ok || cancelled ? null : this.#retryAt(fire));
+        await this.#cron.settle(key, { status: ok ? "succeeded" : "failed", exit_code: exitCode }, ok || cancelled ? null : this.#retryAt(fire));
         this.#activeRun = null;
         this.#activeKey = null;
       } else await this.#finish(fire, key, ok, exitCode, cancelled);
@@ -477,7 +491,7 @@ class JobMachine extends ControllerMachine<"job"> {
     // retires, or of the process itself) is final: `failed` with no retry_at is never retried.
     const status = ok ? "succeeded" : "failed";
     const retryAt = ok || retired || cancelled ? null : this.#retryAt(fire);
-    await this.#cron.deps.db.runSettle(key, { status, exit_code: exitCode }, retryAt);
+    await this.#cron.settle(key, { status, exit_code: exitCode }, retryAt);
     if (ok && this.row.retries !== 0) await this.persist({ retries: 0 });
     if (retryAt !== null) await this.persist({ retries: this.row.retries + 1 });
     this.#activeRun = null;
@@ -500,6 +514,28 @@ export function createCron(deps: CronDeps): CronRuntime {
   let opened = false;
   let chain: Promise<void> = Promise.resolve();
   let onVisible: (() => void) | null = null;
+  let offNet: (() => void) | null = null;
+  const onError = deps.onError ?? defaultOnError;
+  const source: ControllerId = deps.source ?? "machine:main";
+  const globalTarget = globalThis as Partial<OnlineTarget>;
+  const reporter = createReporter({
+    db: deps.db,
+    net: deps.net,
+    now,
+    random: deps.random ?? Math.random,
+    emit: (events) => {
+      if (deps.state.get(source)) deps.state.commit(source, {}, events);
+    },
+    onError,
+    target: deps.onlineTarget ?? (typeof globalTarget.addEventListener === "function" ? (globalThis as unknown as OnlineTarget) : undefined),
+  });
+
+  const settle = async (key: RunKey, outcome: RunOutcome, retryAt: number | null = null): Promise<boolean> => {
+    if (!reporter.enabled()) return deps.db.runSettle(key, outcome, retryAt);
+    const settled = await deps.db.outboxAppendInSettle(key, outcome, retryAt);
+    if (settled) reporter.kick("settle");
+    return settled;
+  };
 
   /** Scheduler work (open, ticks) runs one at a time. */
   const serial = (work: () => Promise<void>): Promise<void> => {
@@ -525,7 +561,8 @@ export function createCron(deps: CronDeps): CronRuntime {
     closed: () => closed,
     arm,
     leaseMs: deps.leaseMs ?? 30_000,
-    onError: deps.onError ?? defaultOnError,
+    onError,
+    settle,
     retryAt: (at) => {
       retryWake = retryWake === null ? at : Math.min(retryWake, at);
       arm();
@@ -552,7 +589,7 @@ export function createCron(deps: CronDeps): CronRuntime {
       // before its heartbeat renews the lease; this guard keeps it running.
       if (job && run.lease_tab === deps.tabId && job.owns(run)) continue;
       if (job) await job.recover(run);
-      else await deps.db.runSettle(run, { status: "failed" });
+      else await settle(run, { status: "failed" });
     }
   };
 
@@ -698,6 +735,7 @@ export function createCron(deps: CronDeps): CronRuntime {
       await deps.db.jobDelete(id);
     },
     export: async () => (await deps.db.jobList()).map(specFromRow),
+    report: (options: ReportOptions | null) => reporter.configure(options),
     observe: (listener) => {
       let last = "";
       const emit = (): void => {
@@ -738,6 +776,14 @@ export function createCron(deps: CronDeps): CronRuntime {
           };
           doc.addEventListener("visibilitychange", onVisible);
         }
+        // A 2xx from any request means the network is back: retry a send that failed offline.
+        offNet ??= deps.state.events.subscribe(
+          (event) => {
+            if (event.type === "request.response" && event.data.httpStatus >= 200 && event.data.httpStatus < 300) reporter.kick("net");
+          },
+          { filter: { types: ["request.response"] } },
+        );
+        reporter.start();
       }),
     wake,
     close: () => {
@@ -748,7 +794,11 @@ export function createCron(deps: CronDeps): CronRuntime {
       const doc = (globalThis as { document?: Document }).document;
       if (doc && onVisible) doc.removeEventListener("visibilitychange", onVisible);
       onVisible = null;
+      offNet?.();
+      offNet = null;
+      reporter.stop();
     },
+    flushReport: () => reporter.flush(),
   };
 
   function wake(): void {

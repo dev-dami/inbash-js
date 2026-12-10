@@ -284,7 +284,7 @@ export function create(options: BootOptions = {}): Runtime {
   const exec = createExecRuntime({ state, guest: gate, dispatch: dispatchEnv, rpc });
   const store = createStoreRuntime({ state, db, dispatch: dispatchEnv, source: "machine:main" });
   const net = createNet({ state, dispatch: dispatchEnv, kv: db, policy, onError });
-  const cron = createCron({ state, db, exec: exec.exec, tabId, dispatch: dispatchEnv, onError });
+  const cron = createCron({ state, db, exec: exec.exec, tabId, dispatch: dispatchEnv, onError, net, source: "machine:main" });
 
   const guestRpc = async (processId: ControllerId<"process"> | null, request: GuestRpc): Promise<GuestRpcResult> => {
     if (isStoreRpc(request)) return store.guestRpc({ n: 0, from: processId, rpc: request });
