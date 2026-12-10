@@ -59,7 +59,7 @@ const PRIMITIVES = [
 
 const LIMITS = [
   ["Nothing runs after the tab closes.", "A guaranteed schedule needs the server fallback, cron.export()."],
-  ["Cold boot 8-11 s; restore about 330 ms.", "From a 56 MB snapshot per slot, about 170 MB of OPFS in all. [observed]"],
+  ["Cold boot 8-11 s; browser reload restore 1.65 s.", "Restore from a raw snapshot of about 73 MB. Node clean restore takes 1.3-1.9 s. [observed, headless Chromium, this dev host]"],
   ["OPFS can be evicted.", "Chrome evicts whole origins; Safari's 7-day rule likely applies. [reported]"],
   ["A slow i386 machine.", "No raw or server sockets, no DHCP. jq and sqlite are baked into the image."],
 ] as const;

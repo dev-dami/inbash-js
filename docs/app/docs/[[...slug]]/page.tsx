@@ -8,11 +8,13 @@ import type { CSSProperties } from "react";
 import { MdxPre } from "@/components/code-block";
 import { Contents, ContentsRow, PageNav, Section } from "@/components/docs-chrome";
 import { Ledger } from "@/components/ledger";
+import { PageLedger } from "@/components/page-ledger";
 import { Status } from "@/components/mark";
 import { StateDiagram } from "@/components/state-diagram";
+import { PAGE_LEDGERS } from "@/lib/ledgers";
 import { source } from "@/lib/source";
 
-const components = { ...defaultMdxComponents, pre: MdxPre, Ledger, Status, StateDiagram };
+const components = { ...defaultMdxComponents, pre: MdxPre, Ledger, PageLedger, Status, StateDiagram };
 
 /** Section number per page, in the nav order, and where the content comes from. */
 const SECTION: Record<string, { n: string; from: string }> = {
@@ -26,8 +28,6 @@ const SECTION: Record<string, { n: string; from: string }> = {
   "browser-limits": { n: "7", from: "limits" },
 };
 
-/** Pages whose right rail shows a ledger above the table of contents. */
-const RAIL: Record<string, true> = { controllers: true };
 
 function keyOf(url: string) {
   return url.replace(/^\/docs\/?/, "");
@@ -41,7 +41,8 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
   const MDX = page.data.body;
   const key = (params.slug ?? []).join("/");
   const sec = SECTION[key];
-  const rail = RAIL[key] ? <Ledger title="ledger · cancel cascade" /> : null;
+  const ledger = PAGE_LEDGERS[key];
+  const rail = ledger ? <Ledger title={ledger.title} lines={ledger.lines} /> : null;
 
   const { previous, next } = findNeighbour(source.getPageTree(), page.url);
   const label = (item: typeof previous) =>

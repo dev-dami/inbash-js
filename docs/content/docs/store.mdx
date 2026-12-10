@@ -3,4 +3,138 @@ title: store
 description: Namespaced key-value data in SQLite, in a dedicated worker.
 ---
 
-Written in wave 4.
+`runtime.store(namespace)` returns a `Store`: JSON values under string keys, persisted in SQLite. A `Store` is two things at once: a data API (`get`, `set`, `list`, `watch`) and a `Controller<"store">` you can freeze, thaw and close.
+
+In the browser the database is `@sqlite.org/sqlite-wasm` on the OPFS `opfs-sahpool` VFS, in one dedicated worker, so it needs no COOP/COEP headers. Node runs the same SQL against an in-memory database.
+
+## Namespaces
+
+A namespace is a name you choose: `flights`, `agent-memory`, `settings`. Every row lives in one table, keyed by namespace and key:
+
+```
+kv(ns, key, value JSON, expires_at, rev, updated_at, PK(ns, key))
+```
+
+```ts
+const flights = runtime.store("flights");
+// true: one handle per namespace while it is open
+flights === runtime.store("flights");
+
+// a Snapshot<"store"> for every open namespace
+runtime.store.list();
+```
+
+Opening is the controller's `start`. The handle comes back already running. The [net](/docs/net) cache uses the namespace `__net`.
+
+## Reading and writing
+
+```ts
+const flights = runtime.store("flights");
+
+// ttl in seconds; resolves with the Entry
+const e = await flights.set("LOS-LHR", results, { ttl: 300 });
+// the value, or undefined
+await flights.get("LOS-LHR");
+// { key, value, rev, updatedAt, expiresAt }
+await flights.entry("LOS-LHR");
+
+await flights.list({ prefix: "LOS-", limit: 50 });               // Entry[]
+// true if a row was removed
+await flights.delete("LOS-LHR");
+// number of rows removed
+await flights.clear();
+```
+
+| field of `Entry` | meaning |
+|---|---|
+| `key`, `value` | the key and its JSON value |
+| `rev` | per-key revision, +1 on every write |
+| `updatedAt` | ms epoch of the last write |
+| `expiresAt` | ms epoch when the TTL runs out, or `null` |
+
+Values must be JSON. A `ttl` makes a row expire. An expired row is invisible to reads at once, and a sweep deletes it later. The sweep emits `store.written` with op `expire`. Expiry is a system action, not a user Op: there is no `op.dispatched`, it is applied even while the namespace is frozen, and the sweep never opens a namespace just to report it.
+
+## Compare-and-set
+
+`ifRev` writes only if the key's current `rev` equals the one you pass. `0` means "the key is absent", so `ifRev: 0` is create-only.
+
+```ts
+import { StoreError } from "inbash";
+
+const cur = await flights.entry("LOS-LHR");
+try {
+  await flights.set("LOS-LHR", merge(cur?.value, fresh), { ifRev: cur?.rev ?? 0 });
+} catch (error) {
+  if (error instanceof StoreError && error.code === "conflict") {
+    // someone wrote first: read again and retry
+  }
+}
+```
+
+Use it when two writers can race: a cron job and the UI, or a guest process and the host.
+
+## Freeze and thaw
+
+The store's controller verbs are about writes, not about the data.
+
+| verb | label | what happens |
+|---|---|---|
+| `start` | `open` | ensure rows, start the namespace's TTL sweep |
+| `pause` | `freeze-writes` | writes reject with `StoreError("frozen")`; reads keep working |
+| `resume` | `thaw` | writes are accepted again; nothing was queued while frozen |
+| `cancel` | `close` | closes this handle only; the data stays on disk |
+
+```ts
+await flights.pause("migrating");   // running → paused: writes now reject "frozen"
+await flights.get("LOS-LHR");       // still works
+await flights.resume();             // writes accepted again
+```
+
+Freezing does not buffer. A write made while frozen fails, and it stays failed after the thaw; retry it yourself. Closing is not deleting: that is `clear()`, a data op. See the [controller contract](/docs/controllers).
+
+## Sync reads and watching
+
+`peek(key)` reads the in-memory read-through cache synchronously. It returns the `Entry`, or `undefined` if that key was never loaded. It stays coherent with every `store.written` event for the namespace, and it throws `StoreError("closed")` after the handle is closed.
+
+`watch(key, listener)` calls the listener on every change to one key, with the new `Entry` or `undefined` after a delete or expiry. It is backed by the same `store.written` events.
+
+```ts
+const stop = flights.watch("LOS-LHR", (entry) => render(entry?.value));
+const now = flights.peek("LOS-LHR");   // sync; good for a first paint
+stop();
+```
+
+Together they fit `useSyncExternalStore`: `watch` to subscribe, `peek` for the snapshot.
+
+## From the guest
+
+Guest processes reach the same rows with the in-guest CLI:
+
+```sh
+# prints the JSON value; exit 1 if missing
+inbash store get flights LOS-LHR
+inbash store set flights LOS-LHR --ttl 300 < results.json
+inbash store list flights [prefix]
+inbash store delete flights LOS-LHR
+```
+
+Each call becomes a guest RPC, then an Op with origin `guest:<processId>`. Guest writes go through the same freeze, CAS and event rules as your own calls. Requests and replies are capped at 8 MiB of JSON each, and the RPC is slow: a 300 KB `set` takes about 7.9 s, most of it in `jq` [observed]. See [exec](/docs/exec#the-guest-inbash-cli) and [browser limits](/docs/browser-limits).
+
+## How much space
+
+```ts
+const { usage, quota, persisted } = await runtime.store.estimate();
+```
+
+`estimate()` reports the origin's usage and quota in bytes, and whether storage is persisted. There is no per-namespace quota. The browser's quota covers the whole origin, and eviction removes the whole origin's data at once. Call `runtime.persist()` to ask the browser to keep it. In Node there is no browser quota: `estimate()` sums the bytes of open store handles, `quota` is `Number.MAX_SAFE_INTEGER` and `persisted` is `false`, and `persist()` returns zeros. The numbers per browser are in [browser limits](/docs/browser-limits#storage).
+
+## Errors
+
+Store calls reject with a `StoreError` whose `code` is one of:
+
+| code | when |
+|---|---|
+| `frozen` | a write while the namespace is paused |
+| `closed` | a call on a handle after `cancel`, `peek` included |
+| `conflict` | `ifRev` did not match the current `rev` |
+| `not-json` | the value is not JSON |

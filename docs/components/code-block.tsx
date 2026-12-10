@@ -3,7 +3,7 @@
 import { CodeBlock, Pre } from "fumadocs-ui/components/codeblock";
 import { type ComponentProps, type MouseEvent, useState } from "react";
 
-/** Mono `copy` label in place of the Fumadocs clipboard icon. Hidden < 640px by CSS. */
+/** Mono `copy` label in the block's header strip, never over the code. */
 function CopyLabel({ className }: { className?: string }) {
   const [done, setDone] = useState(false);
   const onClick = (e: MouseEvent<HTMLButtonElement>) => {
@@ -23,9 +23,19 @@ function CopyLabel({ className }: { className?: string }) {
   );
 }
 
-export function MdxPre(props: ComponentProps<"pre">) {
+type PreProps = ComponentProps<"pre"> & { "data-language"?: string; title?: string };
+
+/** Code block with a header strip (language, scroll cue, copy) above an uncapped, horizontally scrolling viewport. */
+export function MdxPre({ title, ...props }: PreProps) {
+  const lang = title ?? props["data-language"] ?? "text";
   return (
-    <CodeBlock {...props} allowCopy={false} Actions={CopyLabel}>
+    <CodeBlock
+      {...props}
+      title={<span className="ib-code-lang">{lang}</span>}
+      allowCopy={false}
+      Actions={CopyLabel}
+      viewportProps={{ className: "ib-code-viewport" }}
+    >
       <Pre>{props.children}</Pre>
     </CodeBlock>
   );

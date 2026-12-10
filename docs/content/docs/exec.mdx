@@ -1,6 +1,169 @@
 ---
 title: exec
-description: Run Linux commands in the guest. A Process is a controller.
+description: Run Linux commands in the guest. A command is data; a Process is a controller.
 ---
 
-Written in wave 4.
+`runtime.exec(command)` starts a guest process and returns a `Process`. A `Process` is two things at once: a promise of the result, and a `Controller<"process">` you can pause, resume and cancel while it runs.
+
+## Commands are data
+
+A command is never a glued string. It is a value with one of two shapes, it serialises to JSON, and the only place it becomes shell source is `render`, right before the host sends it to the guest.
+
+| shape | built with | runs as |
+|---|---|---|
+| `argv` | `argv("jq", "-c", ".[]", file)` | the program and its arguments; no shell |
+| `script` | `` sh`jq -c ${filter} ${file}` `` or `script("apk info")` | POSIX `sh` source: developer-written template text plus quoted values |
+
+```ts
+import { argv, sh, script, render, canonical, describe } from "inbash";
+
+const filter = ".fares[] | select(. < 500)";
+const file = "/data/LOS-LHR.json";
+
+const a = argv("jq", "-c", filter, file);
+const s = sh`jq -c ${filter} ${file} | head -n 5`;
+const t = script("apk info");          // a plain string: template text, no holes
+
+// "jq -c '.fares[] | select(. < 500)' '/data/LOS-LHR.json' | head -n 5"
+render(s);
+canonical(s);   // stable JSON with sorted keys: dedup keys, audit rows, equality
+describe(s);    // short label for a UI; not executable
+```
+
+The rule behind `sh`: every byte of a rendered script is either template text you wrote or a single-quoted value. There is no `raw` or `unsafe` escape. A value is quoted once (`'` becomes `'\''`) whatever it contains, so `$(…)`, backticks, `;` and newlines in a value are data. What a hole accepts:
+
+- a string, or a number (stringified at tag time);
+- an array, rendered as one quoted word per item;
+- another `Script`, spliced in already rendered. This is how you compose.
+
+`runtime.exec("…")` with a plain string is `script("…")`: the whole string is template text. That is the right call for a fixed command you wrote. It is the wrong call for anything that contains a value from a user, a model or a file. Use `sh` for that.
+
+Quoting stops the shell from reading a value as syntax. It does not stop the program from reading a value that starts with `-` as an option. Put `--` before untrusted operands: `` sh`rm -- ${path}` ``, `argv("grep", "--", pattern, file)`.
+
+`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root`. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
+
+```ts
+import { sh, withOptions } from "inbash";
+
+const cmd = withOptions(sh`sqlite3 fares.db ${query}`, {
+  cwd: "/data",
+  env: { LC_ALL: "C" },
+});
+```
+
+Malformed commands throw `CommandError` at build time, before anything reaches the guest: `bad-arg` (a NUL, a lone surrogate, an empty `cwd`), `bad-shape`, `bad-env-key` or `empty-argv`.
+
+### Why commands are data
+
+A command that is data can be stored in a cron row, replayed from the ledger, diffed, audited and validated on a server. `inbash/command` exports the same helpers with no runtime and no v86, so a server can check what a browser asked to run.
+
+## Running and awaiting
+
+```ts
+import { ExecError } from "inbash";
+
+// { exitCode: 0, signal: null, stdout: "hi\n", stderr: "",
+//   truncated: false, durationMs }
+const ok = await runtime.exec("echo hi");
+
+try {
+  await runtime.exec("exit 3");
+} catch (error) {
+  // "process:…", 3
+  if (error instanceof ExecError) console.log(error.id, error.result.exitCode);
+}
+
+const r = await runtime.exec("grep -q needle /etc/hosts", { reject: false });
+if (r.exitCode !== 0) console.log("not found");
+```
+
+| outcome | status | awaited |
+|---|---|---|
+| exit 0 | <Status s="succeeded" /> | resolves with `ExecResult` |
+| non-zero exit | <Status s="failed" />, `error.code` `exit` | rejects `ExecError`; with `reject: false`, resolves |
+| killed by a signal | <Status s="failed" />, `error.code` `signal` | rejects `ExecError`; with `reject: false`, resolves |
+| past `timeoutMs` | <Status s="failed" />, `error.code` `timeout` | rejects, even if the exit code was 0 |
+| machine went down | <Status s="failed" />, `error.code` `machine-down` | rejects; signal `KILL` |
+| `cancel()` | <Status s="cancelled" /> | rejects |
+
+`ExecError` carries the full `result` (stdout and stderr up to that point) and the process `id`.
+
+## Options
+
+| option | default | meaning |
+|---|---|---|
+| `reject` | `true` | `false` resolves with the `ExecResult` on every exit |
+| `timeoutMs` | none | after this, `SIGTERM`, then `SIGKILL` after `graceMs`; the process is `failed` `timeout` |
+| `graceMs` | `2000` | time between `SIGTERM` and `SIGKILL`, on timeout and on cancel |
+| `maxBuffer` | 1 MiB | per-stream capture cap for the `ExecResult` |
+| `label` | `describe(command)` | the snapshot's `label` |
+| `parent` | none | a controller id this process cascades from; cron sets it to `job:<id>` |
+| `start` | `true` | `false` creates the controller `idle`; call `start()` |
+
+`maxBuffer` caps only what the `ExecResult` keeps. Past it, the result's stream is cut at a UTF-8 character boundary and `truncated` is `true`. The `process.output` events are never capped: a listener sees every byte.
+
+## The Process controller
+
+| verb | label | what happens in the guest |
+|---|---|---|
+| `start` | `spawn` | the host renders the command once and sends `RUN`; the agent runs it under `setsid`, so the process leads its own group |
+| `pause` | `SIGSTOP` | `SIGSTOP` to the process group: every child stops with it [observed] |
+| `resume` | `SIGCONT` | `SIGCONT` to the group |
+| `cancel` | `SIGTERM-then-SIGKILL` | `SIGTERM` (plus `SIGCONT` if paused, so the pending `TERM` is delivered), then `SIGKILL` after `graceMs` |
+
+```ts
+const p = runtime.exec("for i in $(seq 1 100); do echo $i; sleep 1; done");
+
+await p.pause();     // resolves when running→paused is committed
+await p.resume();
+// resolves once TERM is sent and cancelled is committed; the exit lands later
+await p.cancel("user");
+
+// any of STOP CONT TERM KILL INT HUP; pause/resume/cancel are the structured forms
+await p.signal("INT");
+```
+
+`cancel` resolves when the transition is committed, not when the process is gone. The exit arrives afterwards and is recorded in `detail`. This is rule 1 of the [controller contract](/docs/controllers).
+
+`runtime.exec` is also a namespace over every process: `runtime.exec.list()`, `runtime.exec.get("process:…")` and `runtime.exec.observe(fn)`.
+
+## Output streams
+
+stdout and stderr arrive separately. Read them three ways:
+
+```ts
+const p = runtime.exec("apk info -v");
+
+const stop = p.output((stream, text) => {      // live, decoded per stream
+  if (stream === "stderr") console.warn(text); else console.log(text);
+});
+
+runtime.events.subscribe((e) => console.log(e.seq, e.type), {
+  filter: { source: p.id, types: ["process.output"] },
+});
+
+const { stdout } = await p;                     // the capped capture
+stop();
+```
+
+Each chunk is one `process.output` event with `stream`, `text` and `offset`. A listener that throws is reported and skipped; it never blocks other listeners or the result.
+
+Output is slow by browser standards. 1 MiB of stdout takes 3-5 s to come back [observed]; see [browser limits](/docs/browser-limits). Write big results to a file or to `store` and read them from there.
+
+## The guest `inbash` CLI
+
+Processes can call back into the host. The image ships an `inbash` command:
+
+```sh
+inbash store get flights LOS-LHR                       # prints the JSON value
+inbash store set flights LOS-LHR --ttl 300 < r.json
+inbash store list flights [prefix]
+inbash store delete flights LOS-LHR
+inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
+```
+
+Each call becomes an RPC frame to the host, then an Op with origin `guest:<processId>`: the agent sets `INBASH_PROC` on every `RUN`, so the ledger records which process asked. Writes go through the same policy and event stream as your own calls.
+
+Requests and replies are limited to 8 MiB of JSON each. Values travel in files, not argv. A failed call prints `inbash: <code>: <message>` to stderr and exits 1; a usage error exits 2.
+
+The guest has no network card by default. `curl https://…` inside the guest fails; `inbash fetch` is the way out, through the host's [net](/docs/net) policy.
