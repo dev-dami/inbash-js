@@ -66,6 +66,12 @@ export interface EventMap {
   "job.settled": { readonly scheduledFor: number; readonly outcome: "succeeded" | "failed"; readonly exitCode: number | null };
   /** A live run's heartbeat renew found the row no longer leased to this tab; another tab may run the fire. */
   "job.lease-lost": { readonly job: string; readonly run: ControllerId<"process"> | null };
+  /** `cron.report`: the server acked `count` outbox rows; they are deleted. */
+  "job.reported": { readonly count: number };
+  /** `cron.report`: a send failed (`status` 0 = no HTTP response); the next try is not before `retryAt`. */
+  "job.report-failed": { readonly status: number; readonly retryAt: number };
+  /** `cron.report`: the outbox passed 2 x maxQueue and its `count` oldest rows were deleted unsent. */
+  "job.report-dropped": { readonly count: number };
 
   "store.opened": { readonly ns: string; readonly keys: number; readonly bytes: number };
   "store.written": { readonly ns: string; readonly key: string; readonly op: "set" | "delete" | "expire" | "clear"; readonly rev: number };
