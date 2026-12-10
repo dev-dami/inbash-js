@@ -30,7 +30,7 @@ Planned design:
 
 # SEC-a5 (items 5 and 4 done; item 6 dropped)
 Decided (lead): item 6 (warm uid pool) DROPPED: spawn overhead is already +170 ms (target < 400 ms) after the cgroup change; SEC-a4-item6-wip.patch deleted.
-5: relay PEND=4 in-flight markers ($S/<id>.<pid>.dd, truncated by the reader on the reply); /tmp size=64m, /tmp/inbash its own 64m tmpfs, each channel $C/<id> its own 24m tmpfs (guest kernel has no CONFIG_TMPFS_QUOTA, so per-uid quota was not possible).
+5: relay PEND=4 in-flight markers ($S/<id>.<pid>.dd, truncated by the reader on the reply); /tmp size=25%, /tmp/inbash its own 25% tmpfs, each channel $C/<id> its own 12m tmpfs (with 64m/24m the fill test hung in the 128 MB guest; memory pressure assumed) (guest kernel has no CONFIG_TMPFS_QUOTA, so per-uid quota was not possible).
 4: Dockerfile asserts no world-writable non-sticky file/dir on / -xdev; ufind() deletes the uid's files on / /tmp /dev/shm /dev/mqueue with find -P -xdev (nice'd).
 
 # SEC-a4 handoff (items 1, 2, 3 done and committed; 6, 5, 4 remain)
