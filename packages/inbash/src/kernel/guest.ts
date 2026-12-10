@@ -632,8 +632,17 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       reply.catch(() => {});
       try {
         await fsSend(tag, "wbeg", [path, mode, mkdirp ? "1" : "0"]);
+        let sent = 0;
         for await (const c of chunks) {
-          for (let o = 0; o < c.length; o += FS_CHUNK) await fsFrame("FSWD", tag, c.subarray(o, o + FS_CHUNK));
+          for (let o = 0; o < c.length; o += FS_CHUNK) {
+            await fsFrame("FSWD", tag, c.subarray(o, o + FS_CHUNK));
+            // Ack every 16 MiB: a failed append (ENOSPC) aborts early instead of at wend.
+            if ((sent += Math.min(FS_CHUNK, c.length - o)) >= 16 * 1024 * 1024) {
+              sent = 0;
+              const a = await fsCall(String(++fsTag), "wsync", [tag]);
+              if (a.exit !== 0) throw new Error(`fs: write failed: ${utf8d.decode(a.body)}`);
+            }
+          }
         }
       } catch (e) {
         fsPending.delete(tag);

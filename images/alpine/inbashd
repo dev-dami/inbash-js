@@ -351,7 +351,7 @@ fsrq() {
   [ "$fn" -ge 1 ] && IFS= read -r fa
   [ "$fn" -ge 2 ] && IFS= read -r fb
   [ "$fn" -ge 3 ] && IFS= read -r fc
-  case $fv in wend|wabort|unwatch) ;; *) case $fa in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac;; esac
+  case $fv in wend|wabort|unwatch|wsync) ;; *) case $fa in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac;; esac
   o=$R/fs.$ft.o
   case $fv in
     read)
@@ -365,8 +365,20 @@ fsrq() {
     list)
       if [ -d "$fa" ]; then
         d=${fa%/}; set --
-        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do { [ -e "$x" ] || [ -L "$x" ]; } && set -- "$@" "$x"; done
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case $x in *'
+'*) ;; *) set -- "$@" "$x" ;; esac
+        done
         if [ $# -gt 0 ]; then stat -c '%F|%s|%a|%u|%g|%Y|%n' -- "$@" > "$o" 2>/dev/null; else : > "$o"; fi
+        # Names with a newline: one record each, "N<stat>|<name>" with \\ and \n escaped
+        # (a plain record starts with a stat type name, never N).
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case $x in *'
+'*) { printf 'N%s|' "$(stat -c '%F|%s|%a|%u|%g|%Y' -- "$x" 2>/dev/null)"
+                printf '%s\n' "$x" | sed ':a;N;$!ba;s/\\/\\\\/g;s/\n/\\n/g'; } >> "$o" ;; esac
+        done
         fsq B "$ft" 0
       elif [ -e "$fa" ]; then fsq P "$ft" 1 ENOTDIR
       else fsq P "$ft" 1 ENOENT; fi ;;
@@ -389,6 +401,9 @@ fsrq() {
       [ "$fc" = 1 ] && [ ! -d "$d" ] && mkdir -p -- "$d" 2>/dev/null
       if [ ! -d "$d" ]; then s=ENOENT; elif [ -d "$fa" ]; then s=EISDIR; else : > "$d/.inbash-w$ft" 2>/dev/null || s=EIO; fi
       printf '%s\n%s\n%s\n%s\n' "$s" "$d/.inbash-w$ft" "$fa" "$fb" > "$R/fs.$ft.w" ;;
+    wsync)
+      s=EPROTO; IFS= read -r s 2>/dev/null < "$R/fs.$fa.w"
+      if [ -f "$R/fs.$fa.e" ]; then fsq P "$ft" 1 ENOSPC; elif [ "$s" = ok ]; then fsq P "$ft" 0; else fsq P "$ft" 1 "$s"; fi ;;
     wend|wabort)
       s=EPROTO tmp= tgt= m=
       { IFS= read -r s; IFS= read -r tmp; IFS= read -r tgt; IFS= read -r m; } 2>/dev/null < "$R/fs.$ft.w"
