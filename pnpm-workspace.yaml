@@ -3,6 +3,3 @@ packages:
   - examples/*
   - docs
   - test/consumer/*
-
-overrides:
-  "postcss@<8.5.18": "8.5.23"

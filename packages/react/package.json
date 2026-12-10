@@ -1,7 +1,18 @@
 {
   "name": "@inbash/react",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "React hooks and headless components that drive and observe an Inbash runtime.",
+  "keywords": [
+    "react",
+    "hooks",
+    "inbash",
+    "local-first",
+    "agents"
+  ],
+  "homepage": "https://github.com/dev-dami/inbash-js/tree/main/packages/react#readme",
+  "bugs": {
+    "url": "https://github.com/dev-dami/inbash-js/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,6 +27,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "exports": {
@@ -26,13 +38,24 @@
     },
     "./package.json": "./package.json"
   },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./package.json": "./package.json"
+    }
+  },
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
   "peerDependencies": {
-    "inbash": "^0.0.0 || ^0.1.0",
+    "inbash": "^0.1.0",
     "react": "^19.0.0"
   },
   "devDependencies": {
