@@ -121,7 +121,7 @@ export function envelope(op: Op, origin: Origin = "local", at: number = Date.now
   return { v: 1, id: crypto.randomUUID(), at, origin, op };
 }
 
-/** How many settled envelope ids dispatch remembers for dedup. */
+/** How many settled envelope ids dispatch remembers for dedup: the last 1000; an older id replays. */
 const DEDUP_KEEP = 1_000;
 
 /**

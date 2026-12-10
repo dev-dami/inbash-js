@@ -96,6 +96,35 @@ describe("ControllerMachine", () => {
     }
   }
 
+  it("start resolves with the terminal snapshot when finish lands first", async () => {
+    const s = new StubbornStore(createState(), "r1");
+    const p = s.start();
+    await tick();
+    s.succeed();
+    s.release();
+    const snap = await p;
+    expect(snap.status).toBe("succeeded");
+    expect(s.inspect()).toBe(snap);
+  });
+
+  it("cancel resolves with the terminal snapshot when finish lands during its effect", async () => {
+    class SlowCancel extends TestStore {
+      release: () => void = () => {};
+      protected override async effect(verb: Verb): Promise<void> {
+        if (verb === "cancel") await new Promise<void>((r) => (this.release = r));
+      }
+    }
+    const s = new SlowCancel(createState(), "r2");
+    await s.start();
+    const p = s.cancel();
+    await tick();
+    s.fail();
+    s.release();
+    const snap = await p;
+    expect(snap.status).toBe("failed");
+    expect(s.inspect().status).toBe("failed");
+  });
+
   it("cancel cascades to children; pause does not", async () => {
     const state = createState();
     const parent = new TestStore(state, "p");

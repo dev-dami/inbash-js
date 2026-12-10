@@ -21,6 +21,10 @@
  * code "cascade"), runs effect("cancel") and commits `cancelled`. A second
  * cancel while one is in flight returns the same promise.
  *
+ * A verb whose controller reaches a terminal status (via `finish`) while it is
+ * in flight resolves with that terminal snapshot and commits nothing more; a
+ * cancel that loses to a natural finish does not rewrite the status.
+ *
  * Work that ends on its own (a process exits, a request completes) calls
  * `finish`. Detail changes go through `update`. Both commit through RuntimeState.
  */
@@ -130,6 +134,7 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
         if (abort.signal.aborted) {
           throw new ControllerError("cancelled", this.id, `${verb} ${this.id} was preempted by cancel`);
         }
+        if (isTerminal(this.#snapshot.status)) return this.#snapshot;
         this.#check(verb);
         const from = this.#snapshot.status;
         const { to } = TRANSITIONS[verb];
@@ -158,6 +163,7 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
       }
       const error = await this.#cascade(reason);
       await this.effect("cancel", reason ?? null, new AbortController().signal);
+      if (isTerminal(this.#snapshot.status)) return this.#snapshot;
       this.#check("cancel");
       const from = this.#snapshot.status;
       return this.update({ status: "cancelled", error }, [

@@ -14,6 +14,8 @@
  * Rules that hold for every kind:
  *  - Verbs resolve once the transition is committed to RuntimeState (and an
  *    event carries it), not when the work finishes.
+ *  - A verb whose controller reaches a terminal status while it is in flight
+ *    resolves with that terminal snapshot; check snapshot.status.
  *  - A verb that is invalid in the current status rejects with
  *    ControllerError("invalid-transition"); it never silently no-ops.
  *  - cancel always wins; it preempts an in-flight start/pause/resume via

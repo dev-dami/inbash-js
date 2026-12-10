@@ -31,12 +31,7 @@ export interface ExecResult {
   readonly durationMs: number;
 }
 
-export type ExecOptions = Omit<ExecSpec, "command" | "reject"> & {
-  /**
-   * Default true: awaiting the Process rejects with ExecError on a non-zero exit
-   * or a signal. false: it resolves with the ExecResult instead.
-   */
-  readonly reject?: boolean;
+export type ExecOptions = Omit<ExecSpec, "command"> & {
   /** Default true. false creates the controller `idle`; call `start()`. */
   readonly start?: boolean;
   readonly parent?: ControllerId;
@@ -57,7 +52,6 @@ export type ExecController = ((command: CommandInput, options?: ExecOptions) => 
 };
 
 /** Thrown (as a rejection) when an awaited Process exits non-zero or by signal and `reject` is not false. */
-
 export class ExecError extends Error {
   readonly result: ExecResult;
   readonly id: ControllerId<"process">;
