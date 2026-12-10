@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { connectDb, createHandler, type DbResponse, type PortLike } from "../../src/runtime/db/index.ts";
 import { openMemoryCore, loadSqlite } from "../../src/runtime/db/sqlite.ts";
 
-const memoryOpener = (release?: () => void) => async () => ({ db: openMemoryCore(await loadSqlite(), () => 5_000), release });
+const memoryOpener = (release?: () => void) => async () => ({ db: openMemoryCore(await loadSqlite(), () => 5_000), ...(release ? { release } : {}) });
 
 describe("worker handler (direct)", () => {
   it("requires open first, then serves typed requests", async () => {
