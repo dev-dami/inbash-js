@@ -103,6 +103,12 @@ try {
   console.log(JSON.stringify({ out, w: width, h: Number(h), theme, state, via, ms: Date.now() - t0, ...checks }));
   if ((state === "results" || state === "store-scrolled") && via !== "guest") console.error(`warning: ${state} shot served from ${via}; use a query not run in the last 300 s`);
   if (state === "cachehit" && via !== "cache") console.error(`warning: cachehit shot ran via ${via}; run it within 300 s of a results shot for the same query`);
+} catch (e) {
+  // Say what the page was doing, so a timeout is diagnosable (VM boot vs. wait selector).
+  const page = ctx.pages()[0];
+  const state = await page?.evaluate(() => ({ phase: document.querySelector("section.device")?.getAttribute("data-phase"), via: document.querySelector("section.device")?.getAttribute("data-via"), source: document.querySelector(".results")?.getAttribute("data-source"), chip: document.querySelector(".device-strip")?.textContent?.slice(0, 120), err: document.querySelector(".device-err")?.textContent?.slice(0, 200) })).catch(() => null);
+  console.error(`shot failed: ${String(e.message).split("\n")[0]}; page ${JSON.stringify(state)}`);
+  process.exitCode = 1;
 } finally {
   clearTimeout(kill);
   await ctx.close();
