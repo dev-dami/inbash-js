@@ -136,6 +136,7 @@ export const processDetail: DetailOf["process"] = {
 export const machineDetail: DetailOf["machine"] = {
   phase: "down",
   memoryBytes: 128 * 1024 * 1024,
+  restoreMs: null,
   image: { id: "alpine", bytesFetched: 0, bytesTotal: null },
   bootMs: null,
   role: "leader",

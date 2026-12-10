@@ -3,6 +3,7 @@ import { create, v86Driver, type Json, type Runtime } from "../../dist/index.js"
 
 interface BootReport {
   readonly bootMs: number;
+  readonly restoreMs: number | null;
   readonly phases: readonly string[];
   readonly maxBytesFetched: number;
   readonly bytesTotal: number | null;
@@ -41,7 +42,7 @@ async function boot(scope?: string): Promise<BootReport> {
     stop();
   }
   const m = rt.machine.inspect();
-  return { bootMs: Math.round(performance.now() - t0), phases, maxBytesFetched, bytesTotal, phase: m.detail.phase, status: m.status };
+  return { bootMs: Math.round(performance.now() - t0), restoreMs: m.detail.restoreMs, phases, maxBytesFetched, bytesTotal, phase: m.detail.phase, status: m.status };
 }
 
 const live = (): Runtime => {

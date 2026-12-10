@@ -101,6 +101,32 @@ describe("runtime.cron", () => {
     expect(await db.runHistory("flight-search", 10)).toHaveLength(3);
   });
 
+  it("restored machine: open({ restored }) interrupts another tab's live run at once, before its lease expires", async () => {
+    const a = await tab("a");
+    await a.cron.controller.register({ id: "crawl", schedule: "*/5 * * * *", command: HANG, maxRetries: 1, timeoutMs: 10 * MIN });
+    await advance(4 * MIN);
+    const slot = at("2026-01-01T00:05:00Z");
+    expect((await db.runHistory("crawl", 5))[0]).toMatchObject({ scheduled_for: slot, attempt: 0, status: "running", lease_tab: "a" });
+    reload(a);
+
+    // A plain reopen inside the lease leaves the run alone (its tab might still be alive).
+    const b = createTab(db, "b", guest());
+    tabs.push(b);
+    await b.cron.open();
+    expect(b.events("job.recovered")).toEqual([]);
+    reload(b);
+
+    // After a snapshot restore + REAP no process of a previous machine survives.
+    const c = createTab(db, "c", guest());
+    tabs.push(c);
+    await c.cron.open({ restored: true });
+    expect(c.events("job.recovered").map((e) => e.data)).toEqual([{ scheduledFor: slot, outcome: "retry" }]);
+    expect((await db.runHistory("crawl", 5)).map((r) => [r.attempt, r.status, r.lease_tab])).toEqual([
+      [1, "running", "c"],
+      [0, "interrupted", "a"],
+    ]);
+  });
+
   it("reload recovery: expired lease -> interrupted + retry, then failed past the limit", async () => {
     const a = await tab("a");
     await a.cron.controller.register({ id: "crawl", schedule: "*/5 * * * *", command: HANG, maxRetries: 1, timeoutMs: MIN });

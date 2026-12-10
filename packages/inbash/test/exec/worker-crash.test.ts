@@ -139,7 +139,7 @@ describe("runtime: the machine fails machine-down when its driver dies", () => {
         return () => {};
       },
     };
-    const rt = create({ kernel: () => driver, image: { dir }, storage: "memory" });
+    const rt = create({ kernel: () => driver, image: { dir }, storage: "memory", snapshot: "off" }); // no golden in ~/.cache
     await rt.machine.start();
     expect(rt.machine.inspect().status).toBe("running");
 

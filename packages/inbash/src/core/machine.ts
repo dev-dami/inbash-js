@@ -71,7 +71,8 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
     this.pause = this.#verb("pause") as Controller<K>["pause"];
     this.resume = this.#verb("resume") as Controller<K>["resume"];
     this.cancel = ((reason?: string) => this.#cancel(reason)) as Controller<K>["cancel"];
-    this.inspect = () => this.#snapshot;
+    // Read through to the state: a rebase re-stamps the seqs of snapshots committed before it.
+    this.inspect = () => (this.#snapshot = state.snapshotOf(this) ?? this.#snapshot);
     this.observe = (listener) => state.observe(this.id, listener);
     this.#snapshot = state.register<K>(this, {
       id: init.id,
