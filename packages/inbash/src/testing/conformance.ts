@@ -2,7 +2,7 @@
  * runConformance(adapterFactory, options): the one suite every KernelAdapter must pass
  * (ARCHITECTURE.md §4a). Each capability group boots its own machine and runs only when
  * the adapter declares that capability; a group whose capability is false is registered
- * as skipped (when the test API offers `skip`).
+ * as skipped through the required `skip` (so it shows as skipped, never as a pass).
  *
  * Framework-neutral: pass your runner's describe/it/beforeAll/afterAll (vitest, jest),
  * so inbash/testing never depends on a test framework.
@@ -27,8 +27,11 @@ export interface ConformanceTestApi {
   readonly it: (name: string, body: () => Promise<void>, timeoutMs?: number) => void;
   readonly beforeAll: (body: () => Promise<void>, timeoutMs?: number) => void;
   readonly afterAll: (body: () => Promise<void>, timeoutMs?: number) => void;
-  /** e.g. vitest `describe.skip`. Without it, a group whose capability is false is left out. */
-  readonly skip?: (name: string, body: () => void) => void;
+  /**
+   * Required (e.g. vitest `describe.skip`): a group whose capability is false is
+   * registered through it, so the runner reports it as skipped, never as a pass.
+   */
+  readonly skip: (name: string, body: () => void) => void;
 }
 
 export interface ConformanceOptions {
@@ -166,6 +169,9 @@ const NIC_MODES: readonly GuestNetwork[] = [{ mode: "gateway" }, { mode: "fetch"
 /** Register the conformance suite for one adapter. */
 export function runConformance(factory: AdapterFactory, options: ConformanceOptions): void {
   const api = options.test;
+  if (typeof api.skip !== "function") {
+    throw new TypeError("runConformance: test.skip is required (e.g. vitest describe.skip) so an undeclared capability group reports as skipped, not passed");
+  }
   const ms = options.timeoutMs ?? 180_000;
   const probe = factory();
   const caps: Capabilities = probe.caps;
@@ -175,7 +181,7 @@ export function runConformance(factory: AdapterFactory, options: ConformanceOpti
 
   const group = (name: string, enabled: boolean, reason: string, body: (g: Group) => void, network?: GuestNetwork): void => {
     if (!enabled) {
-      api.skip?.(`${name} (skipped: ${reason})`, () => api.it("not declared", async () => {}));
+      api.skip(`${name} (skipped: ${reason})`, () => api.it("not declared", async () => {}));
       return;
     }
     api.describe(name, () => {

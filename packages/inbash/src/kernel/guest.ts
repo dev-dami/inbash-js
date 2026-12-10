@@ -155,6 +155,8 @@ export interface Handshake {
 }
 
 export interface Guest {
+  /** Capabilities this guest declares. Optional: an injected guest without it is trusted to support signals (V86_CAPS). */
+  readonly caps?: import("./adapter.ts").Capabilities;
   /** Cold: waits for READY. Restored: sends PING (sets guest clock), waits for PONG. */
   readonly handshake: (via: "cold" | "restored", timeoutMs?: number) => Promise<Handshake>;
   readonly spawn: (request: SpawnRequest) => SpawnHandle;

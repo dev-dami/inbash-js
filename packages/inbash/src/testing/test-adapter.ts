@@ -11,7 +11,7 @@ import { checkBoot, FULL_CAPS, gateGuest, unsupported } from "../kernel/adapter.
 import type { AdapterBootOptions, BulkChannel, Capabilities, GuestSession, KernelAdapter } from "../kernel/adapter.ts";
 import { KernelError } from "../kernel/errors.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
-import { createTestGuest, type TestGuest } from "./index.ts";
+import { createTestGuest, type TestGuest, type TestGuestOptions } from "./index.ts";
 
 export { FULL_CAPS };
 
@@ -51,10 +51,13 @@ export const TEST_IMAGE: ResolvedImage = {
 /** Boot options for testAdapter (image and memory are ignored). */
 export const TEST_BOOT: AdapterBootOptions = { image: TEST_IMAGE, memoryBytes: 128 * 1024 * 1024, network: { mode: "gateway" } };
 
+/** Options for the scripted guest underneath (e.g. `pidDelayMs`). */
+export type TestAdapterOptions = TestGuestOptions;
+
 /** Create the test adapter. `caps` overrides FULL_CAPS field by field. */
-export function testAdapter(caps: Partial<Capabilities> = {}): TestAdapter {
+export function testAdapter(caps: Partial<Capabilities> = {}, options: TestAdapterOptions = {}): TestAdapter {
   const resolved: Capabilities = { ...FULL_CAPS, ...caps };
-  const testGuest = createTestGuest();
+  const testGuest = createTestGuest(options);
   const counts = { boot: 0, restore: 0, save: 0, halt: 0, run: 0, destroy: 0 };
   const downListeners = new Set<(error: Error) => void>();
   let booted = false;

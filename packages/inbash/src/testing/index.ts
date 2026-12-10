@@ -34,13 +34,24 @@ export interface TestGuest extends Guest {
    */
   readonly script: (command: Command, response: Scripted) => void;
   /** Signals received, in order, for assertions. */
-  readonly signals: () => readonly { readonly id: string; readonly signal: Signal }[];
+  readonly signals: () => readonly { readonly id: string; readonly signal: Signal; readonly beforePid?: true }[];
   /** Simulate a guest CLI call (inbash store/fetch). */
   readonly rpc: (call: Omit<GuestRpcCall, "n">) => Promise<GuestRpcResult>;
 }
 
+export interface TestGuestOptions {
+  /**
+   * Delay the PID frame by this many ms (virtual time under fake timers). Like inbashd,
+   * a signal that arrives before the PID finds no process group: it is recorded in
+   * `signals()` with `beforePid: true` and has no effect.
+   */
+  readonly pidDelayMs?: number;
+}
+
 interface Running {
   readonly exit: (result: GuestExit) => void;
+  /** The PID frame has been sent. */
+  pidSent: boolean;
   stopped: boolean;
   /** A timed exit that came due while stopped; it happens on CONT. */
   due: GuestExit | null;
@@ -51,10 +62,10 @@ const KILLING: ReadonlySet<Signal> = new Set(["TERM", "KILL", "INT", "HUP"]);
 const encoder = new TextEncoder();
 
 /** Create the scripted Guest test double. See `TestGuest`. */
-export function createTestGuest(): TestGuest {
+export function createTestGuest(options: TestGuestOptions = {}): TestGuest {
   const scripts = new Map<string, Scripted>();
   const running = new Map<string, Running>();
-  const received: { readonly id: string; readonly signal: Signal }[] = [];
+  const received: { readonly id: string; readonly signal: Signal; readonly beforePid?: true }[] = [];
   let rpcHandler: ((call: GuestRpcCall) => Promise<GuestRpcResult>) | null = null;
   let nextPid = 100;
   let nextRpc = 0;
@@ -76,6 +87,7 @@ export function createTestGuest(): TestGuest {
       for (const listener of listeners) listener(stream, bytes, 0);
     };
     const entry: Running = {
+      pidSent: options.pidDelayMs === undefined,
       stopped: false,
       due: null,
       timer: null,
@@ -101,9 +113,18 @@ export function createTestGuest(): TestGuest {
       }, response.durationMs ?? 0);
     }
     const pid = nextPid++;
+    const pidFrame =
+      options.pidDelayMs === undefined
+        ? Promise.resolve(pid)
+        : new Promise<number>((resolve) =>
+            setTimeout(() => {
+              entry.pidSent = true;
+              resolve(pid);
+            }, options.pidDelayMs),
+          );
     return {
       id: request.id,
-      pid: Promise.resolve(pid),
+      pid: pidFrame,
       exit,
       onOutput(listener) {
         listeners.add(listener);
@@ -113,8 +134,12 @@ export function createTestGuest(): TestGuest {
   };
 
   const signal = async (id: string, sig: Signal): Promise<void> => {
-    received.push({ id, signal: sig });
     const entry = running.get(id);
+    if (entry && !entry.pidSent) {
+      received.push({ id, signal: sig, beforePid: true });
+      return;
+    }
+    received.push({ id, signal: sig });
     if (!entry) return;
     if (KILLING.has(sig)) entry.exit({ exitCode: null, signal: sig });
     else if (sig === "STOP") entry.stopped = true;
@@ -153,5 +178,5 @@ export function createTestGuest(): TestGuest {
   };
 }
 
-export { testAdapter, TEST_BOOT, FULL_CAPS, type TestAdapter } from "./test-adapter.ts";
+export { testAdapter, TEST_BOOT, FULL_CAPS, type TestAdapter, type TestAdapterOptions } from "./test-adapter.ts";
 export { runConformance, conformanceScripts, type AdapterFactory, type ConformanceOptions, type ConformanceTestApi } from "./conformance.ts";
