@@ -64,6 +64,8 @@ export interface EventMap {
     Pick<JobSpec, "command" | "tz" | "maxRetries" | "backoffMs" | "timeoutMs">
   >;
   "job.settled": { readonly scheduledFor: number; readonly outcome: "succeeded" | "failed"; readonly exitCode: number | null };
+  /** A live run's heartbeat renew found the row no longer leased to this tab; another tab may run the fire. */
+  "job.lease-lost": { readonly job: string; readonly run: ControllerId<"process"> | null };
 
   "store.opened": { readonly ns: string; readonly keys: number; readonly bytes: number };
   "store.written": { readonly ns: string; readonly key: string; readonly op: "set" | "delete" | "expire" | "clear"; readonly rev: number };

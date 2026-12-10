@@ -149,6 +149,8 @@ export interface TabOptions {
   readonly exec?: (exec: ExecController) => ExecController;
   /** Wrap the tab's db view (e.g. to act between a claim and its result). */
   readonly db?: (db: Db) => Db;
+  /** Where cron reports background write errors. */
+  readonly onError?: (error: unknown) => void;
 }
 
 /** A db view that stops answering once `dead()` is true. */
@@ -172,7 +174,7 @@ export function createTab(shared: Db, tabId: string, guest: TestGuest = createTe
   const view = gated(shared, () => dead);
   const db = options.db ? options.db(view) : view;
   let dispatch!: Dispatch;
-  const cron = createCron({ state, db, exec, tabId, dispatch: (env) => dispatch(env) });
+  const cron = createCron({ state, db, exec, tabId, dispatch: (env) => dispatch(env), ...(options.onError ? { onError: options.onError } : {}) });
   const fail = (): never => {
     throw new Error("not wired in cron tests");
   };

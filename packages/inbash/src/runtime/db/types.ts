@@ -87,11 +87,13 @@ export interface DbApi {
   /** Record the process of a running run; false if it is not running. */
   readonly runSetProcess: (key: RunKey, processId: string) => boolean;
   /**
-   * Durable retry queue: failed/interrupted runs of `active` jobs with `attempt < jobs.max_retries`,
-   * no later attempt row for the same fire, and `retry_at` not null and <= `now`.
+   * Durable retry queue: failed/interrupted runs of `active` jobs with `attempt < jobs.max_retries`
+   * (or `interrupted` with null `process_id`: claimed but never started, so it used no attempt),
+   * no later attempt row for the same fire, that ended (else started) within the last 24 h of
+   * the db clock, and `retry_at` not null and <= `now`.
    * Contract: callers must pass `retryAt` on every settle that wants a retry; a null
-   * `retry_at` is never due (v1-upgrade rows stay out). Exception: an `interrupted` run with
-   * null `retry_at` is due at once if it ended (else started) within the last 24 h.
+   * `retry_at` is never due on a `failed` row. Exception: an `interrupted` run with null
+   * `retry_at` is due at once (still within the 24 h bound).
    * Ordered by due time.
    */
   readonly runsPendingRetry: (now: number) => readonly RunRow[];

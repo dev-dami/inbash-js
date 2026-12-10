@@ -280,8 +280,23 @@ describe("cron amendments", () => {
     await db.runClaim({ job_id: "n", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
     await db.runSettle({ job_id: "n", scheduled_for: 5, attempt: 0 }, { status: "interrupted" });
     expect((await db.runsPendingRetry(clock)).map((x) => x.retry_at)).toEqual([null]);
-    expect(await db.runsPendingRetry(clock + 86_400_000)).toHaveLength(1);
-    expect(await db.runsPendingRetry(clock + 86_400_001)).toEqual([]);
+    clock += 86_400_000;
+    expect(await db.runsPendingRetry(clock)).toHaveLength(1);
+    clock += 1;
+    expect(await db.runsPendingRetry(clock)).toEqual([]);
+  });
+
+  it("the 24 h age bound (db clock) applies to retry_at rows too; a never-started interrupted run bypasses max_retries", async () => {
+    await db.jobUpsert({ ...job("a"), max_retries: 0 });
+    await db.runClaim({ job_id: "a", scheduled_for: 1, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle({ job_id: "a", scheduled_for: 1, attempt: 0 }, { status: "interrupted" }, clock);
+    await db.runClaim({ job_id: "a", scheduled_for: 2, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSetProcess({ job_id: "a", scheduled_for: 2, attempt: 0 }, "process:p1");
+    await db.runSettle({ job_id: "a", scheduled_for: 2, attempt: 0 }, { status: "interrupted" }, clock);
+    expect((await db.runsPendingRetry(clock)).map((x) => x.scheduled_for)).toEqual([1]);
+    expect(await db.runsPendingRetry(Number.MAX_SAFE_INTEGER)).toHaveLength(1);
+    clock += 86_400_001;
+    expect(await db.runsPendingRetry(clock)).toEqual([]);
   });
 
   it("a failed run with no retry_at is never pending (v1-upgrade rows)", async () => {
