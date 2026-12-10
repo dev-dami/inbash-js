@@ -5,6 +5,7 @@
  * Artifacts are cached by sha256 in OPFS (browser) or ~/.cache/inbash (Node).
  */
 
+import { VERSION } from "../version.ts";
 export interface Artifact {
   readonly path: string;
   readonly sha256: string;
@@ -52,6 +53,9 @@ export interface ResolveImageOptions {
   readonly onProgress?: (fetched: number, total: number) => void;
   readonly signal?: AbortSignal;
 }
+
+/** Manifest of the GitHub release matching this package version (browsers' and Node's last-resort default). */
+export const DEFAULT_IMAGE_MANIFEST: string = `https://github.com/dev-dami/inbash-js/releases/download/v${VERSION}/manifest.json`;
 
 /** OPFS directory holding fetched artifacts, one file per sha256. */
 const OPFS_CACHE_DIR = "inbash-images";

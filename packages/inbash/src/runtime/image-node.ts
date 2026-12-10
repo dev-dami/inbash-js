@@ -4,7 +4,7 @@
  * through `opaqueImport` (runtime-built specifier) so browser bundles never see it.
  */
 import { opaqueImport } from "../kernel/driver.ts";
-import { resolveImage, type Artifact, type ImageManifest, type ImageSource, type ResolvedImage, type ResolveImageOptions } from "../rootfs/image.ts";
+import { DEFAULT_IMAGE_MANIFEST, resolveImage, type Artifact, type ImageManifest, type ImageSource, type ResolvedImage, type ResolveImageOptions } from "../rootfs/image.ts";
 
 interface NodeFs {
   readonly readFile: (path: string) => Promise<Uint8Array>;
@@ -42,19 +42,37 @@ export function isNode(): boolean {
 }
 
 /**
+ * Resolve the release image for this package version. Any failure is rethrown
+ * naming the URL, since a private repo or an unpublished tag answers 404.
+ */
+export async function resolveDefaultImage(options: ResolveImageOptions = {}): Promise<ResolvedImage> {
+  try {
+    return await resolveImage(DEFAULT_IMAGE_MANIFEST, options);
+  } catch (cause) {
+    if (options.signal?.aborted === true) throw cause;
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(
+      `Inbash.boot: could not load the default image from ${DEFAULT_IMAGE_MANIFEST} (${detail}); pass options.image or host the image, e.g. { image: { url: "/inbash/alpine/manifest.json" } }`,
+      { cause },
+    );
+  }
+}
+
+/**
  * The image for boot(): a URL source goes through resolveImage (browser or Node);
- * a `{ dir }` source, or none in Node, reads a build.sh dist directory. Browsers
- * have no default image yet (no hosted release, ARCHITECTURE §10 Q1).
+ * a `{ dir }` source reads a build.sh dist directory. With no source, Node uses
+ * INBASH_IMAGE or the newest ~/.cache build, and falls back to the GitHub release
+ * of this version; browsers go straight to the release.
  */
 export async function loadImage(source: ImageSource | undefined, options: ResolveImageOptions = {}): Promise<ResolvedImage> {
   let dir: string;
   if (source === undefined) {
-    if (!isNode()) {
-      throw new Error(
-        'Inbash.boot: pass options.image, e.g. { image: { url: "/inbash/alpine/manifest.json" } } (serve images/alpine/dist); there is no hosted default image yet',
-      );
+    if (!isNode()) return resolveDefaultImage(options);
+    try {
+      dir = await defaultImageDir();
+    } catch {
+      return resolveDefaultImage(options);
     }
-    dir = await defaultImageDir();
   } else if (typeof source === "object" && "dir" in source) dir = source.dir;
   else return resolveImage(source, options);
   const fs = await nodeFs();
