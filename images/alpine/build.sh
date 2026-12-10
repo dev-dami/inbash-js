@@ -7,7 +7,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 CACHE=${INBASH_CACHE:-$HOME/.cache/inbash/images}
 AGENT_VERSION=$(sed -n 's/^VERSION=//p' inbashd)
-key=$(cat Dockerfile inittab inbashd inbash build.sh | sha256sum | cut -c1-16)
+# Every build input is hashed: Dockerfile (base digests + apk pins), guest files,
+# this script and fetch-bios.sh (BIOS commit + sha256 pins).
+key=$(cat Dockerfile inittab inbashd inbash build.sh fetch-bios.sh | sha256sum | cut -c1-16)
 out=$CACHE/alpine-$key
 bios=$CACHE/bios
 mkdir -p "$CACHE"

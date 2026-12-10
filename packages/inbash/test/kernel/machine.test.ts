@@ -102,6 +102,11 @@ describe("kernel: exec over inbashd", () => {
     expect(tools).toMatchObject({ stdout: "7\n42\ncurl\n", exitCode: 0 });
     const nic = await run(m.guest, "ls /sys/class/net");
     expect(nic.stdout.trim()).toBe("lo");
+    // Gateway mode attaches no virtio-net device (virtio id 0x0001); the bulk channel's
+    // virtio-console (0x0003) is listed, so the bus itself is visible to this check.
+    const virtio = (await run(m.guest, "cat /sys/bus/virtio/devices/*/device")).stdout.split("\n");
+    expect(virtio).toContain("0x0003");
+    expect(virtio).not.toContain("0x0001");
     const apk = await run(m.guest, "apk add curl jq sqlite");
     report.apkOffline = { exitCode: apk.exitCode, stdout: apk.stdout, stderr: apk.stderr };
     expect(apk.exitCode).toBe(0);
@@ -117,6 +122,27 @@ describe("kernel: exec over inbashd", () => {
     expect(r.stderr).toBe("start\nend\n");
     // Serial + base64 line loop managed ~4-10 KiB/s (>120 s); the hvc0 bulk channel ~5 s.
     expect(r.ms).toBeLessThan(15_000);
+  });
+
+  it("REAP during a large stream settles it as KILL; the next RUN still gets its output", async () => {
+    // Before K1-fix, REAP could kill a dd mid-payload and the host bulk parser then
+    // swallowed later frames as the missing payload bytes.
+    for (let round = 0; round < 3; round++) {
+      const h = m.guest.spawn({ id: `flood${round}`, command: script("while :; do head -c 262144 /dev/zero | tr '\\0' y; done") });
+      let got = 0;
+      const seen = new Promise<void>((resolve) =>
+        h.onOutput((_s, bytes) => {
+          got += bytes.length;
+          if (got > 100_000) resolve();
+        }),
+      );
+      await seen;
+      await m.guest.reap();
+      expect(await h.exit).toEqual({ exitCode: null, signal: "KILL", reason: "reaped" });
+      const r = await run(m.guest, "echo after-reap; head -c 70000 /dev/zero | tr '\\0' z");
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout).toBe("after-reap\n" + "z".repeat(70000));
+    }
   });
 
   it("golden save_state + restore into a fresh emulator + REAP", async () => {
