@@ -730,6 +730,7 @@ pre {
 }
 .prose th,
 .prose td {
+  overflow-wrap: anywhere;
   padding: 12px 16px !important;
   vertical-align: top;
   border: 0 !important;
@@ -750,7 +751,8 @@ pre {
 }
 .prose td code {
   font-size: 14px;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
@@ -838,6 +840,7 @@ pre {
   border: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
+  overflow: visible !important;
 }
 
 /* code blocks: 14px, token colours from lib/shiki-theme.ts */
@@ -874,6 +877,24 @@ figure.shiki pre {
   .ib-code pre {
     padding-left: 16px !important;
     padding-right: 16px !important;
+  }
+  .prose pre code,
+  .ib-code pre code {
+    display: inline-block;
+    padding-right: 16px;
+  }
+  [data-scroll]::before {
+    content: "scroll →";
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--ib-ink-2);
+    text-align: right;
+    margin: 0 0 6px;
+  }
+  figure.shiki[data-scroll]::before {
+    padding: 6px 12px 0;
+    margin: 0;
   }
   .prose pre code,
   .ib-code pre code {
@@ -1051,7 +1072,9 @@ figure.shiki > div:has(> .ib-copy) {
 }
 .ib-note code,
 .ib-split code {
-  font-size: 0.86em;
+  font-size: 0.84em;
+  background: var(--ib-paper-2);
+  padding: 0.08em 0.32em;
 }
 
 .ib-section {
@@ -1090,6 +1113,11 @@ figure.shiki > div:has(> .ib-copy) {
   gap: 14px;
   padding: 20px 20px 22px 0;
   border-bottom: 1px solid var(--ib-rule);
+}
+@media (max-width: 699.98px) {
+  .ib-prim:last-child {
+    border-bottom: 0;
+  }
 }
 @media (min-width: 700px) {
   .ib-prim {

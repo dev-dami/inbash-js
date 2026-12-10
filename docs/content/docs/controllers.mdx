@@ -48,10 +48,10 @@ The labels below are the literal string types in `Semantics`, the same labels a 
 | kind | `start` | `pause` | `resume` | `cancel` |
 |---|---|---|---|---|
 | `machine` | `boot`: fetch the image, boot v86 or restore a snapshot, wait for the agent's `READY` | `halt-cpu`: v86 `stop()`; the whole VM freezes, every guest process and timer with it [observed] | `run-cpu`: held due runs fire, subject to catch-up policy | `shutdown`: flush, destroy the emulator; every process child is cancelled |
-| `process` | `spawn`: `RUN` over serial; the agent runs `setsid sh cmd.sh` | `SIGSTOP` to the process group [observed] | `SIGCONT` | `SIGTERM-then-SIGKILL`: `SIGKILL` after `graceMs` (default 2000) |
+| `process` | `spawn`: `RUN` over serial; the agent runs `setsid sh cmd.sh` | `SIGSTOP` to the process group [observed] | `SIGCONT` | `SIGTERM-then-`<wbr />`SIGKILL`: `SIGKILL` after `graceMs` (default 2000) |
 | `job` | `arm`: persist active, compute `next_run`, arm the scheduler | `disarm`: no new runs; a run already executing continues | `rearm`: fires that came due while paused count as `skipped`, never caught up | `retire`: row kept for audit, the active run is cancelled |
 | `store` | `open`: ensure rows, start the namespace's TTL sweep | `freeze-writes`: writes reject `frozen`, reads work | `thaw`: writes accepted again; nothing was queued | `close`: this handle only; the data stays on disk |
-| `request` | `dispatch`: policy check, dedup and cache lookup, then `fetch` | `hold`: if queued, not sent; if streaming, stop pulling the body | `release` | `abort`: `AbortController.abort()` |
+| `request` | `dispatch`: policy check, dedup and cache lookup, then `fetch` | `hold`: if queued, not sent; if streaming, stop pulling the body | `release` | `abort`: `Abort`<wbr />`Controller.`<wbr />`abort()` |
 
 Two consequences worth stating. Closing a store is not deleting it: that is `store.clear()`, a data op. And retiring a job is not forgetting it: `cron.register` with the same id revives it as a new lifetime.
 

@@ -3,6 +3,7 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
 import { IBM_Plex_Mono, IBM_Plex_Serif } from "next/font/google";
 import type { ReactNode } from "react";
+import { ScrollHints } from "@/components/scroll-hints";
 
 const serif = IBM_Plex_Serif({
   subsets: ["latin"],
@@ -29,6 +30,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en" className={`${serif.variable} ${mono.variable}`} suppressHydrationWarning>
       <body>
         <RootProvider search={{ enabled: false }}>{children}</RootProvider>
+        <ScrollHints />
       </body>
     </html>
   );
