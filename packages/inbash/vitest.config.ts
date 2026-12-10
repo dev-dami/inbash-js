@@ -40,6 +40,18 @@ export default defineConfig({
           env: { INBASH_IMAGE: fileURLToPath(new URL("../../images/alpine/dist", import.meta.url)) },
         },
       },
+      {
+        test: {
+          // The built package (run `pnpm build` first) in headless Chromium via playwright-core.
+          name: "browser",
+          include: ["test/browser/**/*.test.ts"],
+          environment: "node",
+          fileParallelism: false,
+          sequence: { concurrent: false },
+          testTimeout: 240_000,
+          hookTimeout: 240_000,
+        },
+      },
     ],
   },
 });

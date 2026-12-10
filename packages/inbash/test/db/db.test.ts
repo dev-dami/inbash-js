@@ -370,6 +370,14 @@ describe("events", () => {
     expect(await db.eventPrune(2)).toBe(2);
     expect((await db.eventRange({ limit: 10 })).map((e) => e.seq)).toEqual([3, 4]);
   });
+
+  it("reports the highest persisted seq (0 when empty)", async () => {
+    expect(await db.eventMaxSeq()).toBe(0);
+    await db.eventAppend([event(7), event(8)]);
+    expect(await db.eventMaxSeq()).toBe(8);
+    await db.eventPrune(8);
+    expect(await db.eventMaxSeq()).toBe(0);
+  });
 });
 
 describe("migrations", () => {

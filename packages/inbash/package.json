@@ -34,6 +34,14 @@
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
     },
+    "./v86.worker": {
+      "types": "./dist/v86.worker.d.ts",
+      "default": "./dist/v86.worker.js"
+    },
+    "./db.worker": {
+      "types": "./dist/db.worker.d.ts",
+      "default": "./dist/db.worker.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -46,6 +54,7 @@
     "v86": "0.5.494"
   },
   "devDependencies": {
+    "playwright-core": "1.65.2",
     "typescript": "7.0.2"
   }
 }

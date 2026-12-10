@@ -1,8 +1,9 @@
 /**
  * Main-thread side of the worker protocol: a `Db` whose calls are posted to a
- * Worker (or any MessagePort-like) running `worker.ts`.
+ * Worker (or any MessagePort-like) running `worker.ts` (built as `db.worker.js`).
+ * boot() does this for `storage: "persistent"` (see opfs.ts):
  *
- *   const db = await connectDb(new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }));
+ *   const db = await connectDb(new Worker(new URL("./db.worker.js", import.meta.url), { type: "module" }));
  */
 import type { DbRequest, DbResponse, OpenArgs } from "./protocol.ts";
 import { DB_METHODS } from "./sqlite.ts";

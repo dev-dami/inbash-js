@@ -1,6 +1,8 @@
 // Real v86 + Alpine i386 + inbashd. One cold boot shared by the whole file.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { GuestRpcCall } from "../../src/kernel/guest.ts";
+import { createHash, randomBytes } from "node:crypto";
+import type { Json } from "../../src/core/ops.ts";
+import type { GuestRpcCall, GuestRpcResult } from "../../src/kernel/guest.ts";
 import { bootMachine, distImage, run, script, type Machine } from "./helpers.ts";
 
 let m: Machine;
@@ -87,6 +89,67 @@ describe("kernel: exec over inbashd", () => {
     expect(set.exitCode).toBe(1);
     expect(calls[2]?.rpc).toEqual({ call: "store.set", ns: "ns", key: "obj", value: { a: [1, 2] }, ttl: 5 });
     off();
+  });
+
+  describe("K-RPC: large RPCs", () => {
+    const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
+    const kv = new Map<string, Json>();
+    let calls = 0;
+    const store = async (call: GuestRpcCall): Promise<GuestRpcResult> => {
+      calls++;
+      const r = call.rpc;
+      if (r.call === "store.set") return kv.set(`${r.ns}/${r.key}`, r.value), { ok: true, value: null };
+      if (r.call === "store.get") return { ok: true, value: kv.get(`${r.ns}/${r.key}`) ?? null };
+      return { ok: false, code: "nope", message: r.call };
+    };
+
+    it("300 KB `inbash store set` from stdin round-trips byte-exact; throughput reported", async () => {
+      const off = m.guest.onRpc(store);
+      const prep = await run(m.guest, "head -c 300000 /dev/urandom | base64 > /tmp/v; sha256sum < /tmp/v; stat -c %s /tmp/v");
+      const [guestSha, , size] = prep.stdout.split(/\s+/);
+      const set = await run(m.guest, "inbash store set ns big < /tmp/v");
+      expect(set).toMatchObject({ exitCode: 0, stderr: "" });
+      const value = kv.get("ns/big");
+      expect(typeof value).toBe("string");
+      expect(sha(`${value as string}\n`)).toBe(guestSha);
+      const get = await run(m.guest, "inbash store get ns big > /tmp/w && cmp /tmp/v /tmp/w && echo same");
+      expect(get).toMatchObject({ exitCode: 0, stdout: "same\n" });
+      report.rpcSet300KB = { bytes: Number(size), setMs: Math.round(set.ms), kibPerSec: Math.round(Number(size) / 1024 / (set.ms / 1000)), getMs: Math.round(get.ms) };
+      off();
+    });
+
+    it("two concurrent large RPCs from two guest processes both arrive intact", async () => {
+      const off = m.guest.onRpc(store);
+      const prep = await run(m.guest, "for f in a b; do head -c 250000 /dev/urandom | base64 > /tmp/$f; done; sha256sum /tmp/a /tmp/b");
+      const shas = prep.stdout.split("\n").map((l) => l.split(" ")[0]);
+      const [a, b] = await Promise.all([run(m.guest, "inbash store set ns a < /tmp/a"), run(m.guest, "inbash store set ns b < /tmp/b")]);
+      expect(a.exitCode).toBe(0);
+      expect(b.exitCode).toBe(0);
+      expect(sha(`${kv.get("ns/a") as string}\n`)).toBe(shas[0]);
+      expect(sha(`${kv.get("ns/b") as string}\n`)).toBe(shas[1]);
+      off();
+    });
+
+    it("a 1 MB reply (`inbash store get`) arrives byte-exact; throughput reported", async () => {
+      const off = m.guest.onRpc(store);
+      const value = randomBytes(786432).toString("base64"); // 1 MiB of base64 text
+      kv.set("ns/mb", value);
+      const get = await run(m.guest, "inbash store get ns mb | sha256sum");
+      expect(get.exitCode).toBe(0);
+      expect(get.stdout.split(" ")[0]).toBe(sha(`${value}\n`));
+      report.rpcGet1MB = { ms: Math.round(get.ms), kibPerSec: Math.round(1024 / (get.ms / 1000)) };
+      off();
+    });
+
+    it("a 9 MiB value is rejected in the guest with an error exit; the host sees no call", async () => {
+      const off = m.guest.onRpc(store);
+      const before = calls;
+      const r = await run(m.guest, "head -c 9437184 /dev/zero | tr '\\0' x | inbash store set ns huge");
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr).toMatch(/^inbash: value too large \(9437184 > 8388608 bytes\)/);
+      expect(calls).toBe(before);
+      off();
+    });
   });
 
   it("put writes a file with mode", async () => {

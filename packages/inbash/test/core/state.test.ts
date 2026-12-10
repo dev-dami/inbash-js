@@ -228,6 +228,35 @@ describe("RuntimeState", () => {
     s.write("x");
     expect(sunk).toEqual([1, 2]);
   });
+
+  it("startSeq continues a previous session's seq space", async () => {
+    const sunk: number[] = [];
+    const state = createState({ startSeq: 41, sink: (events) => sunk.push(...events.map((e) => e.seq)) });
+    expect(state.events.seq()).toBe(41);
+    const s = new TestStore(state, "a");
+    expect(s.inspect().seq).toBe(42);
+    s.write("x");
+    expect(sunk).toEqual([42, 43]);
+    expect(state.events.tail(10).map((e) => e.seq)).toEqual([42, 43]);
+    // In memory, 1..41 belong to the previous session: a stream.gap stands for them.
+    expect((await state.events.history({ after: 0, limit: 10 })).map((e) => [e.type, e.seq])).toEqual([
+      ["stream.gap", 41],
+      ["controller.registered", 42],
+      ["store.written", 43],
+    ]);
+  });
+
+  it("rebase jumps the next seq forward, never back", () => {
+    const sunk: number[] = [];
+    const state = createState({ sink: (events) => sunk.push(...events.map((e) => e.seq)) });
+    const s = new TestStore(state, "a");
+    state.rebase(40);
+    s.write("x");
+    state.rebase(5);
+    s.write("y");
+    expect(sunk).toEqual([1, 41, 42]);
+    expect(state.events.tail(10).map((e) => e.seq)).toEqual([41, 42]);
+  });
   it("a terminal id may be re-registered: rev continues, one ordered stream", async () => {
     const state = createState();
     const runtime: number[] = [];

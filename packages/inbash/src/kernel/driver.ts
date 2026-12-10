@@ -18,6 +18,7 @@
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
+import { createWorkerDriver } from "./worker-driver.ts";
 
 export type GuestNetwork =
   /** No NIC. The guest reaches the network only through `inbash fetch` (host gateway, policy enforced). Default. */
@@ -63,6 +64,12 @@ export interface KernelDriver {
   readonly onBulk: (listener: (bytes: Uint8Array) => void) => Unsubscribe;
   /** v86 `save_state()`: whole machine, RAM and initramfs included (~56 MB @128 MB). */
   readonly saveState: () => Promise<ArrayBuffer>;
+  /**
+   * The emulator died on its own (the v86 worker crashed): called once, with the cause.
+   * Every later call rejects (serialWrite throws) with that error. Optional: the
+   * in-process driver cannot die apart from the page.
+   */
+  readonly onDown?: (listener: (error: Error) => void) => Unsubscribe;
 }
 
 export type KernelDriverFactory = () => KernelDriver | Promise<KernelDriver>;
@@ -84,31 +91,56 @@ const MIB = 1024 * 1024;
 
 /**
  * Real v86, in-process in Node; inside a dedicated Worker in browsers (keeps the
- * main thread free). Loads `v86` lazily so `inbash/command` users never pay for it.
+ * main thread free; `kernel/worker-driver.ts`, worker entry `v86.worker.js`).
+ * Loads `v86` lazily so `inbash/command` users never pay for it.
  *
- * K1 ships the in-process path for both environments; `worker: true` is reserved
- * for card B (boot) and currently rejects.
+ * `worker` defaults to true in browsers and false in Node (which has no Web
+ * Worker). `wasmUrl` (v86's `build/v86.wasm`, served by the app) is required in
+ * browsers; relative URLs resolve against the page.
  */
 export function v86Driver(options?: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriverFactory {
-  return () => createV86Driver(options ?? {});
+  const o = options ?? {};
+  return () => ((o.worker ?? !isNode()) ? createWorkerDriver(o) : createV86Driver(o));
+}
+
+function isNode(): boolean {
+  return typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
 }
 
 type V86Instance = import("v86").V86;
+type V86Module = typeof import("v86");
+
+/**
+ * A dynamic import bundlers cannot see: the specifier is built at runtime and the
+ * call carries webpack's and Vite's ignore comments, so browser bundles never try to
+ * resolve Node built-ins or pull v86 into the main-thread bundle. Node-only paths.
+ * @internal
+ */
+export const opaqueImport = (...parts: readonly string[]): Promise<unknown> => {
+  const spec = parts.join("");
+  return import(/* webpackIgnore: true */ /* @vite-ignore */ spec);
+};
 
 async function locateWasm(explicit: string | undefined): Promise<string> {
   if (explicit !== undefined) return explicit;
   const proc = (globalThis as { process?: { versions?: { node?: string } } }).process;
   if (typeof proc?.versions?.node !== "string") throw new KernelError("bios", "v86Driver: pass options.wasmUrl in browsers");
-  // Variable specifier: keeps bundlers and browser type-checking away from node:module.
-  const nodeModule = "node:module";
-  const { createRequire } = (await import(nodeModule)) as {
+  const { createRequire } = (await opaqueImport("node", ":module")) as {
     createRequire: (url: string) => { resolve: (id: string) => string };
   };
   const require = createRequire(import.meta.url);
   return require.resolve("v86/build/v86.wasm");
 }
 
-function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriver {
+/** The in-process driver; `v86.worker.ts` runs it inside the worker. @internal */
+export function createV86Driver(options: {
+  readonly wasmUrl?: string;
+  /**
+   * Loads v86. Default: an opaque import (Node). The worker entry passes a literal
+   * `import("v86")` so the app's bundler puts v86 in the worker bundle only.
+   */
+  readonly loadV86?: () => Promise<V86Module>;
+}): KernelDriver {
   let emulator: V86Instance | null = null;
   let destroyed = false;
   const listeners = new Set<(chunk: string) => void>();
@@ -156,13 +188,12 @@ function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?:
   const boot = async (o: KernelBootOptions): Promise<void> => {
     if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
     if (emulator !== null) throw new Error("v86Driver: already booted");
-    if (options.worker === true) throw new Error("v86Driver: worker mode is not implemented yet");
     const m = o.image.manifest;
     if (o.memoryBytes <= 64 * MIB + m.initrd.bytes) {
       throw new KernelError("memory", `memoryBytes ${o.memoryBytes} must exceed 64 MiB + initrd (${m.initrd.bytes} bytes)`);
     }
     const [{ V86 }, wasmPath, kernel, initrd, seabios, vgabios] = await Promise.all([
-      import("v86"),
+      (options.loadV86 ?? (() => opaqueImport("v86") as Promise<V86Module>))(),
       locateWasm(options.wasmUrl),
       o.image.load(m.kernel),
       o.image.load(m.initrd),

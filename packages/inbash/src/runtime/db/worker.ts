@@ -1,7 +1,8 @@
 /**
- * Dedicated worker entry: SQLite on the opfs-sahpool VFS (needs a worker, not
- * COOP/COEP). Start with `new Worker(new URL("./worker.ts", import.meta.url), { type: "module" })`
- * and talk to it through `connectDb`. sahpool is exclusive per origin, so only
+ * Dedicated worker entry, built as `db.worker.js`: SQLite on the opfs-sahpool
+ * VFS (needs a worker, not COOP/COEP). opfs.ts starts it with
+ * `new Worker(new URL("./db.worker.js", import.meta.url), { type: "module" })`
+ * and talks to it through `connectDb`. sahpool is exclusive per origin, so only
  * the leader tab may open it.
  */
 import { createHandler } from "./protocol.ts";
