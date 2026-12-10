@@ -92,7 +92,7 @@ export function Contents({ header, footer }: TOCProps) {
             {items.map((it) => (
               <li key={it.url} data-depth={it.depth}>
                 <a href={it.url} data-active={it.active}>
-                  {it.num ? <span className="ib-toc-num">{it.num}</span> : null}
+                  {it.depth <= 2 ? <span className="ib-toc-num">{it.num}</span> : null}
                   <span>{it.title}</span>
                 </a>
               </li>
@@ -129,7 +129,7 @@ export function ContentsRow(_props: TOCPopoverProps) {
           {items.map((it) => (
             <li key={it.url} data-depth={it.depth}>
               <a href={it.url} data-active={it.active} onClick={() => setOpen(false)}>
-                {it.num ? <span className="ib-toc-num">{it.num}</span> : null}
+                {it.depth <= 2 ? <span className="ib-toc-num">{it.num}</span> : null}
                 <span>{it.title}</span>
               </a>
             </li>

@@ -1,0 +1,144 @@
+---
+title: fs
+description: Read, write, list and watch guest files from trusted host code. Streamed, atomic, root-only.
+---
+
+`runtime.fs` moves files in and out of the guest. It is a namespace of eight methods, not a fifth primitive: there is no controller and no Op. It is for trusted host code. Agent runs cannot reach it.
+
+Paths are absolute guest paths. Every call runs as root in the guest, so it sees every file whatever its mode. Calls made before the machine is ready are queued, and they reject with `machine-down` after shutdown. Follower tabs have no `fs`, because it needs the guest on port 1.
+
+```ts
+const fs = runtime.fs;
+```
+
+| method | signature | returns |
+|---|---|---|
+| `readFile` | `(path, { encoding? })` | `Uint8Array`, or `string` with `encoding: "utf8"` |
+| `writeFile` | `(path, data, { mode?, mkdirp? })` | `{ size, sha256 }` |
+| `list` | `(path)` | `FsStat[]` |
+| `stat` | `(path)` | `FsStat`, or `null` when missing |
+| `mkdir` | `(path, { recursive?, mode? })` | `void` |
+| `rename` | `(from, to)` | `void` |
+| `rm` | `(path, { recursive?, force? })` | `void` |
+| `watch` | `(path, (event) => void)` | `stop()` |
+
+## Reading
+
+```ts
+const bytes = await fs.readFile("/data/in.json");                      // Uint8Array
+const text = await fs.readFile("/data/in.json", { encoding: "utf8" }); // string
+```
+
+`readFile` follows a symlink and reads the target. A missing file rejects `FsError("ENOENT")`, a directory `EISDIR`.
+
+## Writing
+
+`writeFile` takes a string, a `Uint8Array` or a `ReadableStream<Uint8Array>`. The bytes stream to the guest in frames of up to 4 MiB, so a large file never sits in memory whole, and the host hashes them as they pass.
+
+```ts
+const { size, sha256 } = await fs.writeFile("/data/in.json", JSON.stringify(config), {
+  mode: 0o644,
+  mkdirp: true,
+});
+
+await fs.writeFile("/data/dump.bin", (await fetch(url)).body!);
+```
+
+| option | default | meaning |
+|---|---|---|
+| `mode` | the guest's default | permission bits of the new file |
+| `mkdirp` | `false` | create missing parent directories |
+
+The write is atomic. The guest writes a temp file in the target's directory, then renames it over the target, so a reader sees the old file or the new one, never half of it. The temp name is `.inbash-w<tag>.<6 random chars>`, made with `mktemp`, so an agent that plants links under `/tmp` cannot steer root's write. If the write fails, for example `ENOSPC`, the target is untouched; a crash can leave a temp file behind.
+
+The host emits `fs.write { path, size, sha256 }` for every write. The event never carries the content.
+
+<div className="ib-inline-only">
+  <PageLedger page="fs" />
+</div>
+
+A symlink at the target path is replaced, not followed: the rename lands on the link itself.
+
+## Listing and stat
+
+```ts
+const entries = await fs.list("/data");
+// [{ path, type, size, mode, uid, gid, mtimeMs }, ...]
+const one = await fs.stat("/data/in.json");   // FsStat, or null when missing
+```
+
+| field of `FsStat` | meaning |
+|---|---|
+| `path` | absolute guest path |
+| `type` | `file`, `dir`, `symlink` or `other` |
+| `size`, `mtimeMs` | bytes and ms epoch of the last modification |
+| `mode`, `uid`, `gid` | permission bits (`0o644`), owner and group |
+
+`list` hides the `.inbash-w*` temp files and follows a link to a directory. Names containing a newline are listed correctly. `stat` does not follow links: on a symlink it reports the link itself. A missing path resolves `null`; it does not throw.
+
+## Directories, removal, rename
+
+```ts
+await fs.mkdir("/data/out", { recursive: true, mode: 0o755 });
+await fs.rename("/data/in.json", "/data/old.json");
+await fs.rm("/data/out", { recursive: true });
+await fs.rm("/data/gone", { force: true });   // no error if missing
+```
+
+`rm` does not follow links: on a symlink it removes the link. It refuses `/` and any path that resolves to it (`/.`, `/..`, `//`, `/a/..`) with `EINVAL`, on the host and again in the guest.
+
+## Watching
+
+```ts
+const stop = fs.watch("/data", (event) => {
+  // { kind: "create" | "modify" | "delete" | "rename", path }
+  console.log(event.kind, event.path);
+});
+stop();
+```
+
+`watch` is not recursive. It reports entries directly inside the watched directory, backed by `inotifyd`. The temp file of an atomic write is hidden, and its rename onto a new name is reported as `create`, onto an existing name as `modify`. A name containing a newline breaks the event stream, because `inotifyd` is line-based: the second line arrives as a garbled event. Avoid such names under a watched directory.
+
+## Who can read what
+
+`fs` runs as root. A file you write is owned by root, and an agent run sees it only through the permissions of its own uid:
+
+| written with | agent run (`trust: "agent"`) | app run (`trust: "app"`) |
+|---|---|---|
+| `mode: 0o644` | can read | can read |
+| `mode: 0o600` | `Permission denied` | can read |
+
+Use `0o600` for something only your own code and `trust: "app"` commands may read. Use `0o644` for an input you want an agent run to see. See [security](/docs/security).
+
+```ts
+import { sh } from "inbash";
+
+// jq must be installed: await runtime.exec("apk add jq", { trust: "app" })
+await runtime.fs.writeFile("/data/in.json", JSON.stringify({ flights: results }), {
+  mode: 0o644,
+  mkdirp: true,
+});
+
+const r = await runtime.exec(sh`jq -c '.flights[] | select(.price < ${400})' /data/in.json`);
+console.log(r.stdout);
+```
+
+The agent run reads `/data/in.json` through its own uid. `/data` was created by root, so have the command print its result and read stdout.
+
+## Errors
+
+`fs` calls reject with an `FsError` whose `code` is the guest's error name:
+
+| code | when |
+|---|---|
+| `ENOENT` | the path does not exist |
+| `EISDIR`, `ENOTDIR` | a directory where a file was expected, or the reverse |
+| `EEXIST` | the path exists already, for example `mkdir` without `recursive` |
+| `ENOSPC` | the guest disk is full |
+| `EINVAL` | a bad argument, such as `rm("/")`; the host also refuses NUL and newline in paths |
+| `EIO` | an I/O error in the guest |
+| `machine-down` | the machine shut down |
+
+## How fast
+
+On the dev host a 1 MiB `writeFile` takes 229 ms, a 1 MiB `readFile` 184 ms, and a 5 MiB streamed write 2.1 s [observed, dev host]. The first cold run was slower: 419 ms and 310 ms. The bytes travel as raw frames on the guest port, not as JSON, so there is no base64 overhead. See [browser limits](/docs/browser-limits).
