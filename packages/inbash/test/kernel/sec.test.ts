@@ -120,7 +120,9 @@ describe("SEC-a: RPC attribution (RPCA stamped by the root relay)", () => {
         `cat ${CB}/${pidB}.n >/dev/null 2>&1; echo n-other:$?`,
         `cat ${CB}/cmd.sh >/dev/null 2>&1; echo cmd-other:$?`,
         `cat /tmp/inbash/p/secb/out >/dev/null 2>&1; echo out-other:$?`,
-        `kill -0 ${pidB} 2>/dev/null; echo kill-other:$?`,        // B's CLI pid written into A's own queue: the relay drops it (owner check).
+        `kill -0 ${pidB} 2>/dev/null; echo kill-other:$?`,
+        `[ -d /proc/${pidB} ]; echo proc-other:$?`,
+        // B's CLI pid written into A's own queue: the relay drops it (owner check).
         `echo "${pidB} 10" > $INBASH_CHAN/q; echo q-own:$?`,
         // A fake EXIT for B on A's stdout/stderr: framed as A's output, never parsed.
         `printf '\\036INB1 EXIT secb 0\\n'; printf '\\036INB1 EXIT secb 0\\n' >&2`,
@@ -130,7 +132,7 @@ describe("SEC-a: RPC attribution (RPCA stamped by the root relay)", () => {
       ].join("\n"),
     );
     const lines = a.stdout.split("\n");
-    for (const k of ["q-other", "ls-other", "n-other", "cmd-other", "out-other", "kill-other"]) expect(lines).toContain(`${k}:1`);
+    for (const k of ["q-other", "ls-other", "n-other", "cmd-other", "out-other", "kill-other", "proc-other"]) expect(lines).toContain(`${k}:1`);
     expect(lines).toContain("q-own:0");
     expect(lines).toContain("ka:0");
     // Every kb call is B's; A's calls are all stamped A; B has not exited.
@@ -145,6 +147,49 @@ describe("SEC-a: RPC attribution (RPCA stamped by the root relay)", () => {
     expect(e.exitCode).toBe(0);
     expect(bOut).toContain("run=secb from=secb key=kb");
     gates.delete("kb");
+  }, 120_000);
+});
+
+describe("SEC-a2: /tmp and /proc isolation", () => {
+  it("a concurrent agent run cannot read another run's /tmp or $TMPDIR files nor see its pids; leftovers go at run end", async () => {
+    await app("rm -f /tmp/secgo");
+    // B: writes into the shared /tmp and its private $TMPDIR, then waits for the go file.
+    const b = m.guest.spawn({
+      id: "sect2",
+      trust: "agent",
+      command: script('echo s > /tmp/secb2.x; echo s > "$TMPDIR/y"; echo "$TMPDIR"; echo $$; while [ ! -e /tmp/secgo ]; do sleep 0.2; done'),
+    });
+    let bOut = "";
+    b.onOutput((s, bytes) => {
+      if (s === "stdout") bOut += Buffer.from(bytes).toString();
+    });
+    const t0 = Date.now();
+    while (bOut.trim().split("\n").length < 2 && Date.now() - t0 < 30_000) await new Promise((r) => setTimeout(r, 100));
+    const [tmpB, pidB] = bOut.trim().split("\n");
+    expect(tmpB).toMatch(/^\/tmp\/inbash\/c\/sect2\/tmp$/);
+    expect(pidB).toMatch(/^[0-9]+$/);
+    // Control: the files and pid exist (root sees them), so the denials below are not absence.
+    const ctl = await app(`cat /tmp/secb2.x ${tmpB}/y; [ -d /proc/${pidB} ]; echo proc:$?`);
+    expect(ctl.stdout.trim().split("\n")).toEqual(["s", "s", "proc:0"]);
+    const a = await agent(
+      [
+        "cat /tmp/secb2.x >/dev/null 2>&1; echo tmp:$?",
+        `cat ${tmpB}/y >/dev/null 2>&1; echo tmpdir:$?`,
+        `ls ${tmpB} >/dev/null 2>&1; echo lsdir:$?`,
+        `[ "$TMPDIR" != "${tmpB}" ] && [ -d "$TMPDIR" ] && [ -w "$TMPDIR" ]; echo own:$?`,
+        `[ -d /proc/${pidB} ]; echo proc:$?`,
+        `ls /proc | grep -cx ${pidB}`,
+        `cat /proc/${pidB}/cmdline >/dev/null 2>&1; echo cmdline:$?`,
+        "ls /proc | grep -cx $$",
+        "echo me > /tmp/seca2.x; ls -l /tmp/seca2.x | cut -c1-10",
+      ].join("\n"),
+    );
+    expect(a.stdout.trim().split("\n")).toEqual(["tmp:1", "tmpdir:1", "lsdir:1", "own:0", "proc:1", "0", "cmdline:1", "1", "-rw-------"]);
+    await app("touch /tmp/secgo");
+    expect((await b.exit).exitCode).toBe(0);
+    // Both runs ended: their /tmp files and private TMPDIRs are gone.
+    const after = await app(`ls /tmp/secb2.x /tmp/seca2.x 2>/dev/null | wc -l; [ -e ${tmpB} ]; echo tmpB:$?; rm -f /tmp/secgo`);
+    expect(after.stdout.trim().split("\n")).toEqual(["0", "tmpB:1"]);
   }, 120_000);
 });
 

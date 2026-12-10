@@ -387,7 +387,7 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     let result: GuestRpcResult;
     try {
       const { from, ...rpc } = JSON.parse(json()) as GuestRpc & { from?: string | null };
-      const call: GuestRpcCall = { n: Number(n), from: from ?? null, run: null, rpc: rpc as GuestRpc };
+      const call: GuestRpcCall = { n: Number(n), from: from ?? null, rpc: rpc as GuestRpc };
       result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
     } catch (e) {
       result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
@@ -587,7 +587,7 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     try {
       const call: GuestRpcCall = stamped
         ? { n: Number(tag), from: run, run, rpc: mapped.rpc }
-        : { n: Number(tag), from: proc === "" ? null : proc, run: null, rpc: mapped.rpc };
+        : { n: Number(tag), from: proc === "" ? null : proc, rpc: mapped.rpc };
       result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
     } catch (e) {
       result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
