@@ -11,7 +11,7 @@
  */
 import { defaultOnError } from "../core/events.ts";
 import { envelope } from "../core/ops.ts";
-import { V86_CAPS, processCaps } from "../kernel/adapter.ts";
+import { lazyProcessCaps } from "../kernel/adapter.ts";
 import { isNode } from "./image-node.ts";
 import { createCron } from "./cron/controller.ts";
 import { createExecRuntime } from "./exec/index.ts";
@@ -85,7 +85,7 @@ export function create(options: BootOptions = {}): Runtime {
     guest: gate,
     dispatch,
     rpc: (processId, request) => guestRpc(processId, request),
-    caps: () => processCaps(machine.capabilities() ?? V86_CAPS),
+    caps: () => lazyProcessCaps(() => machine.capabilities()),
   });
   const store = createStoreRuntime({ state, db, dispatch, source });
   const net = createNet({ state, dispatch, kv: db, policy, onError });

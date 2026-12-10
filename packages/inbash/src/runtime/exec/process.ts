@@ -29,14 +29,13 @@ import type { Caps, ControllerId, ProcessDetail, SerializedError, Signal, Snapsh
 import { ControllerMachine } from "../../core/machine.ts";
 import type { PendingEvent, StateWriter } from "../../core/state.ts";
 import type { Guest, GuestExit, SpawnHandle } from "../../kernel/guest.ts";
+import { PID_WAIT_MS } from "../machine/gate.ts";
 import { ExecError, type ExecResult, type Process } from "../process.ts";
 
 export const PROCESS_CAPS: Caps<"process"> = { start: "spawn", pause: "SIGSTOP", resume: "SIGCONT", cancel: "SIGTERM-then-SIGKILL" };
 
 export const DEFAULT_MAX_BUFFER: number = 1024 * 1024;
 export const DEFAULT_GRACE_MS: number = 2000;
-/** How long a signal waits for the PID frame before it is sent anyway. */
-export const PID_WAIT_MS: number = 5000;
 
 type Stream = "stdout" | "stderr";
 type OutputListener = (stream: Stream, text: string) => void;

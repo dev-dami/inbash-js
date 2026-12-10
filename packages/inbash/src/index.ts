@@ -57,5 +57,8 @@ export type { NetController, NetPolicy, NetResponse, NetResponseData, Request } 
 export { v86Driver, KernelError } from "./kernel/driver.ts";
 export type { GuestNetwork, KernelDriver, KernelDriverFactory } from "./kernel/driver.ts";
 export type { Guest } from "./kernel/guest.ts";
+export { oneShotGuest } from "./kernel/adapter.ts";
+export type { Capabilities, KernelAdapter } from "./kernel/adapter.ts";
+export type { KernelAdapterFactory, KernelSource } from "./runtime/assemble/kernel.ts";
 export type { ImageManifest, ImageSource } from "./rootfs/image.ts";
 export type { SnapshotMode } from "./rootfs/snapshot.ts";

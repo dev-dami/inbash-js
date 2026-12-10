@@ -1,7 +1,6 @@
 /**
  * KernelAdapter (ARCHITECTURE.md §4a). Implementations: `v86Adapter` (kernel/v86-adapter.ts)
- * and the test double `testAdapter` (inbash/testing). The runtime does not consume adapters
- * yet; wiring into runtime/assemble follows card RD.
+ * and the test double `testAdapter` (inbash/testing).
  *
  * An adapter owns one machine: boot or restore it, hand back a GuestSession, halt,
  * run, save, destroy. Capabilities are data so the runtime can degrade: a verb whose
@@ -110,6 +109,32 @@ export function processCaps(caps: Capabilities): Caps<"process"> {
     pause: caps.signals ? "SIGSTOP" : false,
     resume: caps.signals ? "SIGCONT" : false,
     cancel: "SIGTERM-then-SIGKILL",
+  };
+}
+
+/** Caps used before the machine reports a kernel: no signals, so no SIGSTOP/SIGCONT is advertised. */
+const UNREPORTED_CAPS: Capabilities = { ...V86_CAPS, signals: false };
+
+/**
+ * Process caps resolved at verb time: each read asks `get()` for the running kernel's
+ * capabilities, so a process created before the adapter exists never advertises more than
+ * the adapter that eventually runs it. Most restrictive until the machine reports caps.
+ */
+export function lazyProcessCaps(get: () => Capabilities | null | undefined): Caps<"process"> {
+  const now = (): Caps<"process"> => processCaps(get() ?? UNREPORTED_CAPS);
+  return {
+    get start() {
+      return now().start;
+    },
+    get pause() {
+      return now().pause;
+    },
+    get resume() {
+      return now().resume;
+    },
+    get cancel() {
+      return now().cancel;
+    },
   };
 }
 

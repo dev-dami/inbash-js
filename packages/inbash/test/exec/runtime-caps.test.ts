@@ -107,6 +107,15 @@ describe("runtime: capabilities drive behaviour", () => {
   });
 
   it("a failed restore cold-boots on a fresh adapter from the factory", async () => {
+    // Own scope; seed a golden snapshot first so the restore path is actually taken.
+    const ownScope = `${scope}-restore`;
+    const seed = testAdapter();
+    const seedRt = create({ kernel: () => seed, image: { dir }, storage: "memory", scope: ownScope });
+    await seedRt.machine.start();
+    const ownSnapDir = join(home, ".cache", "inbash", "snapshots", ownScope);
+    await vi.waitFor(async () => expect((await readdir(ownSnapDir).catch(() => [])).length).toBeGreaterThan(0));
+    await seedRt.shutdown();
+
     const made: TestAdapter[] = [];
     const rt = create({
       kernel: () => {
@@ -120,7 +129,7 @@ describe("runtime: capabilities drive behaviour", () => {
       },
       image: { dir },
       storage: "memory",
-      scope,
+      scope: ownScope,
     });
     await rt.machine.start();
     expect(rt.machine.inspect().status).toBe("running");

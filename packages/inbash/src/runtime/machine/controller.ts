@@ -38,11 +38,11 @@ import type { ImageManifest, ResolvedImage } from "../../rootfs/image.ts";
 import type { SnapshotKeyParts, SnapshotMode, SnapshotStore } from "../../rootfs/snapshot.ts";
 import type { CronRuntime } from "../cron/controller.ts";
 import type { ExecRuntime } from "../exec/index.ts";
-import type { GuestGate } from "./gate.ts";
+import { PID_WAIT_MS, type GuestGate } from "./gate.ts";
 
 const MACHINE_CAPS: Caps<"machine"> = { start: "boot", pause: "halt-cpu", resume: "run-cpu", cancel: "shutdown" };
 /** How long shutdown waits for a live process to honour TERM/KILL before settling it machine-down. */
-const PROCESS_CANCEL_MS = 5_000;
+const PROCESS_CANCEL_MS = PID_WAIT_MS + 2_000;
 /** Session saves this long after the last process event. */
 const SESSION_IDLE_MS = 30_000;
 
