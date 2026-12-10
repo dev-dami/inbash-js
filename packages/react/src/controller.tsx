@@ -1,5 +1,5 @@
 "use client";
-import { TRANSITIONS } from "inbash";
+import { availableVerbs } from "inbash";
 import type { AnyController, AnySnapshot, Controller, Kind, Semantics, Snapshot, Verb } from "inbash";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
@@ -40,13 +40,16 @@ export interface VerbControl {
 export function useVerbs(controller: AnyController): readonly VerbControl[] {
   const { status } = useController<Kind>(controller);
   return useMemo(
-    () =>
-      VERBS.flatMap((verb): VerbControl[] => {
+    () => {
+      const available = availableVerbs(controller);
+      return VERBS.flatMap((verb): VerbControl[] => {
         const label = controller.caps[verb];
         if (label === false) return [];
-        const enabled = TRANSITIONS[verb].from.includes(status);
+        const enabled = available.includes(verb);
         return [{ verb, label, enabled, run: (reason) => runVerb(controller, verb, reason) }];
-      }),
+      });
+    },
+    // `status` is the re-derive trigger: availableVerbs reads the same snapshot.
     [controller, status],
   );
 }

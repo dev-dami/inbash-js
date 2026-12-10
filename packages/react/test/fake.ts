@@ -255,8 +255,10 @@ export class FakeRuntime implements InbashRuntime {
   readonly dispatch: InbashRuntime["dispatch"] = notUsed;
   readonly persist: InbashRuntime["persist"] = notUsed;
   shutdowns: number = 0;
+  /** Set to a promise to make `shutdown` slow; it resolves (or rejects) when that does. */
+  shutdownGate: Promise<void> | undefined = undefined;
   readonly shutdown = (): Promise<void> => {
     this.shutdowns += 1;
-    return Promise.resolve();
+    return this.shutdownGate ?? Promise.resolve();
   };
 }
