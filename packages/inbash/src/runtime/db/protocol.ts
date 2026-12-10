@@ -11,6 +11,14 @@ export interface OpenArgs {
   readonly filename?: string;
   /** OPFS directory for the sahpool. Default ".inbash". */
   readonly directory?: string;
+  /** In-memory database inside the worker (browser `storage: "memory"`); no OPFS. */
+  readonly memory?: boolean;
+  /**
+   * Absolute URL of sqlite-wasm's `sqlite3.wasm`. Default: `sqlite3.wasm` next to
+   * `db.worker.js` (`new URL("sqlite3.wasm", import.meta.url)`, which app bundlers
+   * rewrite to an emitted asset; the package ships the file in dist/).
+   */
+  readonly wasmUrl?: string;
 }
 
 export type DbRequest =

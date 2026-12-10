@@ -1,4 +1,5 @@
-import { builtinModules } from "node:module";
+import { readFileSync } from "node:fs";
+import { builtinModules, createRequire } from "node:module";
 import { defineConfig, type UserConfig } from "tsdown";
 
 const shared = {
@@ -30,6 +31,37 @@ const stubNodeBuiltins = {
   },
 };
 
+/**
+ * db worker only. sqlite-wasm's index.mjs also carries code paths we never run
+ * (the "opfs" VFS async proxy and the Worker1 promiser) that spawn sibling files
+ * with `new Worker(new URL("<file>", import.meta.url))`. App bundlers would try to
+ * resolve those files next to db.worker.js (Turbopack: "Module not found"), so
+ * hide them: `new globalThis.Worker(...)` and a page-relative base are opaque to
+ * bundlers. `new URL("sqlite3.wasm", import.meta.url)` stays, so bundlers emit the
+ * wasm (copied into dist/ by this plugin) as an asset next to the worker.
+ */
+const SQLITE_HIDE: readonly (readonly [string, string])[] = [
+  ['new URL("sqlite3-opfs-async-proxy.js", import.meta.url)', 'new URL("sqlite3-opfs-async-proxy.js", globalThis.location.href)'],
+  ['new URL("sqlite3-worker1.mjs", import.meta.url)', 'new URL("sqlite3-worker1.mjs", globalThis.location.href)'],
+];
+const sqliteWasm = {
+  name: "inbash:sqlite-wasm",
+  transform(code: string, id: string) {
+    if (!/[\\/]@sqlite\.org[\\/]sqlite-wasm[\\/]dist[\\/]index\.mjs$/.test(id)) return null;
+    let out = code;
+    for (const [from, to] of SQLITE_HIDE) {
+      if (!out.includes(from)) throw new Error(`inbash:sqlite-wasm: "${from}" not found; re-check the sqlite-wasm upgrade`);
+      out = out.replaceAll(from, to);
+    }
+    out = out.replaceAll("new Worker(", "new globalThis.Worker(");
+    return { code: out, map: null };
+  },
+  generateBundle(this: { emitFile(file: { type: "asset"; fileName: string; source: Uint8Array }): string }) {
+    const wasm = createRequire(import.meta.url).resolve("@sqlite.org/sqlite-wasm/sqlite3.wasm");
+    this.emitFile({ type: "asset", fileName: "sqlite3.wasm", source: readFileSync(wasm) });
+  },
+};
+
 export default defineConfig([
   {
     ...shared,
@@ -37,14 +69,12 @@ export default defineConfig([
       index: "src/index.ts",
       command: "src/core/command.ts",
       testing: "src/testing/index.ts",
-      // Worker entry: the runtime starts it with `new Worker(new URL("./db.worker.js", import.meta.url))`,
-      // so it must land next to the chunk that does (dist root) under exactly this name.
-      "db.worker": "src/runtime/db/worker.ts",
     },
     platform: "neutral",
     clean: true,
     deps: {
       // node:module is a guarded dynamic import for the Node path in kernel/v86-driver.ts.
+      // sqlite-wasm is reached only via opaqueImport (Node) and inside db.worker.js (browsers).
       neverBundle: ["v86", "@sqlite.org/sqlite-wasm", "croner", /^node:/],
     },
   },
@@ -62,6 +92,17 @@ export default defineConfig([
     plugins: [stubNodeBuiltins],
     // The bundle has no imports or exports left; `export {}` marks it as ESM for publint
     // (it would otherwise read rolldown's `typeof require` helper as CJS).
+    outputOptions: { codeSplitting: false, footer: "export {};" },
+  },
+  {
+    ...shared,
+    // `runtime/db/opfs.ts` starts it with `new Worker(new URL("./db.worker.js", import.meta.url))`.
+    // Self-contained like v86.worker.js: sqlite-wasm bundled in, sqlite3.wasm emitted next to it.
+    entry: { "db.worker": "src/runtime/db/worker.ts" },
+    platform: "browser",
+    clean: false,
+    deps: { alwaysBundle: ["@sqlite.org/sqlite-wasm"], onlyBundle: ["@sqlite.org/sqlite-wasm"] },
+    plugins: [sqliteWasm],
     outputOptions: { codeSplitting: false, footer: "export {};" },
   },
 ]);

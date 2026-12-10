@@ -68,7 +68,7 @@ try {
   if (leaked.length > 0) failures.push(`inbash: node imports in the bundle: ${[...new Set(leaked)].join(", ")}`);
   // libv86.mjs is the only source of "perf_hooks": v86 belongs in the worker bundle only.
   if (main.code.includes("perf_hooks")) failures.push("inbash: v86 was bundled into the main-thread bundle");
-  // sqlite-wasm is dynamic-imported on first storage open: it must not land in the entry chunk.
+  // sqlite-wasm lives only in db.worker.js (browsers) or behind opaqueImport (Node): never in the entry chunk.
   if (main.entryCode.includes("installOpfsSAHPoolVfs")) failures.push("inbash: sqlite-wasm was bundled into the main chunk");
   console.log(`inbash (Inbash, sh) browser bundle: ${main.bytes} bytes minified, ${main.chunks} chunk(s); main chunk ${Buffer.byteLength(main.entryCode)} bytes`);
 
