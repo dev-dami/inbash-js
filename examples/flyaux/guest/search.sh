@@ -8,7 +8,8 @@
 #                      policy gateway (the guest has no NIC and no TLS)
 #   2. jq              dedup by (carrier, flight, dep), convert currency, sort
 #   3. sqlite3         facet aggregates for the filter rail
-#   4. inbash store    write the result (TTL 300 s) and the recent-search list
+#   4. inbash store    write the result (TTL 300 s, namespace flights) and the
+#                      recent-search list
 #
 # Prints one summary line. Exit 0 ok, 2 usage, other non-zero = a failed step.
 set -eu
@@ -25,23 +26,32 @@ case $to in [A-Z][A-Z][A-Z]) ;; *) die "TO must be a 3-letter IATA code";; esac
 case $cur in [A-Z][A-Z][A-Z]) ;; *) die "CURRENCY must be a 3-letter code";; esac
 case $date in [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;; *) die "DATE must be YYYY-MM-DD";; esac
 
-# The gateway needs an absolute URL. B2 passes the page origin in the env;
+# The gateway needs an absolute URL. The page passes its origin in the env;
 # otherwise it is read from the store, where the page writes it at boot.
-origin=${FLYAUX_ORIGIN:-$(inbash store get flyaux origin)}
-ns=flyaux
+ns=flights
+origin=${FLYAUX_ORIGIN:-$(inbash store get "$ns" origin)}
 key="search:$from-$to-$date:$cur"
 work=${FLYAUX_WORK:-/tmp/flyaux}
 mkdir -p "$work"
+# Step timings in ms from /proc/uptime (busybox date has no %N).
+now() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }
 
+t0=$(now)
 inbash fetch "$origin/api/search?from=$from&to=$to&date=$date" > "$work/search.json"
 inbash fetch "$origin/api/fx" > "$work/fx.json"
+t1=$(now)
 
 jq -c --argjson fx "$(cat "$work/fx.json")" --arg cur "$cur" -f "$here/reconcile.jq" "$work/search.json" > "$work/result.json"
+t2=$(now)
 
 facets=$(sed "s|/tmp/flyaux/|$work/|" "$here/facets.sql" | sqlite3 :memory:)
-jq -c --argjson facets "$facets" '. + {facets: $facets}' "$work/result.json" > "$work/final.json"
+t3=$(now)
+jq -c --argjson facets "$facets" --arg host "$(uname -m) $(uname -r)" \
+  --argjson ms "{\"fetch\":$((t1 - t0)),\"reconcile\":$((t2 - t1)),\"facets\":$((t3 - t2))}" \
+  '. + {facets: $facets, guest: {host: $host, ms: $ms}}' "$work/result.json" > "$work/final.json"
 
-inbash store set "$ns" "$key" "$(cat "$work/final.json")" --ttl 300
+# Value from stdin: one argv string is capped at 128 KiB in the guest.
+inbash store set "$ns" "$key" --ttl 300 < "$work/final.json"
 
 # Recent searches: newest first, unique, at most 8. Read by refresh.sh, which
 # sets FLYAUX_REFRESH=1 so a refresh does not reorder what the person searched.

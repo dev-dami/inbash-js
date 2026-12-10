@@ -4,7 +4,7 @@
 # One failed search does not stop the others; the exit status is the number of failures.
 set -u
 here=$(dirname "$0")
-recent=$(inbash store get flyaux recent 2>/dev/null || echo '[]')
+recent=$(inbash store get flights recent 2>/dev/null || echo '[]')
 fail=0
 for q in $(printf '%s' "$recent" | jq -r '.[] | "\(.from),\(.to),\(.date),\(.cur)"'); do
   IFS=, read -r from to date cur <<EOF

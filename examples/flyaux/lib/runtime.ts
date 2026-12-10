@@ -3,66 +3,190 @@
  * The ONE place Flyaux touches Inbash. Everything else in the page reads
  * `useFlyauxRuntime()` and renders what it says.
  *
- * Today (card F0) the browser runtime is not wired: `useBoot(null)` is called so
- * the hook path is real, but no machine is requested, no job is registered and
- * no event or store key exists. The panel says so instead of inventing data.
+ * Boot: a persistent Inbash machine (Alpine i386 in v86, SQLite on OPFS) whose
+ * guest may reach only this page's origin. Once the machine is ready the page
+ * writes the guest scripts into /app, stores its origin and registers the
+ * `flight-search` cron job.
  *
- * Card B2 replaces the body of `useFlyauxRuntime` with:
- *   const boot = useBoot({ ... image, net: { guest: [location.host] } });
- *   runtime.cron.register(FLIGHT_SEARCH_JOB)
- *   useEvents({ ... }) for the ledger, useStoreKey(runtime.store(STORE_NS), key) for results,
- *   runtime.exec(sh`sh /app/search.sh ${from} ${to} ${date} ${cur}`) on each search.
+ * Search: if `runtime.store("flights")` holds an unexpired result for the query
+ * (TTL 300 s) it is used as is; otherwise the page runs `sh /app/search.sh` in
+ * the guest, which fetches, dedups, converts, sorts and writes the result to the
+ * store. The page renders what the store holds; it never recomputes the list.
  */
-import { useBoot } from "@inbash/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useBoot, useController } from "@inbash/react";
 import type { Boot } from "@inbash/react";
-import type { JobInput, RuntimeEvent } from "inbash";
+import { sh, v86Driver, withOptions } from "inbash";
+import type { BootOptions, Entry, Job, JobInput, Json, Runtime, Snapshot, Store } from "inbash";
+import { GUEST_SCRIPTS } from "./guest-scripts.gen.ts";
+import type { GuestResult, Query } from "./types.ts";
 
-export const STORE_NS = "flyaux";
+export const STORE_NS = "flights";
+export const RESULT_TTL_S = 300;
 
 /** The spec's job, with `sh` instead of `node` (node is too heavy for the i386 guest). */
 export const FLIGHT_SEARCH_JOB = {
   id: "flight-search",
   schedule: "*/5 * * * *",
-  command: "sh /app/refresh.sh",
+  command: sh`sh /app/refresh.sh`,
   catchUp: true,
 } as const satisfies JobInput;
 
-export function searchKey(from: string, to: string, date: string, currency: string): string {
-  return `search:${from}-${to}-${date}:${currency}`;
+const BOOT: BootOptions = {
+  storage: "persistent",
+  scope: "flyaux",
+  image: { url: "/inbash/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/inbash/v86.wasm" }),
+  // Host requests: this origin. Guest `inbash fetch`: this origin only.
+  net: { allow: ["self"], guest: ["self"] },
+};
+
+export function searchKey(q: Query): string {
+  return `search:${q.from}-${q.to}-${q.date}:${q.currency}`;
 }
 
-export interface DeclaredKey {
+/** One search, as the page saw it run. */
+export interface Run {
   readonly key: string;
-  readonly writer: string;
-  readonly ttl: string;
+  readonly phase: "waiting" | "running" | "done" | "failed";
+  /** "guest": search.sh ran; "cache": the store already held an unexpired result. */
+  readonly via: "guest" | "cache" | null;
+  readonly ms: number | null;
+  readonly summary: string | null;
+  readonly error: string | null;
 }
 
-export type FlyauxRuntime =
-  | {
-      readonly status: "pending";
-      /** The card that wires the real runtime. */
-      readonly card: "B2";
-      readonly reason: string;
-      readonly boot: Boot;
-      readonly job: typeof FLIGHT_SEARCH_JOB;
-      readonly jobState: "declared";
-      readonly events: readonly RuntimeEvent[];
-      readonly keys: readonly DeclaredKey[];
-    };
+export interface KeyInfo {
+  readonly key: string;
+  readonly bytes: number;
+  readonly expiresAt: number | null;
+  readonly rev: number;
+}
 
-export function useFlyauxRuntime(query: { from: string; to: string; date: string; currency: string }): FlyauxRuntime {
-  const boot = useBoot(null);
-  return {
-    status: "pending",
-    card: "B2",
-    reason: "The browser runtime lands in card B2. Until then nothing on this panel is computed, and the results are sorted by page TypeScript.",
-    boot,
-    job: FLIGHT_SEARCH_JOB,
-    jobState: "declared",
-    events: [],
-    keys: [
-      { key: searchKey(query.from, query.to, query.date, query.currency), writer: "guest/search.sh", ttl: "300 s" },
-      { key: "recent", writer: "guest/refresh.sh", ttl: "none" },
-    ],
-  };
+export interface FlyauxRuntime {
+  readonly boot: Boot;
+  readonly runtime: Runtime | null;
+  /** Setup after boot: guest scripts written, origin stored, job registered. */
+  readonly setup: "waiting" | "running" | "done" | "failed";
+  readonly setupError: string | null;
+  readonly ready: boolean;
+  readonly job: Job | null;
+  readonly jobSnapshot: Snapshot<"job"> | undefined;
+  readonly run: Run | null;
+  /** The store entry for the current query, as the guest wrote it. */
+  readonly entry: Entry<GuestResult> | undefined;
+  readonly keys: readonly KeyInfo[];
+  readonly search: (q: Query) => void;
+}
+
+function message(error: unknown): string {
+  if (error instanceof Error) {
+    const stderr = (error as { result?: { stderr?: string } }).result?.stderr?.trim();
+    return stderr ? `${error.message}: ${stderr.split("\n").pop()}` : error.message;
+  }
+  return String(error);
+}
+
+const bytes = (value: Json): number => new TextEncoder().encode(JSON.stringify(value)).length;
+
+/** One exec that writes every guest script into /app (values are single-quoted by `sh`). */
+function installCommand() {
+  const s = GUEST_SCRIPTS;
+  return sh`mkdir -p /app && printf %s ${s["search.sh"]!} > /app/search.sh && printf %s ${s["refresh.sh"]!} > /app/refresh.sh && printf %s ${s["reconcile.jq"]!} > /app/reconcile.jq && printf %s ${s["facets.sql"]!} > /app/facets.sql && chmod +x /app/*.sh && wc -c /app/* | tail -n 1`;
+}
+
+export function useFlyauxRuntime(query: Query): FlyauxRuntime {
+  const boot = useBoot(BOOT);
+  const runtime = boot.runtime;
+  const machineReady = boot.machine?.detail.phase === "ready";
+  const [setup, setSetup] = useState<FlyauxRuntime["setup"]>("waiting");
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
+  const [run, setRun] = useState<Run | null>(null);
+  const [entry, setEntry] = useState<Entry<GuestResult> | undefined>(undefined);
+  const [keys, setKeys] = useState<readonly KeyInfo[]>([]);
+  const [wanted, setWanted] = useState<Query>(query);
+  const store = useMemo<Store<GuestResult> | null>(() => (runtime ? (runtime.store(STORE_NS) as Store<GuestResult>) : null), [runtime]);
+  const ready = setup === "done" && store !== null;
+
+  // Setup once per runtime, after the machine is ready.
+  const setupFor = useRef<Runtime | null>(null);
+  useEffect(() => {
+    if (!runtime || !machineReady || setupFor.current === runtime) return;
+    setupFor.current = runtime;
+    setSetup("running");
+    (async () => {
+      await runtime.exec(installCommand(), { label: "install /app guest scripts" });
+      await runtime.store(STORE_NS).set("origin", location.origin);
+      const registered = await runtime.cron.register(FLIGHT_SEARCH_JOB);
+      setJob(registered);
+      setSetup("done");
+    })().catch((error: unknown) => {
+      setSetupError(message(error));
+      setSetup("failed");
+    });
+  }, [runtime, machineReady]);
+
+  // Run (or serve from cache) the wanted query once ready.
+  const runFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!ready || !runtime || !store) return;
+    const key = searchKey(wanted);
+    if (runFor.current === key) return;
+    runFor.current = key;
+    const t0 = performance.now();
+    setRun({ key, phase: "running", via: null, ms: null, summary: null, error: null });
+    (async () => {
+      const cached = await store.entry(key);
+      if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) {
+        setEntry(cached);
+        setRun({ key, phase: "done", via: "cache", ms: Math.round(performance.now() - t0), summary: null, error: null });
+        return;
+      }
+      const cmd = withOptions(sh`sh /app/search.sh ${wanted.from} ${wanted.to} ${wanted.date} ${wanted.currency}`, {
+        env: { FLYAUX_ORIGIN: location.origin },
+      });
+      const result = await runtime.exec(cmd, { label: `search ${wanted.from}-${wanted.to}`, timeoutMs: 120_000 });
+      const fresh = await store.entry(key);
+      if (runFor.current === key) setEntry(fresh);
+      setRun({ key, phase: "done", via: "guest", ms: Math.round(performance.now() - t0), summary: result.stdout.trim(), error: null });
+    })().catch((error: unknown) => {
+      runFor.current = null;
+      setRun({ key, phase: "failed", via: "guest", ms: Math.round(performance.now() - t0), summary: null, error: message(error) });
+    });
+  }, [ready, runtime, store, wanted]);
+
+  // Follow the current key: a cron refresh rewrites it in the guest.
+  useEffect(() => {
+    if (!store) return;
+    const key = searchKey(wanted);
+    return store.watch(key, (next) => {
+      if (next) setEntry(next);
+    });
+  }, [store, wanted]);
+
+  // Store keys with sizes, re-listed on every write.
+  useEffect(() => {
+    if (!runtime || !store || !ready) return;
+    let live = true;
+    const relist = (): void => {
+      store
+        .list()
+        .then((entries) => {
+          if (live) setKeys(entries.map((e) => ({ key: e.key, bytes: bytes(e.value), expiresAt: e.expiresAt, rev: e.rev })));
+        })
+        .catch(() => undefined);
+    };
+    relist();
+    const stop = runtime.events.subscribe(relist, { since: runtime.events.seq(), filter: { types: ["store.written"] } });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [runtime, store, ready]);
+
+  const jobSnapshot = useController(job);
+  const search = useCallback((q: Query) => setWanted(q), []);
+  const current = entry && entry.key === searchKey(wanted) ? entry : undefined;
+  return { boot, runtime, setup, setupError, ready, job, jobSnapshot, run, entry: current, keys, search };
 }
