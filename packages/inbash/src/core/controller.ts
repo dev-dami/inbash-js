@@ -14,8 +14,13 @@
  * Rules that hold for every kind:
  *  - Verbs resolve once the transition is committed to RuntimeState (and an
  *    event carries it), not when the work finishes.
+ *  - A verb whose controller reaches a terminal status while it is in flight
+ *    resolves with that terminal snapshot; check snapshot.status.
  *  - A verb that is invalid in the current status rejects with
  *    ControllerError("invalid-transition"); it never silently no-ops.
+ *  - cancel always wins; it preempts an in-flight start/pause/resume via
+ *    AbortSignal (that verb rejects ControllerError("cancelled")), and a
+ *    concurrent second cancel returns the same promise.
  *  - cancel cascades to children (structured, like an Effect fiber); pause and
  *    resume never cascade. Pausing a cron job does not pause its running process.
  *  - Terminal statuses (succeeded, failed, cancelled) are final for that id.
@@ -53,7 +58,7 @@ export interface Semantics {
     cancel: "shutdown";
   };
   process: {
-    /** Write cmd.sh via 9p, `RUN <id>` to the guest agent, `setsid sh cmd.sh`. */
+    /** `RUN <id> <b64 script>` over serial: the guest agent writes cmd.sh and runs `setsid sh cmd.sh`. */
     start: "spawn";
     /** `kill -STOP -<pgid>`: the whole process group stops in the guest. */
     pause: "SIGSTOP";
@@ -230,19 +235,28 @@ export const TRANSITIONS: { readonly [V in Verb]: { readonly from: readonly Stat
   cancel: { from: ["idle", "running", "paused"], to: "cancelled" },
 };
 
+const VERBS = Object.keys(TRANSITIONS) as Verb[];
+
 export function isTerminal(status: Status): status is TerminalStatus {
-  void status;
-  throw new Error("not implemented");
+  return status === "succeeded" || status === "failed" || status === "cancelled";
 }
 
 /** Verbs that are both supported (`caps`) and legal now (`TRANSITIONS`). */
 export function availableVerbs<K extends Kind>(controller: Controller<K>): readonly Verb[] {
-  void controller;
-  throw new Error("not implemented");
+  const { status } = controller.inspect();
+  return VERBS.filter((verb) => controller.caps[verb] !== false && TRANSITIONS[verb].from.includes(status));
+}
+
+/** Any thrown value as event-safe data. `code` comes from the error's own `code` when it has one. */
+export function serializeError(error: unknown): SerializedError {
+  if (!(error instanceof Error)) return { name: "Error", code: "error", message: String(error) };
+  const code: unknown = (error as { code?: unknown }).code;
+  return { name: error.name, code: typeof code === "string" ? code : "error", message: error.message };
 }
 
 export type ControllerErrorCode =
   | "invalid-transition"
+  | "cancelled"
   | "unsupported"
   | "leader-lost"
   | "machine-down"
@@ -254,6 +268,7 @@ export class ControllerError extends Error {
   readonly target: ControllerId;
   constructor(code: ControllerErrorCode, target: ControllerId, message: string) {
     super(message);
+    this.name = "ControllerError";
     this.code = code;
     this.target = target;
   }

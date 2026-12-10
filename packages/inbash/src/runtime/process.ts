@@ -6,6 +6,16 @@
  *   const p = runtime.exec(sh`jq -c ${filter} /data/f.json`);
  *   await p.pause();  // SIGSTOP to the process group
  *   const { stdout } = await p;
+ *
+ * Awaiting a Process resolves with its ExecResult on exit 0. On a non-zero exit
+ * or a signal it rejects with ExecError (the result is on `error.result`).
+ * With `{ reject: false }` it resolves with the ExecResult in every case.
+ *
+ * `runtime.exec` is both the call and the namespace:
+ *
+ *   runtime.exec("ls /");                 // -> Process
+ *   runtime.exec.list();                  // every Process
+ *   runtime.exec.get("process:abc");
  */
 import type { CommandInput } from "../core/command.ts";
 import type { Controller, ControllerId, Listener, Signal, Snapshot, Unsubscribe } from "../core/controller.ts";
@@ -34,13 +44,14 @@ export interface Process extends Controller<"process">, PromiseLike<ExecResult> 
   readonly signal: (signal: Signal) => Promise<Snapshot<"process">>;
 }
 
-export interface ExecController {
-  readonly exec: (command: CommandInput, options?: ExecOptions) => Process;
+/** `runtime.exec`: callable (starts a Process) and a namespace over every Process. */
+export type ExecController = ((command: CommandInput, options?: ExecOptions) => Process) & {
   readonly get: (id: ControllerId<"process">) => Process | undefined;
   readonly list: () => readonly Process[];
   readonly observe: (listener: Listener<readonly Snapshot<"process">[]>) => Unsubscribe;
-}
+};
 
+/** Thrown (as a rejection) when an awaited Process exits non-zero or by signal and `reject` is not false. */
 export class ExecError extends Error {
   readonly result: ExecResult;
   readonly id: ControllerId<"process">;
