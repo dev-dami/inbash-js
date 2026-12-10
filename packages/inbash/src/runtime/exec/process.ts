@@ -29,8 +29,8 @@ import { ExecError, type ExecResult, type Process } from "../process.ts";
 
 export const PROCESS_CAPS: Caps<"process"> = { start: "spawn", pause: "SIGSTOP", resume: "SIGCONT", cancel: "SIGTERM-then-SIGKILL" };
 
-export const DEFAULT_MAX_BUFFER = 1024 * 1024;
-export const DEFAULT_GRACE_MS = 2000;
+export const DEFAULT_MAX_BUFFER: number = 1024 * 1024;
+export const DEFAULT_GRACE_MS: number = 2000;
 
 type Stream = "stdout" | "stderr";
 type OutputListener = (stream: Stream, text: string) => void;
@@ -202,11 +202,12 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     }
   }
 
-  /** SIG to the process group; commits `process.signalled` once the guest acknowledged it. */
+  /** SIG to the process group; commits `process.signalled` once the guest acknowledged it (even after the exit it caused). */
   async #send(signal: Signal): Promise<void> {
     if (this.#handle === null || this.#settled) return;
     await this.#deps.guest.signal(this.guestId, signal);
-    if (!this.#settled) this.update({}, [{ type: "process.signalled", data: { signal } }]);
+    // Recorded even if the signal already ended the process: the guest acknowledged it.
+    this.update({}, [{ type: "process.signalled", data: { signal } }]);
   }
 
   /** TERM (+CONT if stopped), KILL after graceMs. Never throws: cancel must always commit. */
