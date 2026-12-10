@@ -1,0 +1,96 @@
+---
+title: Controllers
+description: Every running thing in Inbash has the same four verbs, the same snapshot and the same lifecycle. Only the meaning of each verb changes per kind.
+---
+
+The machine, a process, a cron job, a store namespace and a network request are all a `Controller`. You drive each one with `start`, `pause`, `resume` and `cancel`. You read each one with `inspect` and `observe`. The verbs are the same everywhere; what a verb *does* is spelled out per kind in the type, so no kind ever fakes one.
+
+## The interface
+
+```ts
+type Kind = "machine" | "process" | "job" | "store" | "request";
+type Status = "idle" | "running" | "paused" | "succeeded" | "failed" | "cancelled";
+
+interface Controller<K extends Kind> {
+  id: `${K}:${string}`;               // "process:7", "job:flight-search", "machine:main"
+  kind: K;
+  caps: Caps<K>;                      // Semantics[K], or false: the method is typed never
+  start(reason?: string): Promise<Snapshot<K>>;   // idle -> running
+  pause(reason?: string): Promise<Snapshot<K>>;   // running -> paused
+  resume(reason?: string): Promise<Snapshot<K>>;  // paused -> running
+  cancel(reason?: string): Promise<Snapshot<K>>;  // idle|running|paused -> cancelled
+  inspect(): Snapshot<K>;             // sync, same object until rev changes
+  observe(fn): Unsubscribe;           // bound: useSyncExternalStore(c.observe, c.inspect)
+}
+```
+
+The five kinds map onto the four primitives plus the machine itself: `machine` is the boot controller, `process` is [exec](/docs/exec), `job` is [cron](/docs/cron), `store` is [store](/docs/store) and `request` is [net](/docs/net).
+
+## Transitions
+
+<StateDiagram />
+
+The legal moves are a data table, `TRANSITIONS`, shared by the implementation, the tests and any UI that enables buttons:
+
+| verb | from | to |
+|---|---|---|
+| `start` | <Status s="idle" /> | <Status s="running" /> |
+| `pause` | <Status s="running" /> | <Status s="paused" /> |
+| `resume` | <Status s="paused" /> | <Status s="running" /> |
+| `cancel` | <Status s="idle" /> <Status s="running" /> <Status s="paused" /> | <Status s="cancelled" /> |
+
+`availableVerbs(controller)` returns the verbs that are both supported by `caps` and legal from the current status. Use it to decide which buttons to show.
+
+## What each verb means, per kind
+
+The labels below are the literal string types in `Semantics`, the same labels a UI can put on its buttons.
+
+| kind | `start` | `pause` | `resume` | `cancel` |
+|---|---|---|---|---|
+| `machine` | `boot`: fetch the image, boot v86 or restore a snapshot, wait for the agent's `READY` | `halt-cpu`: v86 `stop()`; the whole VM freezes, every guest process and timer with it [observed] | `run-cpu`: held due runs fire, subject to catch-up policy | `shutdown`: flush, destroy the emulator; every process child is cancelled |
+| `process` | `spawn`: `RUN` over serial; the agent runs `setsid sh cmd.sh` | `SIGSTOP` to the process group [observed] | `SIGCONT` | `SIGTERM-then-SIGKILL`: `SIGKILL` after `graceMs` (default 2000) |
+| `job` | `arm`: persist active, compute `next_run`, arm the scheduler | `disarm`: no new runs; a run already executing continues | `rearm`: fires that came due while paused count as `skipped`, never caught up | `retire`: row kept for audit, the active run is cancelled |
+| `store` | `open`: ensure rows, start the namespace's TTL sweep | `freeze-writes`: writes reject `frozen`, reads work | `thaw`: writes accepted again; nothing was queued | `close`: this handle only; the data stays on disk |
+| `request` | `dispatch`: policy check, dedup and cache lookup, then `fetch` | `hold`: if queued, not sent; if streaming, stop pulling the body | `release` | `abort`: `AbortController.abort()` |
+
+Two consequences worth stating. Closing a store is not deleting it: that is `store.clear()`, a data op. And retiring a job is not forgetting it: `cron.register` with the same id revives it as a new lifetime.
+
+## Rules
+
+These hold for every kind.
+
+1. **A verb resolves when the transition is committed, not when the work finishes.** `await p.pause()` returns once `running → paused` is in `RuntimeState` and an event carries it.
+2. **An illegal verb rejects.** Calling `resume` on a running process rejects with `ControllerError("invalid-transition")`. It never silently does nothing.
+3. **Cancel always wins.** A `cancel` preempts an in-flight `start`, `pause` or `resume` through an `AbortSignal`; that verb rejects with `ControllerError("cancelled")`. A second `cancel` while the first is in flight returns the same promise.
+4. **A verb overtaken by a terminal status resolves with that snapshot.** If the process exits while your `pause` is in flight, you get the `succeeded` or `failed` snapshot back. Check `snapshot.status`.
+5. **Cancel cascades; pause never does.** Cancelling a job cancels its active run, and shutting down the machine cancels every process. Pausing a cron job does not pause the process it already started.
+6. **Terminal is final for that lifetime.** `succeeded`, `failed` and `cancelled` do not change. A terminal id can be registered again, which starts a new lifetime.
+
+## A cancel cascade, as events
+
+<div className="ib-inline-only">
+  <Ledger title="ledger · cancel cascade" replay={false} />
+</div>
+
+Every change above is one line in the event stream: `seq`, then the `source` controller, then the event type and its data. A cron job fires `process:7`; the process is paused; then the job is cancelled. The job reaches `cancelled` and the cancel cascades to its paused child, which reaches `cancelled` too. Pausing the process did not pause the job, and pausing the job would not have paused the process.
+
+Each controller change and its events are committed together with a gap-free `seq`, so after you see event *N*, `inspect().seq >= N` already holds.
+
+## Snapshots
+
+| field | meaning |
+|---|---|
+| `id`, `kind` | `process:7`, `process` |
+| `status` | one of the six statuses |
+| `rev` | per-controller revision, +1 on every change; a new snapshot object exactly when it changes |
+| `seq` | global event `seq` of the change that produced this snapshot |
+| `since` | ms epoch of the last status change |
+| `parent` | the controller this one cascades from, or `null` |
+| `label` | short UI label: the command, url, namespace or job id |
+| `command` | the `Command` that started it (process, job), else `null` |
+| `error` | a `SerializedError` (`name`, `code`, `message`), else `null` |
+| `detail` | per kind: `phase` and `bootMs` for the machine, `pid` and `exitCode` for a process, `nextRun`, `missed` and `skipped` for a job, and so on |
+
+## Errors
+
+Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is what a follower tab's in-flight controllers get when the leader tab dies.
