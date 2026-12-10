@@ -77,7 +77,7 @@ try {
 
   const device = page.locator("section.device");
   const diag = async () => {
-    const d = await device.evaluate((el) => ({ ...el.dataset, chip: el.querySelector(".chip")?.textContent, err: el.querySelector(".device-err")?.textContent, stack: el.querySelector(".device-err")?.title, start: el.querySelector(".kv dd:nth-of-type(2)")?.textContent })).catch((e) => String(e));
+    const d = await device.evaluate((el) => ({ ...el.dataset, chip: el.querySelector(".chip")?.textContent, err: el.querySelector(".device-err")?.textContent, stack: el.querySelector(".device-err")?.title, start: el.querySelector(".device-machine")?.textContent })).catch((e) => String(e));
     console.error("[e2e] device:", JSON.stringify(d), "\n[e2e] errors:", errors.join("\n  ") || "none");
   };
   page.on("crash", () => console.error("[e2e] page crashed"));

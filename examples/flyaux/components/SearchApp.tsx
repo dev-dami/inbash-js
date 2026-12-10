@@ -285,9 +285,16 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
             <span className="computed-k">computed by</span>
             {guest ? (
               <>
-                this device: Alpine Linux in your tab ran <code>search.sh</code> (merge, convert, sort in jq; price filters in sqlite3) in{" "}
-                {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms
-                {rt.run?.via === "cache" ? ", read back from the on-device cache" : ""}.
+                {rt.run?.via === "cache" ? (
+                  <>
+                    this device: read from on-device cache in {rt.run.ms ?? 0} ms (first run {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms).
+                  </>
+                ) : (
+                  <>
+                    this device: Alpine Linux in your tab ran <code>search.sh</code> (merge, convert, sort in jq; price filters in sqlite3) in{" "}
+                    {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms.
+                  </>
+                )}
               </>
             ) : (
               <>

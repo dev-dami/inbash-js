@@ -79,27 +79,46 @@ export function DeviceStrip({ rt }: { rt: FlyauxRuntime }) {
   );
 }
 
+/** One line for the machine: "ready · restored 2462 ms · Alpine i386 · 128 MB". */
+function machineSummary(rt: FlyauxRuntime, status: string): string {
+  const d = rt.boot.machine?.detail;
+  const start =
+    d?.restoreMs != null
+      ? `restored ${d.restoreMs} ms`
+      : d?.bootMs != null
+        ? `booted ${d.bootMs} ms`
+        : d?.image.bytesTotal
+          ? `image ${kb(d.image.bytesFetched)} of ${kb(d.image.bytesTotal)}`
+          : null;
+  return [status, start, "Alpine i386", d ? `${Math.round(d.memoryBytes / 2 ** 20)} MB` : null].filter(Boolean).join(" · ");
+}
+
+type StepTone = Tone | "cached";
+
 /** "On this device": the Inbash side of Flyaux, styled as the docs' ledger. */
 export function DevicePanel({ rt, shown }: { rt: FlyauxRuntime; shown: number }) {
-  const m = rt.boot.machine;
-  const d = m?.detail;
+  const d = rt.boot.machine?.detail;
   const line = machineLine(rt);
   const g = rt.entry?.value;
   const cached = rt.run?.via === "cache";
   const entryKey = rt.keys.find((k) => k.key === rt.entry?.key);
   const ttl = useCountdown(rt.entry?.expiresAt ?? null);
-  const step = (ok: boolean): Tone => (ok ? "done" : rt.run?.phase === "running" ? "running" : rt.run?.phase === "failed" ? "failed" : "idle");
+  const step = (ok: boolean): StepTone =>
+    ok ? (cached ? "cached" : "done") : rt.run?.phase === "running" ? "running" : rt.run?.phase === "failed" ? "failed" : "idle";
+  // On a cache hit the guest steps did not run: say "cached", never show the cold timings as if they were fresh.
+  const ms = (n: number | null) => (!g ? "" : cached ? "cached" : n == null ? "" : `${n} ms`);
 
-  const pipeline: readonly [string, Tone, string][] = [
-    ["fetch", step(!!g), g ? `${g.rawRows} seller rows · /api/search + /api/fx · ${g.guest.ms.fetch} ms` : "inbash fetch, this origin only"],
-    ["dedup", step(!!g), g ? `${g.rawRows} → ${g.count} flights · jq` : "same carrier + flight + time"],
-    ["FX", step(!!g), g ? `${g.currencies} currencies → ${g.currency} · ${g.guest.ms.reconcile} ms with dedup` : "rates from /api/fx"],
-    ["sort", step(!!g), g ? "cheapest, fastest, earliest · jq" : "three orders, computed once"],
-    ["filter", step(!!g), g ? `prices per filter · sqlite3 ${g.guest.ms.facets} ms · ${shown} shown` : "sqlite3 prices per filter"],
+  const pipeline: readonly [string, StepTone, string, string][] = [
+    ["fetch", step(!!g), g ? `${g.rawRows} seller rows · /api/search + /api/fx` : "inbash fetch, this origin only", ms(g?.guest.ms.fetch ?? null)],
+    ["dedup", step(!!g), g ? `${g.rawRows} → ${g.count} flights · jq, with FX + sort` : "same carrier + flight + time", ms(g?.guest.ms.reconcile ?? null)],
+    ["FX", step(!!g), g ? `${g.currencies} currencies → ${g.currency} · jq` : "rates from /api/fx", ms(null)],
+    ["sort", step(!!g), g ? "cheapest, fastest, earliest · jq" : "three orders, computed once", ms(null)],
+    ["filter", step(!!g), g ? `prices per filter · sqlite3 · ${shown} shown` : "sqlite3 prices per filter", ms(g?.guest.ms.facets ?? null)],
     [
       "cache",
       g ? "done" : step(false),
       g ? `${cached ? "hit" : "stored"} · ${entryKey ? kb(entryKey.bytes) : "…"} · expires in ${ttl ?? RESULT_TTL_S} s` : `store "flights", ${RESULT_TTL_S} s`,
+      g && cached && rt.run?.ms != null ? `${rt.run.ms} ms` : "",
     ],
   ];
 
@@ -119,45 +138,40 @@ export function DevicePanel({ rt, shown }: { rt: FlyauxRuntime; shown: number })
           <i aria-hidden /> {line.text}
         </span>
       </header>
-      <p className="device-note">
-        Search runs on a Linux machine inside this tab. The server only hands out sample fares; merging sellers, currency maths, sorting and caching happen here.
+      <p className="device-note" title="The server only hands out sample fares; merging, currency maths, sorting and caching run here.">Search runs on Linux, inside this tab.</p>
+      <p className="device-machine" title={`${machineSummary(rt, d ? d.phase : "not started")} · sh, jq, sqlite3${g ? ` · ${g.guest.host}` : ""}`}>
+        {machineSummary(rt, d ? d.phase : "not started")}
       </p>
       {rt.boot.error || rt.setupError || rt.run?.error ? (
         <p className="device-err" title={rt.boot.error instanceof Error ? rt.boot.error.stack : undefined}>{rt.boot.error ? `boot: ${rt.boot.error instanceof Error ? rt.boot.error.message : String(rt.boot.error)}` : (rt.setupError ?? rt.run?.error)}</p>
       ) : null}
 
-      <h3>Machine</h3>
-      <dl className="kv">
-        <dt>phase</dt>
-        <dd>{d ? d.phase : "not started"}</dd>
-        <dt>start</dt>
-        <dd>
-          {d?.restoreMs != null
-            ? `restored from snapshot in ${d.restoreMs} ms`
-            : d?.bootMs != null
-              ? `cold boot in ${d.bootMs} ms`
-              : d?.image.bytesTotal
-                ? `fetching image ${kb(d.image.bytesFetched)} of ${kb(d.image.bytesTotal)}`
-                : "—"}
-        </dd>
-        <dt>image</dt>
-        <dd>Alpine i386 · sh, jq, sqlite3{g ? ` · ${g.guest.host}` : ""}</dd>
-        <dt>memory</dt>
-        <dd>{d ? `${Math.round(d.memoryBytes / 2 ** 20)} MB` : "—"}</dd>
-      </dl>
-
-      <h3>Pipeline</h3>
-      <ol className="pipe">
-        {pipeline.map(([name, tone, text]) => (
-          <li key={name} data-step={name} data-tone={tone}>
-            <span className={`dot dot-${tone}`} aria-hidden />
-            <span className="p-name">{name}</span>
-            <span className="p-text">{text}</span>
-          </li>
-        ))}
-      </ol>
-
       <InbashProvider runtime={rt.runtime}>
+        <h3>Ledger</h3>
+        <div className="ledger-box">
+          {rt.runtime ? (
+            <EventLog filter={{ types: [...LEDGER_TYPES] }} limit={80}>
+              {(e) => <LedgerRow e={e} />}
+            </EventLog>
+          ) : (
+            <p className="empty">No events yet. The ledger fills as the machine works.</p>
+          )}
+        </div>
+
+        <h3>Pipeline</h3>
+        <ol className="pipe">
+          {pipeline.map(([name, tone, text, t]) => (
+            <li key={name} data-step={name} data-tone={tone}>
+              <span className={`dot dot-${tone}`} aria-hidden />
+              <span className="p-name">{name}</span>
+              <span className="p-text" title={text}>
+                {text}
+              </span>
+              <span className="p-ms">{t}</span>
+            </li>
+          ))}
+        </ol>
+
         <h3>Refresh job</h3>
         <dl className="kv">
           <dt>job</dt>
@@ -175,17 +189,6 @@ export function DevicePanel({ rt, shown }: { rt: FlyauxRuntime; shown: number })
             <ControllerVerbs controller={rt.job} />
           </div>
         ) : null}
-
-        <h3>Ledger</h3>
-        <div className="ledger-box">
-          {rt.runtime ? (
-            <EventLog filter={{ types: [...LEDGER_TYPES] }} limit={80}>
-              {(e) => <LedgerRow e={e} />}
-            </EventLog>
-          ) : (
-            <p className="empty">No events yet. The ledger fills as the machine works.</p>
-          )}
-        </div>
       </InbashProvider>
 
       <h3>Store · flights</h3>
