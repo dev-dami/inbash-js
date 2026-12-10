@@ -64,15 +64,13 @@ The command is stored as canonical JSON, never as a glued string. That is why a 
 
 A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every` under 10 s, rejects `register` with a `ScheduleError`, which is also exported so a schedule can be checked before it is registered.
 
-Two pure helpers let you preview a schedule without a runtime:
+A pure helper lets you preview a schedule without a runtime:
 
 ```ts
-import { nextFires, catchUpCount } from "inbash";
+import { nextFires } from "inbash";
 
 // the next three fire times, ms epoch
 nextFires("0 7 * * 1-5", Date.now(), 3, "Africa/Lagos");
-// 3: of 12 missed fires, the last 3 run
-catchUpCount({ max: 3 }, 12);
 ```
 
 ## Catch-up

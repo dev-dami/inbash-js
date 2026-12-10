@@ -43,7 +43,7 @@ import { toCommand } from "../../core/command.ts";
 import type { CommandInput } from "../../core/command.ts";
 import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
 import type { Caps, ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
-import { DEFAULT_TRUST, envelope } from "../../core/ops.ts";
+import { DEFAULT_TRUST, envelope, isGrants } from "../../core/ops.ts";
 import type { Dispatch, ExecSpec, Grants, OpHandlers, Trust } from "../../core/ops.ts";
 import type { StateWriter } from "../../core/state.ts";
 import type { Guest, GuestRpc, GuestRpcCall, GuestRpcResult } from "../../kernel/guest.ts";
@@ -138,6 +138,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
 
   const build = (spec: ExecSpec): ProcessController => {
     const trust = spec.trust ?? DEFAULT_TRUST;
+    const grants = trust === "agent" && spec.grants !== undefined ? freezeGrants(spec.grants) : NO_GRANTS;
     const proc = new ProcessController(
       { state, guest, now, ...(options.caps === undefined ? {} : { caps: options.caps() }) },
       {
@@ -154,7 +155,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     );
     prune();
     processes.set(proc.id, proc);
-    const entry: RpcCaller = { processId: proc.id, trust, grants: trust === "agent" && spec.grants !== undefined ? freezeGrants(spec.grants) : NO_GRANTS };
+    const entry: RpcCaller = { processId: proc.id, trust, grants };
     spawns.set(proc.guestId, entry);
     const leave = (): void => {
       if (spawns.get(proc.guestId) === entry) spawns.delete(proc.guestId);
@@ -265,6 +266,7 @@ function stripUndefined<T extends object>(value: T): T {
 
 /** A deep, frozen copy: the caller mutating its object after exec() cannot widen a live run. */
 function freezeGrants(grants: Grants): Grants {
+  if (!isGrants(grants)) throw new TypeError(`invalid grants (store namespaces starting with "__" are reserved)`);
   const copy = structuredClone(grants) as { store?: readonly string[]; net?: readonly string[] };
   if (copy.store !== undefined) Object.freeze(copy.store);
   if (copy.net !== undefined) Object.freeze(copy.net);

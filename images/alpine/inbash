@@ -111,7 +111,6 @@ case $st in
   [12]) [ "$left" -gt 0 ] && cat "$res" >&2 ;;
   *) die "bad reply" ;;
 esac
-trap - EXIT
 [ -z "$c" ] && [ "$left" -gt 0 ] && : > "$res"
 [ -e "$q.dd" ] && : > "$q.dd"
 exit "$st"

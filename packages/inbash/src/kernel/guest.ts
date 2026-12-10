@@ -206,6 +206,8 @@ export interface Guest {
 export interface AgentGuestOptions {
   /** Command -> sh source for cmd.sh. Defaults to `render` from core/command.ts. */
   readonly render?: (command: Command) => string;
+  /** How long a reply chunk, PUT chunk, SIG or REAP waits for the guest's ACK before rejecting. Default 60 000 ms. */
+  readonly ackTimeoutMs?: number;
 }
 
 /** EXIT codes 128+n for these n are reported as a signal (ash cannot tell `exit 130` from SIGINT). */
@@ -393,10 +395,30 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     return true;
   };
 
+  const ackTimeoutMs = options?.ackTimeoutMs ?? 60_000;
   const expectAck = (id: string, line: string): Promise<void> =>
     new Promise<void>((resolve, reject) => {
       const queue = acks.get(id) ?? [];
-      queue.push({ resolve, reject });
+      const timer = setTimeout(() => {
+        const q = acks.get(id);
+        const at = q?.indexOf(waiter) ?? -1;
+        if (q === undefined || at < 0) return;
+        q.splice(at, 1);
+        if (q.length === 0) acks.delete(id);
+        reject(new Error(`no ACK for ${id} within ${ackTimeoutMs} ms`));
+      }, ackTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+      const waiter: Waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      };
+      queue.push(waiter);
       acks.set(id, queue);
       send(line);
     });

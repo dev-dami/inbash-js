@@ -104,6 +104,14 @@ describe("createGuestRpc: agent policy (SEC-b)", () => {
     expect(guestRpc).toHaveBeenCalledTimes(1);
   });
 
+  it("op.rejected for a denied store.set never carries the value (key, ns and size only)", async () => {
+    const { router, rejected } = fakes();
+    await router("process:a", { call: "store.set", ns: "secrets", key: "k", value: { token: "hunter2-secret" } }, agent("process:a", { store: ["flights"] }));
+    const [ev] = rejected();
+    expect(JSON.stringify(ev!.data)).not.toContain("hunter2");
+    expect(ev!.data.envelope).toMatchObject({ op: { op: "store.set", ns: "secrets", key: "k", size: 26 } });
+  });
+
   it("an agent with no grants reaches nothing (reads carry the call shape on op.rejected)", async () => {
     const { router, guestRpc, submit, rejected } = fakes();
     expect((await router("process:b", { call: "store.list", ns: "x" }, agent("process:b"))).ok).toBe(false);

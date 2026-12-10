@@ -11,8 +11,9 @@
  *    allowlist, so the effective set is the intersection). Any other call is denied.
  *    Each run has a token bucket (default 20/s, burst 40; `grants.rate` sets the rate),
  *    and all agent runs share a global ceiling (default 200/s, burst 400;
- *    `rate.globalPerSecond` / `rate.globalBurst`). Every agent call spends a token from
- *    both, denied calls included, so a looping agent is throttled whatever it asks for.
+ *    `rate.globalPerSecond` / `rate.globalBurst`). Every agent call spends a run token
+ *    first, denied calls included; the global token is spent only after the run's token
+ *    is granted, so one run being throttled never drains the ceiling for the others.
  *    A net.fetch carries `grants.net` to the gateway as `allowOrigins`, which checks it
  *    on the first URL and on every redirect hop (`blockedBy: "grant"`).
  * A denial answers `{ ok: false, code: "denied" | "rate-limited", message }` (the CLI
@@ -248,7 +249,8 @@ function originOf(url: unknown): string | null {
 function opOf(request: GuestRpc): Op {
   switch (request.call) {
     case "store.set":
-      return { op: "store.set", ns: request.ns, key: request.key, value: request.value, ...(request.ttl === undefined ? {} : { ttl: request.ttl }) };
+      // The value may be a secret: a denial keeps only its serialized size.
+      return { op: "store.set", ns: request.ns, key: request.key, size: JSON.stringify(request.value ?? null).length, ...(request.ttl === undefined ? {} : { ttl: request.ttl }) } as unknown as Op;
     case "store.delete":
       return { op: "store.delete", ns: request.ns, key: request.key };
     case "net.fetch":

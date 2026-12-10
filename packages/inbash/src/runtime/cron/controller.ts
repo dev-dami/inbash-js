@@ -21,7 +21,7 @@ import type { Command } from "../../core/command.ts";
 import { ControllerError, isTerminal } from "../../core/controller.ts";
 import type { Caps, CatchUp, ControllerId, JobDetail, Snapshot, Verb } from "../../core/controller.ts";
 import { ControllerMachine } from "../../core/machine.ts";
-import { DEFAULT_TRUST, envelope } from "../../core/ops.ts";
+import { DEFAULT_TRUST, envelope, isGrants } from "../../core/ops.ts";
 import type { Dispatch, Grants, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../../core/ops.ts";
 import { defaultOnError } from "../../core/events.ts";
 import type { EventMap } from "../../core/events.ts";
@@ -684,6 +684,7 @@ export function createCron(deps: CronDeps): CronRuntime {
   const handleRegister = async (op: Extract<Op, { readonly op: "cron.register" }>, env: OpEnvelope): Promise<ControllerId> => {
     const spec = op.spec;
     parseSchedule(spec.schedule, spec.tz); // reject a bad schedule before touching anything
+    if (spec.grants !== undefined && !isGrants(spec.grants)) throw new TypeError(`job ${spec.id}: invalid grants (store namespaces starting with "__" are reserved)`);
     const start = op.start !== false;
     const live = jobs.get(spec.id);
     if (live && !isTerminal(live.inspect().status)) {

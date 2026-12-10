@@ -32,7 +32,7 @@
     "test": "vitest run"
   },
   "peerDependencies": {
-    "inbash": "workspace:^",
+    "inbash": "^0.0.0 || ^0.1.0",
     "react": "^19.0.0"
   },
   "devDependencies": {

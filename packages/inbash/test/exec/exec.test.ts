@@ -403,6 +403,12 @@ describe("exec: trust and the spawn table (SEC-b)", () => {
     await run.cancel();
   });
 
+  it("grants naming a reserved `__` store namespace are rejected at exec()", () => {
+    const h = harness(createTestGuest());
+    expect(() => h.runtime.exec("sleep 9", { start: false, grants: { store: ["__net"] } })).toThrow(/reserved/);
+    expect(() => h.runtime.exec("sleep 9", { start: false, grants: { store: ["__outbox"] } })).toThrow(/reserved/);
+  });
+
   it("a settled run leaves the spawn table: its run id no longer carries its grants", async () => {
     const guest = createTestGuest();
     const callers: unknown[] = [];

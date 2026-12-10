@@ -21,7 +21,7 @@ examples/flyaux/          Next.js 16 App Router
 docs/                     Fumadocs site
 ```
 
-Subpath exports: `inbash` (everything), `inbash/command` (pure, no v86, so servers can audit and replay), `inbash/testing`. Workspace consumers resolve `src` through the `inbash-source` export condition.
+Subpath exports: `inbash` (everything), `inbash/command` (pure, no v86, so servers can audit and replay), `inbash/testing`. Workspace consumers resolve `src` through the `inbash-source` export condition. The condition is for in-repo dev and tests only: the published package ships `dist` and no `src`, and no consumer sets the condition, so it never matches outside the workspace.
 
 ## 2. Spine: commands, ops, state, events
 
@@ -135,7 +135,7 @@ There is one host gateway for app code and for guest `inbash fetch` calls. It ap
 - Nothing runs after the tab closes. Hidden tabs are throttled, so a late fire is still a normal fire. Periodic Background Sync is Chrome-only, for installed apps, and gated on engagement; at most it can refresh `net` cache entries from a service worker, never run guest commands. A guaranteed schedule needs the server fallback (`cron.export()`).
 - Cold boot takes 8-11 s; restore takes about 330 ms but needs a 56 MB snapshot per slot, so expect about 170 MB of OPFS with golden plus A/B. Node RSS is about 0.5 GB [observed].
 - Guest filesystem changes persist only up to the last session snapshot. The loss window is up to about 30 s, or a save on hide that may not finish.
-- OPFS can be evicted: Chrome LRU evicts whole origins, Safari's 7-day rule likely applies, Firefox best-effort storage is limited [reported]. Call `runtime.persist()`. An eviction triggers a cold boot plus an empty store, surfaced as the `evicted` code.
+- OPFS can be evicted: Chrome LRU evicts whole origins, Safari's 7-day rule likely applies, Firefox best-effort storage is limited [reported]. Call `runtime.persist()`. An eviction triggers a cold boot plus an empty store.
 - The guest is a slow i386 machine: node in the guest is heavy, so jq and sqlite are baked into the image. There are no raw or server sockets and DHCP does not work.
 
 ## 8. Rejected alternatives

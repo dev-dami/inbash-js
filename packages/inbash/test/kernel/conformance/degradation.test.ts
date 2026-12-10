@@ -110,6 +110,17 @@ describe("degradation: processes false", () => {
   });
 });
 
+describe("degradation: users false", () => {
+  it("agent-trust spawn rejects unsupported; app trust runs", async () => {
+    const adapter = testAdapter({ users: false });
+    adapter.script(argv("true"), {});
+    const { guest } = await adapter.boot(TEST_BOOT);
+    throwsUnsupported(() => guest.spawn({ id: "ag", command: argv("true"), trust: "agent" }));
+    expect((await guest.spawn({ id: "ap", command: argv("true"), trust: "app" }).exit).signal).toBe(null);
+    await adapter.destroy();
+  });
+});
+
 describe("degradation: bulk false", () => {
   it("the session has no bulk channel; with bulk it has one", async () => {
     const off = testAdapter({ bulk: false });
