@@ -27,7 +27,8 @@
  * forwarded exec op always starts.
  *
  * `reap()` settles every live process as failed (signal KILL, code
- * "machine-down") and REAPs the guest. `machineDown()` only settles them, for
+ * "machine-down") and REAPs the guest; exec() works again once the REAP is
+ * acknowledged (exec() while it is in flight fails "machine-down"). `machineDown()` only settles them, for
  * when the guest is gone or restored and no EXIT will ever arrive.
  */
 import { toCommand } from "../../core/command.ts";
@@ -94,6 +95,8 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   const pending = new Map<string, { readonly proc: ProcessController; readonly start: boolean }>();
 
   let down = false;
+  /** True while a REAP is in flight: a RUN sent now would be killed by it. Unlike `down`, it clears when REAP is answered. */
+  let reaping = false;
 
   /** Drop the oldest terminal processes beyond MAX_TERMINAL_PROCESSES. */
   const prune = (): void => {
@@ -131,7 +134,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     const { start = true, ...rest } = opts;
     const spec: ExecSpec = { ...stripUndefined(rest), command: toCommand(command) };
     const proc = build(spec);
-    if (down) {
+    if (down || reaping) {
       proc.fail(new ControllerError("machine-down", proc.id, "the machine is down"));
       return proc;
     }
@@ -193,9 +196,14 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     exec: controller,
     handlers: { exec },
     async reap() {
-      down = true;
+      // The guest stays up: only exec() calls made while REAP is in flight fail machine-down.
+      reaping = true;
       for (const p of all()) p.down("the guest was reaped");
-      await guest.reap();
+      try {
+        await guest.reap();
+      } finally {
+        reaping = false;
+      }
     },
     machineDown(message) {
       down = true;

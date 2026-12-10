@@ -359,6 +359,14 @@ describe("exec: machine down", () => {
     }
   });
 
+  it("reap does not latch machine-down: exec() after reap() spawns and succeeds (exec-real afterEach)", async () => {
+    const guest = createTestGuest();
+    guest.script(script("again"), { stdout: "ok" });
+    const h = harness(guest);
+    await h.runtime.reap();
+    expect((await h.runtime.exec("again")).stdout).toBe("ok");
+  });
+
   it("machineDown (restore, no guest exit ever arrives) settles in-flight processes; later exits are ignored", async () => {
     const guest = createTestGuest();
     guest.script(script("lost"), { hang: true });
