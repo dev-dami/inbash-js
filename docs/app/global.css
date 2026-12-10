@@ -350,6 +350,15 @@ pre {
   font-size: 11px;
   fill: var(--ib-ink-2);
 }
+/* phone: the 616-unit viewBox shrinks to ~0.58x, so raise type in SVG units */
+@media (max-width: 639.98px) {
+  .ib-sd-node text {
+    font-size: 17px;
+  }
+  .ib-sd-label {
+    font-size: 15px;
+  }
+}
 .ib-sd figcaption {
   font-size: 14px;
   color: var(--ib-ink-2);
@@ -707,20 +716,81 @@ pre {
   background: transparent !important;
   border: 0 !important;
 }
+/* first column: header and body share one 12px inset so text aligns */
 .prose th:first-child,
 .prose td:first-child {
-  padding-left: 0 !important;
-}
-.prose thead th:first-child {
   padding-left: 12px !important;
 }
-.prose td code,
-.prose th code {
+.prose td code {
   font-size: 14px;
   white-space: nowrap;
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
+}
+/* code inside a header cell takes the header's mono size, not body code size */
+.prose thead th code {
+  font-size: inherit !important;
+  font-weight: inherit;
+  color: inherit;
+}
+.prose th code {
+  white-space: nowrap;
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+}
+/* phone: the five-column verb table (§5.3) stacks, one block per kind,
+   each cell labelled with its verb; no hidden columns off the right edge */
+@media (max-width: 639.98px) {
+  .prose table:has(thead th:nth-child(5)) thead {
+    display: none;
+  }
+  .prose table:has(thead th:nth-child(5)),
+  .prose table:has(thead th:nth-child(5)) tbody,
+  .prose table:has(thead th:nth-child(5)) tr,
+  .prose table:has(thead th:nth-child(5)) td {
+    display: block;
+    width: 100%;
+  }
+  .prose table:has(thead th:nth-child(5)) tr {
+    border-bottom: 1px solid var(--ib-rule) !important;
+    padding: 12px 0;
+  }
+  .prose table:has(thead th:nth-child(5)) td {
+    border: 0 !important;
+    padding: 4px 12px !important;
+  }
+  .prose table:has(thead th:nth-child(5)) td:first-child {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 600;
+    padding-bottom: 8px !important;
+  }
+  .prose table:has(thead th:nth-child(5)) td:nth-child(n + 2)::before {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ib-ink-2);
+  }
+  .prose table:has(thead th:nth-child(5)) td:nth-child(2)::before {
+    content: "start";
+  }
+  .prose table:has(thead th:nth-child(5)) td:nth-child(3)::before {
+    content: "pause";
+  }
+  .prose table:has(thead th:nth-child(5)) td:nth-child(4)::before {
+    content: "resume";
+  }
+  .prose table:has(thead th:nth-child(5)) td:nth-child(5)::before {
+    content: "cancel";
+  }
+  .prose table:has(thead th:nth-child(5)) td code {
+    white-space: normal;
+  }
 }
 .prose td .ib-status {
   font-size: 14px;
@@ -744,15 +814,41 @@ figure.shiki,
   font-size: 14px;
   line-height: 1.6;
 }
+/* the figure carries the frame; the pre inside it draws no second border */
+figure.shiki pre {
+  border: 0 !important;
+  background: transparent !important;
+}
 .prose pre code,
 .ib-code pre code {
   font-size: 14px;
 }
-/* the copy button sat on line 1 at phone width: hide it there */
+/* copy: a mono text label, not an icon */
+figure.shiki > div:has(> .ib-copy) {
+  backdrop-filter: none !important;
+  top: 8px !important;
+  right: 8px !important;
+}
+.ib-copy {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ib-ink-2);
+  background: var(--ib-paper-2);
+  border: 0;
+  border-radius: 2px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.ib-copy:hover {
+  color: var(--ib-ink);
+}
+/* the copy control sat on line 1 at phone width: hide it there */
 @media (max-width: 639.98px) {
   figure.shiki button,
-  figure.shiki [data-copy],
-  .prose figure button {
+  .ib-copy {
     display: none !important;
   }
 }

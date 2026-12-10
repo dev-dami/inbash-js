@@ -5,13 +5,14 @@ import { TOCProvider } from "fumadocs-ui/layouts/docs/page/slots/toc";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import type { CSSProperties } from "react";
+import { MdxPre } from "@/components/code-block";
 import { Contents, ContentsRow, PageNav, Section } from "@/components/docs-chrome";
 import { Ledger } from "@/components/ledger";
 import { Status } from "@/components/mark";
 import { StateDiagram } from "@/components/state-diagram";
 import { source } from "@/lib/source";
 
-const components = { ...defaultMdxComponents, Ledger, Status, StateDiagram };
+const components = { ...defaultMdxComponents, pre: MdxPre, Ledger, Status, StateDiagram };
 
 /** Section number per page, in the nav order, and where the content comes from. */
 const SECTION: Record<string, { n: string; from: string }> = {

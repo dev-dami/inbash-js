@@ -6,7 +6,10 @@ import { inbashDark, inbashLight } from "@/lib/shiki-theme";
 
 const SNIPPET = `import { Inbash, sh } from "inbash";
 
-const runtime = await Inbash.boot({ storage: "persistent", memory: 128 * 1024 * 1024 });
+const runtime = await Inbash.boot({
+  storage: "persistent",
+  memory: 128 * 1024 * 1024,
+});
 
 await runtime.exec("apk add curl jq sqlite");
 const p = runtime.exec(sh\`jq -c \${filter} /data/f.json\`);
@@ -14,8 +17,12 @@ await p.pause();                  // SIGSTOP to the process group
 await p.resume();                 // SIGCONT
 const { stdout } = await p;
 
-await runtime.cron.register({ id: "flight-search", schedule: "*/5 * * * *",
-                              command: "node /app/search.js", catchUp: true });`;
+await runtime.cron.register({
+  id: "flight-search",
+  schedule: "*/5 * * * *",
+  command: "node /app/search.js",
+  catchUp: true,
+});`;
 
 const PRIMITIVES = [
   {
