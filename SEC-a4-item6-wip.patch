@@ -1,0 +1,150 @@
+diff --git a/images/alpine/inbashd b/images/alpine/inbashd
+index 769d9e4..f6abc47 100755
+--- a/images/alpine/inbashd
++++ b/images/alpine/inbashd
+@@ -54,6 +54,12 @@ PFX="$(printf '\036')INB1"
+ #   $C/<id>/t/   inbN 0700: the CLI's staged stdin values
+ #   $C/<id>/tmp/ inbN 0700: the run's private TMPDIR (agent umask is 077; /proc is hidepid=2)
+ #   $C/<id>/<pid>.n|.res   replies, root:inbN 0640
++# Warm pool: each idle pool user has its channel $C/inbN and its relay (pid in
++# $D/rl/inbN) made ahead (in the background after READY, and again after each run),
++# so they are in snapshots. A run claims a uid with O_EXCL ($U/inbN = run id; "-p"
++# while being provisioned) and renames $C/inbN to $C/<id> (a late reply can never
++# land in the next run's dir); after EXIT the uid is cleaned, re-provisioned (a new
++# q inode drops any bytes the run left in the pipe), then freed.
+ # The relay stages each request in $S/<id>.<pid> and hands "<pid> <size> <id> <uid>"
+ # to the writer, which sends it as RPCA with tag k >= SEQ0 (a relay seq, never a pid)
+ # and payload "<id>\0" + request: the host attributes the call to <id> only. The
+@@ -71,8 +77,8 @@ G=/sys/fs/cgroup
+ 
+ umask 077
+ stty raw -echo 2>/dev/null
+-mkdir -p "$P" "$R" "$D/put" "$C" "$S" "$T" "$U"
+-chmod 711 "$D" "$C"; chmod 700 "$P" "$R" "$D/put" "$S" "$T" "$U"
++mkdir -p "$P" "$R" "$D/put" "$C" "$S" "$T" "$U" "$D/rl"
++chmod 711 "$D" "$C"; chmod 700 "$P" "$R" "$D/put" "$S" "$T" "$U" "$D/rl"
+ [ -p "$F" ] || mkfifo -m 600 "$F"
+ [ -p "$Q" ] || mkfifo -m 600 "$Q"
+ [ -p "$D/sleep.fifo" ] || mkfifo -m 600 "$D/sleep.fifo"   # never written: CLIs block on it
+@@ -126,8 +132,6 @@ watch() {
+   id=$1; d=$P/$id; o1=0; o2=0
+   exec 4>"$F"
+   if [ -n "$u" ]; then
+-    relay "$id" "$((10000 + ${u#inb}))" 2>>"$D/agent.log" &
+-    echo $! > "$d/relay"
+     ( exec 3>&- 4>&- 5>&- 8>&-
+       INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
+         <"$d/in" >"$d/out" 2>"$d/err"
+@@ -149,7 +153,8 @@ watch() {
+   flush
+   echo "$PFX EXIT $id $(cat "$d/code")" >&4
+   if [ -n "$u" ]; then
+-    r=; read -r r < "$d/relay"; [ -n "$r" ] && kill -KILL "$r" 2>/dev/null
++    r=; read -r r 2>/dev/null < "$D/rl/$u"; [ -n "$r" ] && kill -KILL "$r" 2>/dev/null
++    rm -f "$D/rl/$u"
+     if [ -n "$qu" ]; then
+       echo "q $id" > "$U/$u"; echo "quarantine $u: processes survived run $id" >&2
+       sleep 60; rm -rf "$d"; exit 0
+@@ -159,7 +164,9 @@ watch() {
+     # private TMPDIR is $C/<id>/tmp.
+     ipcclean "$((10000 + ${u#inb}))"
+     find /tmp /var/tmp /dev/shm /dev/mqueue -xdev -user "$((10000 + ${u#inb}))" -delete 2>/dev/null
+-    rm -rf "$C/$id" "$S/$id".* "$U/$u"
++    rm -rf "$C/$id" "$S/$id".*
++    prov "$u"
++    rm -f "$U/$u"
+   fi
+   sleep 60; rm -rf "$d"
+ }
+@@ -219,33 +226,68 @@ owner() {
+   [ "$a" = Uid: ] || ou=
+ }
+ 
+-# Per-run RPC relay (root). $1 = run id, $2 = its uid. Reads "<pid> <size>" lines
+-# from the run's request FIFO, each followed by <size> payload bytes (CLIs of one run
+-# serialise on flock). Root never opens anything the agent holds: the payload is
+-# dd'd from the FIFO the relay opened itself, exactly <size> (<= MAX) bytes, and a
+-# short copy is dropped. The pid must belong to the run's uid (it names the reply
+-# files and the wake signal), checked before and after the copy (pid reuse). A
+-# malformed line only garbles this run's own requests (attribution is by channel).
++# Per-uid RPC relay (root). $1 = inbN, $2 = its uid; the run is read from the claim
++# $U/inbN at each request. Reads "<pid> <size>" lines from the uid's request FIFO,
++# each followed by <size> payload bytes (CLIs of one run serialise on flock). Root
++# never opens anything the agent holds: the payload is dd'd from the FIFO the relay
++# opened itself, exactly <size> (<= MAX) bytes, and a short copy is dropped. The pid
++# must belong to the uid (it names the reply files and the wake signal), checked
++# before and after the copy (pid reuse). A malformed line only garbles the run's own
++# requests (attribution is by channel).
+ relay() {
+   exec 0<>"$C/$1/q" 3>&- 4>&- 5>&- 8>&-
+   while read -r t n x; do
+     case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
+     [ -z "$x" ] && [ ${#n} -le 8 ] && [ "$n" -le $MAX ] && [ "$n" -gt 0 ] || continue
+     owner "$t"; [ "$ou" = "$2" ] || continue
+-    s=$S/$1.$t
++    rid=; read -r rid _ 2>/dev/null < "$U/$1"
++    case $rid in ''|*[!a-z0-9]*) rid=;; esac
++    [ -n "$rid" ] && [ -d "$C/$rid" ] || { dd of=/dev/null bs=65536 iflag=fullblock,count_bytes count="$n" 2>/dev/null; continue; }
++    s=$S/$rid.$t
+     dd of="$s" bs=65536 iflag=fullblock,count_bytes count="$n" 2>"$s.dd" || { rm -f "$s" "$s.dd"; continue; }
+     b=; { read -r _; read -r _; read -r b _; } < "$s.dd"
+     owner "$t"
+     if [ "$ou" != "$2" ] || [ "$b" != "$n" ]; then rm -f "$s" "$s.dd"; continue; fi
+-    echo "$t $b $1 $2" 1<>"$Q"
++    echo "$t $b $rid $2" 1<>"$Q"
+   done
+ }
+ 
+-# A free pool user for run $1: u=inbN (builtins only; do_run is serial).
++# Make pool user $1's idle channel $C/$1 (root:inbN 2750; t/ and tmp/ inbN 0700;
++# q FIFO 0620, w FIFO 0660) and start its relay. The caller holds the claim.
++prov() {
++  r=; read -r r 2>/dev/null < "$D/rl/$1"; [ -n "$r" ] && kill -KILL "$r" 2>/dev/null
++  rm -rf "$C/$1" "$D/rl/$1"
++  install -d -m 2750 -g "$1" "$C/$1" && install -d -m 700 -o "$1" "$C/$1/t" "$C/$1/tmp" &&
++    mkfifo -m 620 "$C/$1/q" && mkfifo -m 660 "$C/$1/w" || { rm -rf "$C/$1"; return 1; }
++  relay "$1" "$((10000 + ${1#inb}))" 2>>"$D/agent.log" &
++  echo $! > "$D/rl/$1"
++}
++
++# Claim $U/$2 for $1 with O_EXCL (builtins only).
++claim() { set -C; { echo "$1" > "$U/$2"; } 2>/dev/null; e=$?; set +C; return $e; }
++
++# Background: provision every free, not yet ready pool user.
++pool() {
++  N=1
++  while [ $N -le 16 ]; do
++    x=inb$N; N=$((N + 1))
++    [ -s "$D/rl/$x" ] && [ -d "$C/$x" ] && continue
++    claim -p "$x" || continue
++    prov "$x"; rm -f "$U/$x"
++  done
++}
++
++# A free pool user for run $1: u=inbN, claimed; a ready one first. do_run makes the
++# channel if it is not ready yet.
+ pick() {
+-  N=1; u=
++  u=
++  for x in "$U"/../rl/inb*; do
++    [ -e "$x" ] || break
++    x=${x##*/}; [ -d "$C/$x" ] && claim "$1" "$x" && { u=$x; return 0; }
++  done
++  N=1
+   while [ $N -le 16 ]; do
+-    if [ ! -e "$U/inb$N" ]; then echo "$1" > "$U/inb$N"; u=inb$N; return 0; fi
++    claim "$1" "inb$N" && { u=inb$N; return 0; }
+     N=$((N + 1))
+   done
+   return 1
+@@ -269,8 +311,8 @@ do_run() {
+   if [ "${4:-agent}" = agent ]; then
+     pick "$1" || { emit ERR "$1" "$(b64 'no free user')"; return; }
+     c=$C/$1
+-    rm -rf "$c"
+-    if ! { mkdir -m 750 "$c" && chgrp "$u" "$c" && chmod 2750 "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 620 "$c/q" && mkfifo -m 660 "$c/w"; }; then
++    [ -e "$c" ] && rm -rf "$c"
++    if ! { { [ -s "$D/rl/$u" ] && [ -d "$C/$u" ]; } || prov "$u"; } || ! mv "$C/$u" "$c"; then
+       emit ERR "$1" "$(b64 'cannot make channel')"; rm -rf "$c" "$U/$u"; return
+     fi
+     s=$c/cmd.sh

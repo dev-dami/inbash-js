@@ -27,3 +27,13 @@ Planned design:
 6. Warm pool: per-uid channel $C/inbN + persistent relay (pid in $D/rl/inbN), provisioned nice'd in the background after READY, claims via `set -C` (O_EXCL);
    spawn = claim + `mv $C/inbN $C/<id>` (keeps per-run dir names, so a late reply can never land in the next run's dir) + su. After EXIT, in the background:
    kill relay, IPC clean, find, rm $C/<id> $S/<id>.*, re-provision (new q inode drops any bytes a run left in the pipe), then free the claim. The relay reads the run id from $U/inbN.
+
+# SEC-a4 handoff (items 1, 2, 3 done and committed; 6, 5, 4 remain)
+Done [observed, sec.test.ts 11/11]: 1 in-band FIFO request (no /proc/<pid>/fd/7), 2 cgroup2 inbN pids.max 128 + cgroup.kill + quarantine + ulimit -u 128 -n 256, 3 SysV/mqueue cleanup.
+Spawn overhead after item 2 (sweep gone from the EXIT path) [observed, 5 runs]: +106, +231, +330, +195, +170 ms (before: +1578..+1846). Target < 400 ms already met; item 6 is optional perf.
+Item 6 WIP (UNTESTED, not applied): SEC-a4-item6-wip.patch (git apply). Has prov/claim/pool/pick, per-uid relay reading the run id from $U/inbN, mv $C/inbN -> $C/<id>, re-provision after EXIT.
+Still missing in it: start `pool &` after `emit READY` (save pid in $D/pool.pid); do_reap must kill $D/rl/<u> relays of claimed uids (not $x/relay), kill the pool job,
+keep idle $C/inbN of unclaimed uids, rm claimed uids' $D/rl + $C/inbN, and restart `pool &` after ACK; prune's "$C"/*/*.n also matches idle inbN dirs (harmless).
+5: relay waits while >= 4 $S/<id>.*.dd staged; /tmp size= in inittab. 4: Dockerfile world-writable assertion; reset find over / -xdev (+/dev/mqueue) by uid, nice'd.
+Final: bridge.test.ts, guest-protocol.test.ts, --project e2e, typecheck; ARCHITECTURE.md §11.
+Notes: cgroup dirs are 0700 (agent umask 077 in inbashd), so agents cannot read their own pids.max; zombies awaiting init's reap are dead (tests count non-Z).
