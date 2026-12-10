@@ -9,6 +9,54 @@ import { KernelError, V86_DRIVER_NAME } from "./errors.ts";
 import { opaqueImport } from "./opaque-import.ts";
 
 const MIB = 1024 * 1024;
+/** Virtio-console ports the driver relays (0: process output, 1: INB2 RPC frames). */
+const CONSOLE_PORTS = [0, 1] as const;
+/** Bytes per `virtio-consoleN-input-bytes` send: one guest receive buffer (Linux posts PAGE_SIZE buffers; v86 truncates to the buffer). */
+const INPUT_CHUNK = 4096;
+/** With the notify hook installed, a wait still ends after this long (guards a notify the hook missed). */
+const KICK_GUARD_MS = 50;
+
+/** Counters for bulkWrite back-pressure; tests assert the notify hook fired. @internal */
+export interface BulkStats {
+  /** True when the receive-queue notify hook is installed (else bulkWrite polls per macrotask). */
+  readonly hooked: boolean;
+  /** Guest receive-queue notifies seen by the hook. */
+  readonly kicks: number;
+  /** Times bulkWrite ran out of guest buffers and waited. */
+  readonly waits: number;
+}
+
+/** Minimal shape of v86 internals bulkWrite touches (names survive the release build). */
+interface VirtQueueLike {
+  has_request(): boolean;
+}
+interface IoEntryLike {
+  write16: (this: unknown, value: number) => void;
+}
+interface V86Internals {
+  v86?: {
+    cpu?: {
+      devices?: { virtio_console?: { virtio?: { queues?: VirtQueueLike[]; pci_bars?: ({ entries?: IoEntryLike[] } | undefined)[] } } };
+    };
+  };
+  bus: { send(name: string, value: unknown): void };
+}
+
+/** Next macrotask: setImmediate (Node), else a MessageChannel post (browsers/workers; no 4 ms timer clamp). */
+const yieldMacrotask: (fn: () => void) => void = (() => {
+  const si = (globalThis as { setImmediate?: (fn: () => void) => void }).setImmediate;
+  if (typeof si === "function") return (fn: () => void) => si(fn);
+  if (typeof MessageChannel === "function") {
+    const ch = new MessageChannel();
+    const waiting: (() => void)[] = [];
+    ch.port1.onmessage = () => waiting.shift()?.();
+    return (fn: () => void) => {
+      waiting.push(fn);
+      ch.port2.postMessage(0);
+    };
+  }
+  return (fn: () => void) => void setTimeout(fn, 0);
+})();
 
 type V86Instance = import("v86").V86;
 type V86Module = typeof import("v86");
@@ -34,15 +82,16 @@ export function createV86Driver(options: {
    * `import("v86")` so the app's bundler puts v86 in the worker bundle only.
    */
   readonly loadV86?: () => Promise<V86Module>;
-}): KernelDriver {
+}): KernelDriver & { readonly bulkStats: () => BulkStats } {
   let emulator: V86Instance | null = null;
   let destroyed = false;
   const listeners = new Set<(chunk: string) => void>();
-  const bulkListeners = new Set<(bytes: Uint8Array) => void>();
-  // Serial bytes arrive one event per byte, bulk bytes one event per virtqueue buffer.
-  // Both go into one queue in arrival order and are delivered per macrotask, serial
-  // runs batched into latin1 chunks.
-  let queue: (number | Uint8Array)[] = [];
+  const bulkListeners = new Map<number, Set<(bytes: Uint8Array) => void>>(CONSOLE_PORTS.map((p) => [p, new Set()]));
+  // Serial bytes arrive one event per byte, bulk bytes one event per virtqueue buffer
+  // (tagged by port). All go into one queue in arrival order and are delivered per
+  // macrotask, serial runs batched into latin1 chunks.
+  type Item = number | { readonly port: number; readonly bytes: Uint8Array };
+  let queue: Item[] = [];
   let scheduled = false;
   const flush = (): void => {
     scheduled = false;
@@ -62,11 +111,11 @@ export function createV86Driver(options: {
         continue;
       }
       emitSerial();
-      for (const listener of bulkListeners) listener(item);
+      for (const listener of bulkListeners.get(item.port) ?? []) listener(item.bytes);
     }
     emitSerial();
   };
-  const enqueue = (item: number | Uint8Array): void => {
+  const enqueue = (item: Item): void => {
     queue.push(item);
     if (!scheduled) {
       scheduled = true;
@@ -77,6 +126,70 @@ export function createV86Driver(options: {
     if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
     if (emulator === null) throw new KernelError("boot-timeout", "kernel not booted");
     return emulator;
+  };
+
+  // bulkWrite back-pressure. The guest posts receive buffers and notifies (a 16-bit
+  // write to the notify BAR at offset 0, where v86 0.5.494 runs an empty handler for
+  // every receive queue). The hook wraps that io-port entry's write16 to wake writers.
+  const stats = { hooked: false, kicks: 0, waits: 0 };
+  let kickWaiters: (() => void)[] = [];
+  const kicked = (): void => {
+    stats.kicks++;
+    const waiting = kickWaiters;
+    kickWaiters = [];
+    for (const wake of waiting) wake();
+  };
+  const installKickHook = (emu: V86Instance): void => {
+    const entry = (emu as unknown as V86Internals).v86?.cpu?.devices?.virtio_console?.virtio?.pci_bars?.[1]?.entries?.[0];
+    if (entry === undefined || typeof entry.write16 !== "function") return;
+    const original = entry.write16;
+    entry.write16 = function (this: unknown, value: number): void {
+      original.call(this, value);
+      kicked();
+    };
+    stats.hooked = true;
+  };
+  const waitForBuffers = (): Promise<void> =>
+    new Promise((resolve) => {
+      stats.waits++;
+      if (!stats.hooked) return yieldMacrotask(resolve);
+      const timer = setTimeout(resolve, KICK_GUARD_MS);
+      kickWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  const writeChains = new Map<number, Promise<void>>();
+  const pumpWrite = async (port: number, bytes: Uint8Array): Promise<void> => {
+    const name = `virtio-console${port}-input-bytes`;
+    let off = 0;
+    while (off < bytes.length) {
+      const emu = live() as unknown as V86Internals;
+      const q = emu.v86?.cpu?.devices?.virtio_console?.virtio?.queues?.[port === 0 ? 0 : 2 * port + 2];
+      if (q === undefined) throw new Error(`v86Driver: no receive queue for virtio-console port ${port}`);
+      // bus.send is synchronous; each send fills exactly one posted guest buffer.
+      while (off < bytes.length && q.has_request()) {
+        const n = Math.min(INPUT_CHUNK, bytes.length - off);
+        emu.bus.send(name, bytes.subarray(off, off + n));
+        off += n;
+      }
+      if (off < bytes.length) await waitForBuffers();
+    }
+  };
+  const bulkWrite = (port: number, bytes: Uint8Array): Promise<void> => {
+    try {
+      live();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    const prev = writeChains.get(port) ?? Promise.resolve();
+    const next = prev.then(() => pumpWrite(port, bytes));
+    // The chain survives a failed write; the caller sees that write's error.
+    writeChains.set(
+      port,
+      next.catch(() => {}),
+    );
+    return next;
   };
 
   const boot = async (o: KernelBootOptions): Promise<void> => {
@@ -125,7 +238,9 @@ export function createV86Driver(options: {
     } as ConstructorParameters<typeof V86>[0]);
     emulator = emu;
     emu.add_listener("serial0-output-byte", enqueue);
-    emu.add_listener("virtio-console0-output-bytes", enqueue);
+    // v86's typings only name port 0's event; the emulator emits one per port.
+    const addListener = emu.add_listener.bind(emu) as (event: string, listener: (bytes: Uint8Array) => void) => void;
+    for (const port of CONSOLE_PORTS) addListener(`virtio-console${port}-output-bytes`, (bytes) => enqueue({ port, bytes }));
     await new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
         void destroy();
@@ -134,6 +249,7 @@ export function createV86Driver(options: {
       o.signal?.addEventListener("abort", onAbort, { once: true });
       emu.add_listener("emulator-ready", () => {
         o.signal?.removeEventListener("abort", onAbort);
+        installKickHook(emu);
         resolve();
       });
     });
@@ -143,7 +259,8 @@ export function createV86Driver(options: {
     if (destroyed) return;
     destroyed = true;
     listeners.clear();
-    bulkListeners.clear();
+    for (const set of bulkListeners.values()) set.clear();
+    kicked();
     const emu = emulator;
     emulator = null;
     if (emu !== null) await emu.destroy();
@@ -168,12 +285,16 @@ export function createV86Driver(options: {
         listeners.delete(listener);
       };
     },
-    onBulk: (listener) => {
-      bulkListeners.add(listener);
+    onBulk: (listener, port = 0) => {
+      const set = bulkListeners.get(port);
+      if (set === undefined) throw new Error(`v86Driver: virtio-console port ${port} is not relayed`);
+      set.add(listener);
       return () => {
-        bulkListeners.delete(listener);
+        set.delete(listener);
       };
     },
+    bulkWrite,
+    bulkStats: () => ({ ...stats }),
     saveState: async () => live().save_state(),
   };
 }
