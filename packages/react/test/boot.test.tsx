@@ -3,11 +3,13 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BootOptions } from "inbash";
 import { InbashProvider, useBoot, useMachine } from "../src/index.ts";
+import { __resetRuntimes } from "../src/runtime.tsx";
 import { FakeRuntime, machineDetail } from "./fake.ts";
 
 // `create` is the one seam out of this package: it would boot v86. Everything else stays real.
 const created: FakeRuntime[] = [];
 let failNextBoot = false;
+let gateNextShutdown: Promise<void> | undefined;
 vi.mock("inbash", async (importOriginal) => ({
   ...(await importOriginal<typeof import("inbash")>()),
   create: () => {
@@ -15,6 +17,7 @@ vi.mock("inbash", async (importOriginal) => ({
     // A machine already running rejects `start` with invalid-transition: a failed boot.
     if (failNextBoot) runtime.machine.commit({ status: "running" });
     failNextBoot = false;
+    runtime.shutdownGate = gateNextShutdown;
     created.push(runtime);
     return runtime;
   },
@@ -26,13 +29,16 @@ beforeEach(() => {
   vi.useFakeTimers();
   created.length = 0;
   failNextBoot = false;
+  gateNextShutdown = undefined;
 });
 
 afterEach(() => {
   // Unmount everything, then let every grace timer fire so no runtime leaks into the next test.
   cleanup();
   vi.runOnlyPendingTimers();
+  __resetRuntimes();
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 function Progress({ options = { memory: 128 * 1024 * 1024 } }: { readonly options?: BootOptions }): React.ReactNode {
@@ -137,6 +143,61 @@ describe("useBoot", () => {
     vi.advanceTimersByTime(GRACE * 2);
     expect(created).toHaveLength(1);
     expect(created[0]?.shutdowns).toBe(0);
+  });
+});
+
+describe("shutdown handoff", () => {
+  it("starts a re-acquired scope's boot only after the previous shutdown settles", async () => {
+    let finish!: () => void;
+    gateNextShutdown = new Promise<void>((resolve) => (finish = resolve));
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE);
+    expect(created[0]?.shutdowns).toBe(1);
+    gateNextShutdown = undefined;
+    render(<Progress />);
+    expect(created).toHaveLength(2);
+    await act(async () => {});
+    expect(created[1]?.machine.calls).toEqual([]);
+    finish();
+    await act(async () => {});
+    expect(created[1]?.machine.calls).toEqual(["start"]);
+  });
+
+  it("still boots after a shutdown that rejects, and reports the failure", async () => {
+    const report = vi.spyOn(console, "error").mockImplementation(() => {});
+    gateNextShutdown = Promise.reject(new Error("shutdown boom"));
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE);
+    gateNextShutdown = undefined;
+    render(<Progress />);
+    await act(async () => {});
+    expect(created[1]?.machine.calls).toEqual(["start"]);
+    expect(report).toHaveBeenCalled();
+  });
+
+  it("drops the entry once shutdown settles, so a later mount boots at once", async () => {
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE);
+    await act(async () => {});
+    render(<Progress />);
+    expect(created).toHaveLength(2);
+    expect(created[1]?.machine.calls).toEqual(["start"]);
+  });
+});
+
+describe("option mismatch", () => {
+  it("warns once in dev when a scope is acquired with different options; first holder wins", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    render(
+      <>
+        <Progress options={{ scope: "w", memory: 1 }} />
+        <Progress options={{ scope: "w", memory: 2 }} />
+        <Progress options={{ scope: "w", memory: 1 }} />
+      </>,
+    );
+    expect(created).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('"w"');
   });
 });
 
