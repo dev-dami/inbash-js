@@ -13,8 +13,10 @@ const runtime = await Inbash.boot({
 
 await runtime.exec("apk add curl jq sqlite");
 const p = runtime.exec(sh\`jq -c \${filter} /data/f.json\`);
-await p.pause();                  // SIGSTOP to the process group
-await p.resume();                 // SIGCONT
+// SIGSTOP to the process group
+await p.pause();
+// SIGCONT
+await p.resume();
 const { stdout } = await p;
 
 await runtime.cron.register({

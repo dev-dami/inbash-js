@@ -350,13 +350,34 @@ pre {
   font-size: 11px;
   fill: var(--ib-ink-2);
 }
-/* phone: the 616-unit viewBox shrinks to ~0.58x, so raise type in SVG units */
+.ib-sd-scroll {
+  position: relative;
+}
+.ib-sd-hint {
+  display: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ib-ink-2);
+  text-align: right;
+  margin: 0 0 6px;
+}
+/* phone: scroll the diagram sideways at a legible size instead of shrinking it */
 @media (max-width: 639.98px) {
+  .ib-sd-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ib-sd-scroll svg {
+    min-width: 560px;
+  }
+  .ib-sd-hint {
+    display: block;
+  }
   .ib-sd-node text {
-    font-size: 17px;
+    font-size: 14px;
   }
   .ib-sd-label {
-    font-size: 15px;
+    font-size: 14px;
   }
 }
 .ib-sd figcaption {
@@ -622,6 +643,9 @@ pre {
 .prose :where(p, li, h2, h3) {
   max-width: var(--ib-measure);
 }
+.prose p + p {
+  margin-top: 16px;
+}
 .prose :where(h2) {
   font-family: var(--font-mono);
   font-weight: 500;
@@ -638,11 +662,14 @@ pre {
 }
 #nd-page[data-numbered] .prose h2 {
   counter-increment: ib-h2;
+  display: flex;
+  align-items: baseline;
 }
 #nd-page[data-numbered] .prose h2::before {
   content: "§" var(--ib-sec) "." counter(ib-h2);
   color: var(--ib-paused);
   margin-right: 12px;
+  flex: none;
 }
 /* heading anchors are not links to read: no underline, no hover accent */
 .prose :where(h1, h2, h3, h4) a,
@@ -675,7 +702,7 @@ pre {
 .prose :where(code):not(pre code) {
   font-size: 0.84em;
   background: var(--ib-paper-2);
-  border: 1px solid var(--ib-rule);
+  border: 0;
   padding: 0.08em 0.32em;
 }
 /* tables: paper body, paper-2 head, rules between rows only */
@@ -739,6 +766,14 @@ pre {
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
+}
+/* §5.3 on tablet and up: fixed layout, 88px kind column, four equal columns */
+.prose table:has(thead th:nth-child(5)) {
+  table-layout: fixed;
+}
+.prose table:has(thead th:nth-child(5)) th:first-child,
+.prose table:has(thead th:nth-child(5)) td:first-child {
+  width: 88px;
 }
 /* phone: the five-column verb table (§5.3) stacks, one block per kind,
    each cell labelled with its verb; no hidden columns off the right edge */
@@ -823,6 +858,28 @@ figure.shiki pre {
 .ib-code pre code {
   font-size: 14px;
 }
+/* right-edge fade: a scroll cue that vanishes once scrolled to the end */
+.prose pre,
+.ib-code pre {
+  background-image:
+    linear-gradient(to left, var(--ib-paper-2), var(--ib-paper-2)),
+    linear-gradient(to left, color-mix(in srgb, var(--ib-ink) 16%, var(--ib-paper-2)), transparent);
+  background-position: right, right;
+  background-size: 32px 100%, 28px 100%;
+  background-repeat: no-repeat;
+  background-attachment: local, scroll;
+}
+@media (max-width: 639.98px) {
+  .prose pre,
+  .ib-code pre {
+    padding-left: 16px !important;
+    padding-right: 16px !important;
+  }
+  .prose pre code,
+  .ib-code pre code {
+    font-size: 13px;
+  }
+}
 /* copy: a mono text label, not an icon */
 figure.shiki > div:has(> .ib-copy) {
   backdrop-filter: none !important;
@@ -904,15 +961,15 @@ figure.shiki > div:has(> .ib-copy) {
 .ib-hero {
   display: grid;
   gap: 40px;
-  padding: 56px 0 64px;
+  padding: 56px 0 40px;
   border-bottom: 1px solid var(--ib-rule);
 }
 @media (min-width: 900px) {
   .ib-hero {
     grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
     gap: 56px;
-    padding: 96px 0 88px;
-    align-items: start;
+    padding: 96px 0 56px;
+    align-items: stretch;
   }
 }
 .ib-hero > * {
@@ -925,13 +982,14 @@ figure.shiki > div:has(> .ib-copy) {
 .ib-hero-ledger {
   display: flex;
   flex-direction: column;
+  gap: 24px;
 }
 .ib-legend {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 8px 4px;
-  margin-top: 24px;
+  margin-top: auto;
   padding-top: 16px;
   border-top: 1px solid var(--ib-rule);
   font-size: 15px;
@@ -1103,6 +1161,9 @@ figure.shiki > div:has(> .ib-copy) {
 }
 .ib-split p {
   max-width: 52ch;
+}
+.ib-split p + p {
+  margin-top: 16px;
 }
 @media (min-width: 900px) {
   .ib-split {

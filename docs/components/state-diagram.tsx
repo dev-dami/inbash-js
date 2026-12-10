@@ -38,6 +38,8 @@ export function StateDiagram() {
   const mid = 104 + H / 2;
   return (
     <figure className="ib-sd">
+      <p className="ib-sd-hint" aria-hidden="true">scroll →</p>
+      <div className="ib-sd-scroll">
       <svg viewBox="0 0 616 232" role="img" aria-labelledby="ib-sd-title">
         <title id="ib-sd-title">
           Controller transitions: start idle to running, pause running to paused, resume paused to running, cancel from idle, running or paused to cancelled. The work itself moves running to succeeded or failed.
@@ -72,6 +74,7 @@ export function StateDiagram() {
           <Box key={n.s} n={n} />
         ))}
       </svg>
+      </div>
       <figcaption>
         <code>TRANSITIONS</code>, drawn. Solid: a verb. Dotted: the work itself. <code>succeeded</code>, <code>failed</code> and{" "}
         <code>cancelled</code> are terminal for that lifetime.
