@@ -11,7 +11,7 @@
  */
 import { defaultOnError } from "../core/events.ts";
 import { envelope } from "../core/ops.ts";
-import { v86Driver } from "../kernel/driver.ts";
+import { V86_CAPS, processCaps } from "../kernel/adapter.ts";
 import { isNode } from "./image-node.ts";
 import { createCron } from "./cron/controller.ts";
 import { createExecRuntime } from "./exec/index.ts";
@@ -57,7 +57,8 @@ export function create(options: BootOptions = {}): Runtime {
   const { state } = log;
 
   // The machine is the dispatch source, so it comes first; the pieces are late-bound into it.
-  const gate = createGuestGate();
+  // Late-bound: the gate and each new process read the running kernel's capabilities.
+  const gate = createGuestGate({ caps: () => machine.capabilities() });
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
   const snapshots = createSnapshots({ mode: options.snapshot, storage, scope, node });
   const machine = createMachine({
@@ -66,7 +67,7 @@ export function create(options: BootOptions = {}): Runtime {
     role,
     network: guestNetwork ?? { mode: "gateway" },
     gate,
-    kernel: options.kernel ?? v86Driver(),
+    kernel: options.kernel,
     image: options.image,
     prepare: async () => void (await lazy.open()),
     exec: { machineUp: () => exec.machineUp(), machineDown: (m) => exec.machineDown(m) },
@@ -79,7 +80,13 @@ export function create(options: BootOptions = {}): Runtime {
   const table = createDispatchTable(state, source);
   const { dispatch } = table;
   const db = lazy.db;
-  const exec = createExecRuntime({ state, guest: gate, dispatch, rpc: (processId, request) => guestRpc(processId, request) });
+  const exec = createExecRuntime({
+    state,
+    guest: gate,
+    dispatch,
+    rpc: (processId, request) => guestRpc(processId, request),
+    caps: () => processCaps(machine.capabilities() ?? V86_CAPS),
+  });
   const store = createStoreRuntime({ state, db, dispatch, source });
   const net = createNet({ state, dispatch, kv: db, policy, onError });
   const cron = createCron({ state, db, exec: exec.exec, tabId, dispatch, onError, net, source });

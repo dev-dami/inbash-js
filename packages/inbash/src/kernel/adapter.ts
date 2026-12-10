@@ -9,9 +9,10 @@
  * `gateGuest` and `checkBoot` apply that rule the same way for every adapter.
  */
 import { ControllerError } from "../core/controller.ts";
-import type { Caps, ControllerId, Unsubscribe } from "../core/controller.ts";
+import type { Command } from "../core/command.ts";
+import type { Caps, ControllerId, Signal, Unsubscribe } from "../core/controller.ts";
 import type { GuestNetwork } from "./driver.ts";
-import type { Guest, Handshake } from "./guest.ts";
+import type { Guest, GuestExit, GuestRpcCall, GuestRpcResult, Handshake } from "./guest.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
 
 /** What a kernel can do. The conformance kit runs the suites whose capability is true. */
@@ -145,6 +146,99 @@ export function gateGuest(guest: Guest, caps: Capabilities): Guest {
       if (!caps.signals && signal !== "TERM" && signal !== "KILL") throw unsupported(`process:${id}`, `this kernel cannot deliver SIG${signal}`);
       return guest.signal(id, signal);
     },
+  };
+}
+
+/** One run of a one-shot engine (WASI, unikernel). Resolve with the exit code; honour `abort` (TERM/KILL, REAP). */
+export type OneShotRun = (
+  command: Command,
+  io: { readonly write: (stream: "stdout" | "stderr", bytes: Uint8Array) => void; readonly abort: AbortSignal },
+) => Promise<number>;
+
+export interface OneShotOptions {
+  /** Reported as the handshake's agentVersion. */
+  readonly name: string;
+  /** Write a file into the engine's filesystem. Absent: put rejects `unsupported`. */
+  readonly put?: Guest["put"];
+}
+
+/**
+ * A Guest for adapters without processes (caps.processes false): one run at a time.
+ * It synthesises what inbashd would send: PID (always 1, at once), output with
+ * running offsets, and EXIT. TERM/KILL abort the run and settle the exit with that
+ * signal; STOP/CONT reject `unsupported`; REAP aborts the live run.
+ */
+export function oneShotGuest(run: OneShotRun, options: OneShotOptions): Guest {
+  let live: { readonly id: string; readonly abort: AbortController; readonly settle: (exit: GuestExit) => void } | null = null;
+  let rpc: ((call: GuestRpcCall) => Promise<GuestRpcResult>) | null = null;
+  const kill = (signal: Signal): void => {
+    if (live === null) return;
+    const { abort, settle } = live;
+    settle({ exitCode: null, signal });
+    abort.abort(new Error(`SIG${signal}`));
+  };
+  return {
+    handshake: async (via) => ({ agentVersion: options.name, via, orphans: [] }),
+    spawn(request) {
+      const target: ControllerId = `process:${request.id}`;
+      if (live !== null) throw unsupported(target, "this kernel runs one process at a time");
+      const listeners = new Set<(stream: "stdout" | "stderr", bytes: Uint8Array, offset: number) => void>();
+      const offsets = { stdout: 0, stderr: 0 };
+      const abort = new AbortController();
+      let settle!: (exit: GuestExit) => void;
+      const exit = new Promise<GuestExit>((resolve) => {
+        let done = false;
+        settle = (value) => {
+          if (done) return;
+          done = true;
+          if (live?.id === request.id) live = null;
+          resolve(value);
+        };
+      });
+      live = { id: request.id, abort, settle };
+      const write = (stream: "stdout" | "stderr", bytes: Uint8Array): void => {
+        if (abort.signal.aborted) return;
+        const offset = offsets[stream];
+        offsets[stream] += bytes.length;
+        for (const listener of [...listeners]) listener(stream, bytes, offset);
+      };
+      // Start on a microtask so the caller can attach onOutput first, as with a real RUN.
+      void Promise.resolve()
+        .then(() => run(request.command, { write, abort: abort.signal }))
+        .then(
+          (code) => settle({ exitCode: code, signal: null }),
+          (error: unknown) => {
+            if (abort.signal.aborted) return;
+            const message = error instanceof Error ? error.message : String(error);
+            write("stderr", new TextEncoder().encode(`${message}\n`));
+            settle({ exitCode: 1, signal: null });
+          },
+        );
+      return {
+        id: request.id,
+        pid: Promise.resolve(1),
+        exit,
+        onOutput(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+    },
+    async signal(id, signal) {
+      if (signal !== "TERM" && signal !== "KILL") throw unsupported(`process:${id}`, `this kernel cannot deliver SIG${signal}`);
+      if (live?.id === id) kill(signal);
+    },
+    async reap() {
+      kill("KILL");
+    },
+    put: options.put ?? (async (path) => Promise.reject(unsupported("machine:main", `this kernel has no filesystem to write ${path}`))),
+    onRpc(handler) {
+      rpc = handler;
+      return () => {
+        if (rpc === handler) rpc = null;
+      };
+    },
+    stats: () => ({ frames: 0, noise: 0, running: live === null ? 0 : 1 }),
   };
 }
 

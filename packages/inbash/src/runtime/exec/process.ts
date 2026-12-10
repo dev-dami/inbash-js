@@ -35,6 +35,8 @@ export const PROCESS_CAPS: Caps<"process"> = { start: "spawn", pause: "SIGSTOP",
 
 export const DEFAULT_MAX_BUFFER: number = 1024 * 1024;
 export const DEFAULT_GRACE_MS: number = 2000;
+/** How long a signal waits for the PID frame before it is sent anyway. */
+export const PID_WAIT_MS: number = 5000;
 
 type Stream = "stdout" | "stderr";
 type OutputListener = (stream: Stream, text: string) => void;
@@ -55,6 +57,8 @@ export interface ProcessDeps {
   readonly state: StateWriter;
   readonly guest: Guest;
   readonly now: () => number;
+  /** The kernel's process caps (`processCaps(adapter.caps)`). Default PROCESS_CAPS (v86). */
+  readonly caps?: Caps<"process">;
 }
 
 interface Capture {
@@ -104,7 +108,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     super(deps.state, {
       id: `process:${init.guestId}`,
       kind: "process",
-      caps: PROCESS_CAPS,
+      caps: deps.caps ?? PROCESS_CAPS,
       parent: init.parent ?? null,
       label: init.label ?? describe(init.command),
       command: init.command,
@@ -208,7 +212,19 @@ export class ProcessController extends ControllerMachine<"process"> implements P
 
   /** SIG to the process group; commits `process.signalled` once the guest acknowledged it (even after the exit it caused). */
   async #send(signal: Signal): Promise<void> {
-    if (this.#handle === null || this.#settled) return;
+    const handle = this.#handle;
+    if (handle === null || this.#settled) return;
+    // A SIG before the PID frame finds no process group in the guest: wait for the
+    // PID (or the exit; then there is nothing left to signal). After PID_WAIT_MS it
+    // is sent anyway and the guest (or gate) decides.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ready = await Promise.race([
+      handle.pid.then(() => "pid" as const, () => "pid" as const),
+      this.#result.then(() => "settled" as const),
+      new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), PID_WAIT_MS))),
+    ]);
+    clearTimeout(timer);
+    if (ready === "settled" || this.#settled) return;
     await this.#deps.guest.signal(this.guestId, signal);
     // Recorded even if the signal already ended the process: the guest acknowledged it.
     this.update({}, [{ type: "process.signalled", data: { signal } }]);

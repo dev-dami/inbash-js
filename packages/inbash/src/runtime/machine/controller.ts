@@ -4,18 +4,22 @@
  *
  *   start:  prepare (open storage) -> fetching-image -> booting -> ready, then
  *           gate.open(), exec.machineUp(), cron.open().
- *   pause:  driver.halt(), gate.close() (spawns queue until resume).
- *   resume: driver.run(), gate.open(), cron.wake().
+ *   pause:  adapter.halt(), gate.close() (spawns queue until resume).
+ *   resume: adapter.run(), gate.open(), cron.wake().
  *   cancel: cron.close(), save the session snapshot, cancel live processes (they
  *           have no parent, so the cascade does not reach them), exec.machineDown(),
- *           driver.destroy().
+ *           adapter.destroy().
+ *
+ * The machine runs on a KernelAdapter (kernel/adapter.ts) and its capabilities drive
+ * behaviour: the guest is wrapped by `gateGuest(caps)`, boot goes through
+ * `bootSession`, and with caps.snapshots false no snapshot is keyed, restored or saved.
  *
  * Snapshots (rootfs/snapshot.ts), unless mode "off": start keys them by image +
- * driver + memory + network mode and restores the best one (session, else
- * golden): boot({ state }) -> handshake("restored") within 5 s -> REAP ->
+ * adapter name + memory + network mode and restores the best one (session, else
+ * golden): bootSession({ state }) (adapter handshakes "restored" within 5 s) -> REAP ->
  * cron.open({ restored }). REAP is skipped when the snapshot index says no process
  * was live and the agent's PONG lists none. A snapshot that fails is rejected and the next is
- * tried on a fresh driver; cold boot is last. After a cold boot the golden
+ * tried on a fresh adapter; cold boot is last. After a cold boot the golden
  * state is taken before the gate opens and written in idle time. Mode
  * "session" also saves 30 s after the last process event if none is live, when
  * the page is hidden (live processes possible; recorded in the index), and on
@@ -27,8 +31,9 @@ import { ControllerMachine } from "../../core/machine.ts";
 import { isTerminal, serializeError } from "../../core/controller.ts";
 import type { Caps, MachineDetail, MachinePhase, Verb } from "../../core/controller.ts";
 import type { StateWriter } from "../../core/state.ts";
-import type { GuestNetwork, KernelDriver, KernelDriverFactory } from "../../kernel/driver.ts";
-import { agentGuest, type Guest } from "../../kernel/guest.ts";
+import { bootSession, gateGuest, type Capabilities, type KernelAdapter } from "../../kernel/adapter.ts";
+import type { GuestNetwork } from "../../kernel/driver.ts";
+import type { Guest } from "../../kernel/guest.ts";
 import type { ImageManifest, ResolvedImage } from "../../rootfs/image.ts";
 import type { SnapshotKeyParts, SnapshotMode, SnapshotStore } from "../../rootfs/snapshot.ts";
 import type { CronRuntime } from "../cron/controller.ts";
@@ -38,8 +43,6 @@ import type { GuestGate } from "./gate.ts";
 const MACHINE_CAPS: Caps<"machine"> = { start: "boot", pause: "halt-cpu", resume: "run-cpu", cancel: "shutdown" };
 /** How long shutdown waits for a live process to honour TERM/KILL before settling it machine-down. */
 const PROCESS_CANCEL_MS = 5_000;
-/** A restored guest answers PING at once; longer means the snapshot is bad. */
-const RESTORE_HANDSHAKE_MS = 5_000;
 /** Session saves this long after the last process event. */
 const SESSION_IDLE_MS = 30_000;
 
@@ -73,9 +76,9 @@ export interface MachineDeps {
   readonly role: "leader" | "follower";
   readonly network: GuestNetwork;
   readonly gate: GuestGate;
-  /** A driver factory, or a ready Guest (tests). */
-  readonly kernel: KernelDriverFactory | { readonly guest: Guest };
-  /** Resolve the image; only called with a driver. */
+  /** A fresh KernelAdapter per boot attempt, or a ready Guest (tests). */
+  readonly kernel: { readonly adapter: () => Promise<KernelAdapter> } | { readonly guest: Guest };
+  /** Resolve the image; only called with an adapter. */
   readonly image: (signal: AbortSignal) => Promise<ResolvedImage>;
   /** Runs first on start: wait for a previous runtime's shutdown, open storage. */
   readonly prepare?: () => Promise<void>;
@@ -89,7 +92,7 @@ export interface MachineDeps {
 
 export class MachineController extends ControllerMachine<"machine"> {
   readonly #deps: MachineDeps;
-  #driver: KernelDriver | null = null;
+  #adapter: KernelAdapter | null = null;
   #halted = false;
   /** Snapshot key of the running machine (null: snapshots off or not up yet). */
   #key: string | null = null;
@@ -118,14 +121,14 @@ export class MachineController extends ControllerMachine<"machine"> {
   protected async effect(verb: Verb, _reason: string | null, signal: AbortSignal): Promise<void> {
     if (verb === "start") return this.#start(signal);
     if (verb === "pause") {
-      await this.#driver?.halt();
+      await this.#adapter?.halt();
       this.#halted = true;
       this.#deps.gate.close();
       this.#phase("halted");
       return;
     }
     if (verb === "resume") {
-      await this.#driver?.run();
+      await this.#adapter?.run();
       this.#halted = false;
       this.#deps.gate.open();
       this.#deps.cron.wake();
@@ -152,10 +155,12 @@ export class MachineController extends ControllerMachine<"machine"> {
         const bytes = image.manifest.kernel.bytes + image.manifest.initrd.bytes;
         signal.throwIfAborted();
         const imageDetail = { id: image.manifest.id, bytesFetched: bytes, bytesTotal: bytes };
-        const snaps = deps.snapshots !== undefined && deps.snapshots.mode !== "off" ? deps.snapshots : null;
-        let { driver, guest } = await this.#newDriver();
+        let adapter = await this.#newAdapter();
+        // A kernel without snapshots never keys, restores or saves one.
+        const snaps = deps.snapshots !== undefined && deps.snapshots.mode !== "off" && adapter.caps.snapshots ? deps.snapshots : null;
+        const boot = { image, memoryBytes: deps.memoryBytes, network: deps.network, signal };
         if (snaps !== null) {
-          const key = await snaps.store.key(keyParts(image.manifest, driver.name, deps.memoryBytes, deps.network.mode));
+          const key = await snaps.store.key(keyParts(image.manifest, adapter.name, deps.memoryBytes, deps.network.mode));
           this.#key = key;
           for (;;) {
             const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => (deps.onError(error), null));
@@ -163,9 +168,9 @@ export class MachineController extends ControllerMachine<"machine"> {
             if (best === null) break;
             this.#phase("restoring", { image: imageDetail }, `${best.info.kind} snapshot`);
             try {
-              await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, state: best.state, signal });
+              const { orphans } = await this.#boot(adapter, { ...boot, state: best.state });
               signal.throwIfAborted();
-              const { orphans } = await guest.handshake("restored", RESTORE_HANDSHAKE_MS);
+              const guest = this.#guest!;
               // Restore never resurrects processes: kill what the snapshot was running.
               // A clean snapshot (no live process at save, none in PONG) needs no REAP.
               if (best.info.live !== false || orphans.length > 0) await guest.reap();
@@ -176,19 +181,17 @@ export class MachineController extends ControllerMachine<"machine"> {
               deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${error instanceof Error ? error.message : String(error)}); trying the next`));
               await snaps.store.reject(best.info).catch(deps.onError);
               await this.#teardown();
-              ({ driver, guest } = await this.#newDriver());
+              adapter = await this.#newAdapter();
             }
           }
         }
         if (!restored) {
           this.#phase("booting", { image: imageDetail });
-          await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, signal });
-          signal.throwIfAborted();
-          await guest.handshake("cold", deps.handshakeMs ?? 120_000);
+          await this.#boot(adapter, boot);
           signal.throwIfAborted();
           // The golden state: taken before anything runs, written when the page is idle.
           if (snaps !== null) {
-            const state = await driver.saveState().catch((error: unknown) => (deps.onError(error), null));
+            const state = await adapter.save().catch((error: unknown) => (deps.onError(error), null));
             if (state !== null) idle(() => void this.#save("golden", state, false));
           }
         }
@@ -211,13 +214,33 @@ export class MachineController extends ControllerMachine<"machine"> {
     }
   }
 
-  async #newDriver(): Promise<{ readonly driver: KernelDriver; readonly guest: Guest }> {
-    const kernel = this.#deps.kernel as KernelDriverFactory;
-    const driver = await kernel();
-    this.#driver = driver;
-    const guest = agentGuest(driver);
+  /** The guest of the running adapter (gated by its caps). */
+  #guest: Guest | null = null;
+
+  /** Caps of the running adapter; null before boot or with an injected guest. */
+  kernelCaps(): Capabilities | null {
+    return this.#adapter?.caps ?? null;
+  }
+
+  async #newAdapter(): Promise<KernelAdapter> {
+    const kernel = this.#deps.kernel as { readonly adapter: () => Promise<KernelAdapter> };
+    const adapter = await kernel.adapter();
+    this.#adapter = adapter;
+    this.#guest = null;
+    this.onAdapter(adapter);
+    return adapter;
+  }
+
+  /** Hook for the assembly (crash watch). Called once per adapter, before it boots. */
+  protected onAdapter(_adapter: KernelAdapter): void {}
+
+  /** bootSession, then hand the caps-gated guest to the gate. */
+  async #boot(adapter: KernelAdapter, options: Parameters<typeof bootSession>[1]): Promise<{ readonly orphans: readonly string[] }> {
+    const session = await bootSession(adapter, options);
+    const guest = gateGuest(session.guest, adapter.caps);
+    this.#guest = guest;
     this.#deps.gate.attach(guest);
-    return { driver, guest };
+    return session.handshake;
   }
 
   /** Write a snapshot after the ones already queued. Never rejects. */
@@ -242,13 +265,13 @@ export class MachineController extends ControllerMachine<"machine"> {
    * `idleOnly`: skip it while any process is live (the idle save is a clean snapshot).
    */
   async saveSession(idleOnly = false): Promise<void> {
-    const driver = this.#driver;
-    if (this.#deps.snapshots?.mode !== "session" || this.#key === null || driver === null || this.#sessionInFlight) return this.#saving;
+    const adapter = this.#adapter;
+    if (this.#deps.snapshots?.mode !== "session" || this.#key === null || adapter === null || !adapter.caps.snapshots || this.#sessionInFlight) return this.#saving;
     const live = this.#liveProcesses() > 0;
     if (idleOnly && live) return this.#saving;
     this.#sessionInFlight = true;
     try {
-      const state = await driver.saveState();
+      const state = await adapter.save();
       await this.#save("session", state, live);
     } catch (error) {
       this.#deps.onError(error);
@@ -283,9 +306,9 @@ export class MachineController extends ControllerMachine<"machine"> {
     deps.cron.close();
     this.#stopSession?.();
     this.#stopSession = null;
-    if (this.#halted && this.#driver !== null) {
+    if (this.#halted && this.#adapter !== null) {
       // Live processes can only answer TERM with a running CPU.
-      await this.#driver.run().catch(deps.onError);
+      await this.#adapter.run().catch(deps.onError);
       this.#halted = false;
     }
     deps.gate.open();
@@ -306,8 +329,9 @@ export class MachineController extends ControllerMachine<"machine"> {
   }
 
   async #teardown(): Promise<void> {
-    const driver = this.#driver;
-    this.#driver = null;
-    if (driver !== null) await driver.destroy().catch(this.#deps.onError);
+    const adapter = this.#adapter;
+    this.#adapter = null;
+    this.#guest = null;
+    if (adapter !== null) await adapter.destroy().catch(this.#deps.onError);
   }
 }

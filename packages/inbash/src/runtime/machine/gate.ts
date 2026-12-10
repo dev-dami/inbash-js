@@ -10,19 +10,30 @@
  *    RUNs in order and relays pid, exit and output.
  *  - `close("shutdown")` drains the queue (each settles cancelled); `kill()` then marks the
  *    gate dead: later spawns reject at once with ControllerError "machine-down".
- *  - `signal` on a queued id drops it: its exit settles
+ *  - `signal` TERM/KILL/INT/HUP on a queued id drops it: its exit settles
  *    `{ exitCode: null, signal, reason: "cancelled" }` and its pid rejects.
+ *    STOP/CONT on a queued id is remembered and delivered once its PID arrives
+ *    (it rejects `unsupported` at once when the kernel has no signals).
+ *  - `signal` on a sent id whose PID frame has not arrived waits for it (up to
+ *    PID_WAIT_MS): a SIG before PID finds no process group in the guest. If the
+ *    process exits first, nothing is sent.
  *
  * @internal
  */
 import { ControllerError, type Signal, type Unsubscribe } from "../../core/controller.ts";
+import { unsupported, type Capabilities } from "../../kernel/adapter.ts";
 import type { Guest, GuestExit, GuestRpcCall, GuestRpcResult, SpawnHandle, SpawnRequest } from "../../kernel/guest.ts";
 
 type OutputListener = (stream: "stdout" | "stderr", bytes: Uint8Array, offset: number) => void;
 type RpcHandler = (call: GuestRpcCall) => Promise<GuestRpcResult>;
 
+/** How long a signal on a sent spawn waits for its PID frame before it is sent anyway. */
+export const PID_WAIT_MS = 5_000;
+
 interface Queued {
   readonly request: SpawnRequest;
+  /** Last STOP/CONT asked for while queued; delivered after PID. */
+  stop: "STOP" | "CONT" | null;
   readonly listeners: Set<OutputListener>;
   readonly resolvePid: (pid: number) => void;
   readonly rejectPid: (error: unknown) => void;
@@ -42,13 +53,42 @@ export interface GuestGate extends Guest {
   readonly isOpen: () => boolean;
 }
 
-export function createGuestGate(): GuestGate {
+export interface GuestGateOptions {
+  /** The running kernel's capabilities (null before boot). Gates STOP/CONT on queued spawns. */
+  readonly caps?: () => Capabilities | null;
+}
+
+export function createGuestGate(options: GuestGateOptions = {}): GuestGate {
   let inner: Guest | null = null;
   let isOpen = false;
   let dead = false;
   let rpc: RpcHandler | null = null;
   let offInner: Unsubscribe | null = null;
   const queue: Queued[] = [];
+  /** Sent spawns whose PID frame has not arrived: id -> settles at PID or exit. */
+  const awaitingPid = new Map<string, Promise<"pid" | "exit">>();
+
+  const track = (id: string, handle: SpawnHandle): SpawnHandle => {
+    const settled = Promise.race([
+      handle.pid.then(() => "pid" as const, () => "pid" as const),
+      handle.exit.then(() => "exit" as const, () => "exit" as const),
+    ]);
+    awaitingPid.set(id, settled);
+    void settled.then(() => {
+      if (awaitingPid.get(id) === settled) awaitingPid.delete(id);
+    });
+    return handle;
+  };
+
+  /** "exit": the process ended before its PID frame; there is nothing to signal. */
+  const waitPid = async (id: string): Promise<"pid" | "exit" | "timeout"> => {
+    const pending = awaitingPid.get(id);
+    if (pending === undefined) return "pid";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([pending, new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), PID_WAIT_MS)))]);
+    clearTimeout(timer);
+    return result;
+  };
 
   const need = (): Guest => {
     if (inner === null) throw new Error("the guest is not attached yet: start the machine first");
@@ -58,7 +98,7 @@ export function createGuestGate(): GuestGate {
   const send = (q: Queued): void => {
     let handle: SpawnHandle;
     try {
-      handle = need().spawn(q.request);
+      handle = track(q.request.id, need().spawn(q.request));
     } catch (error) {
       q.rejectPid(error);
       q.rejectExit(error);
@@ -69,6 +109,10 @@ export function createGuestGate(): GuestGate {
     });
     handle.pid.then(q.resolvePid, q.rejectPid);
     handle.exit.then(q.resolveExit, q.rejectExit);
+    if (q.stop === "STOP") {
+      const stop = (): Promise<void> => need().signal(q.request.id, "STOP");
+      handle.pid.then(stop, () => undefined).catch(() => undefined);
+    }
   };
 
   return {
@@ -105,7 +149,7 @@ export function createGuestGate(): GuestGate {
         exit.catch(() => {});
         return { id: request.id, pid, exit, onOutput: () => () => {} };
       }
-      if (isOpen && inner !== null) return inner.spawn(request);
+      if (isOpen && inner !== null) return track(request.id, inner.spawn(request));
       const listeners = new Set<OutputListener>();
       let resolvePid!: (pid: number) => void;
       let rejectPid!: (error: unknown) => void;
@@ -115,7 +159,7 @@ export function createGuestGate(): GuestGate {
       const exit = new Promise<GuestExit>((res, rej) => ((resolveExit = res), (rejectExit = rej)));
       // A dropped spawn rejects pid; mark it handled so nobody listening is not an unhandled rejection.
       pid.catch(() => {});
-      queue.push({ request, listeners, resolvePid, rejectPid, resolveExit, rejectExit });
+      queue.push({ request, stop: null, listeners, resolvePid, rejectPid, resolveExit, rejectExit });
       return {
         id: request.id,
         pid,
@@ -129,11 +173,18 @@ export function createGuestGate(): GuestGate {
     async signal(id: string, signal: Signal) {
       const i = queue.findIndex((q) => q.request.id === id);
       if (i >= 0) {
+        if (signal === "STOP" || signal === "CONT") {
+          const caps = options.caps?.() ?? null;
+          if (caps !== null && !caps.signals) throw unsupported(`process:${id}`, `this kernel cannot deliver SIG${signal}`);
+          queue[i]!.stop = signal;
+          return;
+        }
         const [q] = queue.splice(i, 1);
         q!.rejectPid(new Error(`spawn ${id} cancelled before it ran`));
         q!.resolveExit({ exitCode: null, signal, reason: "cancelled" });
         return;
       }
+      if ((await waitPid(id)) === "exit") return;
       await need().signal(id, signal);
     },
     reap: () => (inner === null ? Promise.resolve() : inner.reap()),
