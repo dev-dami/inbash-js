@@ -700,6 +700,7 @@ pre {
   font-size: 14px;
 }
 .prose :where(code):not(pre code) {
+  white-space: nowrap;
   font-size: 0.84em;
   background: var(--ib-paper-2);
   border: 0;
@@ -765,9 +766,12 @@ pre {
   width: 1%;
 }
 /* only the §5.3 cancel column cells (span.idwrap) hold long identifiers */
-.prose .idwrap,
 .prose .idwrap code {
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+.prose td:has(> .idwrap) {
+  min-width: 18ch;
 }
 /* code inside a header cell takes the header's mono size, not body code size */
 .prose thead th code {
@@ -788,6 +792,19 @@ pre {
 .prose table:has(thead th:nth-child(5)) th:first-child,
 .prose table:has(thead th:nth-child(5)) td:first-child {
   width: 88px;
+}
+/* the last column holds the long identifiers: give them the right-hand inset */
+@media (min-width: 640px) {
+  .prose table:has(thead th:nth-child(5)) th:last-child,
+  .prose table:has(thead th:nth-child(5)) td:last-child {
+    padding-right: 4px !important;
+  }
+}
+/* the middle three verbs are short; the cancel column takes the remainder */
+@media (min-width: 640px) {
+  .prose table:has(thead th:nth-child(5)) th:nth-child(n + 2):nth-child(-n + 4) {
+    width: 18%;
+  }
 }
 /* phone: the five-column verb table (§5.3) stacks, one block per kind,
    each cell labelled with its verb; no hidden columns off the right edge */
@@ -1022,7 +1039,7 @@ figure.shiki > div:has(> .ib-copy) {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 8px 4px;
-  margin-top: auto;
+  margin-top: 32px;
   padding-top: 16px;
   border-top: 1px solid var(--ib-rule);
   font-size: 15px;
