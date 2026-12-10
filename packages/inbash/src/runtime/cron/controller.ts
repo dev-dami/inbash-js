@@ -21,8 +21,8 @@ import type { Command } from "../../core/command.ts";
 import { ControllerError, isTerminal } from "../../core/controller.ts";
 import type { Caps, CatchUp, ControllerId, JobDetail, Snapshot, Verb } from "../../core/controller.ts";
 import { ControllerMachine } from "../../core/machine.ts";
-import { envelope } from "../../core/ops.ts";
-import type { Dispatch, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../../core/ops.ts";
+import { DEFAULT_TRUST, envelope } from "../../core/ops.ts";
+import type { Dispatch, Grants, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../../core/ops.ts";
 import { defaultOnError } from "../../core/events.ts";
 import type { EventMap } from "../../core/events.ts";
 import type { PendingEvent, StateWriter } from "../../core/state.ts";
@@ -82,7 +82,7 @@ export interface CronRuntime {
 }
 
 /** Spec fields compared on re-register; a difference emits job.updated. */
-const SPEC_FIELDS = ["schedule", "tz", "command", "catchUp", "maxRetries", "backoffMs", "timeoutMs"] as const;
+const SPEC_FIELDS = ["schedule", "tz", "command", "catchUp", "maxRetries", "backoffMs", "timeoutMs", "trust", "grants"] as const;
 /** Newest runs per job checked for orphans after a restore (a job has at most one live run per fire). */
 const ORPHAN_SCAN = 20;
 const JOB_CAPS: Caps<"job"> = { start: "arm", pause: "disarm", resume: "rearm", cancel: "retire" };
@@ -125,6 +125,8 @@ function rowFromSpec(spec: JobSpec, prev: JobRow | undefined, now: number): JobR
     max_retries: spec.maxRetries ?? DEFAULTS.maxRetries,
     backoff_ms: spec.backoffMs ?? DEFAULTS.backoffMs,
     timeout_ms: spec.timeoutMs ?? DEFAULTS.timeoutMs,
+    trust: spec.trust ?? DEFAULT_TRUST,
+    grants: spec.grants === undefined ? null : JSON.stringify(spec.grants),
     next_run: prev?.next_run ?? null,
     last_run: prev?.last_run ?? null,
     status: prev?.status ?? "idle",
@@ -145,6 +147,8 @@ function specFromRow(row: JobRow): JobSpec {
     maxRetries: row.max_retries,
     backoffMs: row.backoff_ms,
     timeoutMs: row.timeout_ms,
+    trust: row.trust,
+    ...(row.grants === null ? {} : { grants: JSON.parse(row.grants) as Grants }),
   };
 }
 
@@ -401,7 +405,15 @@ class JobMachine extends ControllerMachine<"job"> {
       this.#beat(key);
       const op: Op = {
         op: "exec",
-        spec: { command: JSON.parse(this.row.command) as Command, parent: this.id, timeoutMs: this.row.timeout_ms, reject: false, label: `job ${this.row.id}` },
+        spec: {
+          command: JSON.parse(this.row.command) as Command,
+          parent: this.id,
+          timeoutMs: this.row.timeout_ms,
+          reject: false,
+          label: `job ${this.row.id}`,
+          trust: this.row.trust,
+          ...(this.row.grants === null ? {} : { grants: JSON.parse(this.row.grants) as Grants }),
+        },
       };
       const { target } = await dispatch(envelope(op, origin, this.#cron.now()));
       const made = target === null ? undefined : exec.get(target as ControllerId<"process">);

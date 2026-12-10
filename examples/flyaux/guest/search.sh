@@ -32,7 +32,8 @@ ns=flights
 origin=${FLYAUX_ORIGIN:-$(inbash store get "$ns" origin)}
 # v2: the result schema version (reconcile.jq stamps `v: 2`; lib/guest-result.ts checks it).
 key="search:v2:$from-$to-$date:$cur"
-work=${FLYAUX_WORK:-/tmp/flyaux}
+# $TMPDIR: an agent run has a private temp dir and cannot write a shared /tmp/flyaux.
+work=${FLYAUX_WORK:-${TMPDIR:-/tmp}/flyaux}
 mkdir -p "$work"
 # Step timings in ms from /proc/uptime (busybox date has no %N).
 now() { awk '{ printf "%d", $1 * 1000 }' /proc/uptime; }

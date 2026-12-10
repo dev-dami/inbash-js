@@ -28,7 +28,7 @@
  */
 import type { CommandInput } from "../core/command.ts";
 import type { CatchUp, Controller, Listener, Snapshot, Unsubscribe } from "../core/controller.ts";
-import type { JobSpec } from "../core/ops.ts";
+import type { JobSpec, Trust } from "../core/ops.ts";
 import type { ReportOptions } from "./cron/report.ts";
 
 /** Includes JobSpec's `trust`/`grants` (DESIGNED, §11: default "agent"; ignored today). */
@@ -44,6 +44,10 @@ export interface JobRow {
   readonly max_retries: number;
   readonly backoff_ms: number;
   readonly timeout_ms: number;
+  /** §11: trust of each fire's process (default "agent"). */
+  readonly trust: Trust;
+  /** §11: JSON of the fire's Grants, or null for none. */
+  readonly grants: string | null;
   readonly next_run: number | null;
   readonly last_run: number | null;
   /** `idle`: registered with `start: false`, never armed. */

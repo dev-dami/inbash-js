@@ -23,6 +23,8 @@ const job = (id: string): JobRow => ({
   max_retries: 2,
   backoff_ms: 30_000,
   timeout_ms: 600_000,
+  trust: "agent",
+  grants: null,
   next_run: 2_000_000,
   last_run: null,
   status: "active",

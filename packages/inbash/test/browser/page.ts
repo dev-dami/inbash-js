@@ -51,7 +51,8 @@ const live = (): Runtime => {
 };
 
 async function exec(cmd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  const r = await live().exec(cmd, { reject: false });
+  // The harness drives root-level setup (apk add, /root writes, any store namespace).
+  const r = await live().exec(cmd, { reject: false, trust: "app" });
   return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode };
 }
 

@@ -58,6 +58,11 @@ export interface BootOptions {
    */
   readonly kernel?: KernelSource;
   readonly signal?: AbortSignal;
+  /**
+   * Per-run rate limit on guest CLI calls from agent-trust processes (ARCHITECTURE.md §11).
+   * Default 20 calls/s with a burst of 40; a process's `grants.rate` overrides `perSecond`.
+   */
+  readonly guestRpcRate?: { readonly perSecond?: number; readonly burst?: number };
   /** @internal Use this Db instead of opening one (Node tests: two boots share one Db). The runtime never closes it. */
   readonly db?: Db;
 }

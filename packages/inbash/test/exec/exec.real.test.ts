@@ -38,11 +38,11 @@ async function until(p: Process, status: Status, ms = 20_000): Promise<Snapshot<
 }
 
 const procState = async (pid: number): Promise<string> =>
-  (await h.runtime.exec(`grep State /proc/${pid}/status`)).stdout.trim();
+  (await h.runtime.exec(`grep State /proc/${pid}/status`, { trust: "app" })).stdout.trim();
 
 describe("exec: real guest", () => {
   it('exec("apk add curl jq sqlite") exits 0 offline', async () => {
-    const r = await h.runtime.exec("apk add curl jq sqlite");
+    const r = await h.runtime.exec("apk add curl jq sqlite", { trust: "app" });
     expect(r).toMatchObject({ exitCode: 0, signal: null });
   });
 

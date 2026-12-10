@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Inbash, type Process, type Runtime, type RuntimeEvent } from "../../src/index.ts";
+import { Inbash, type OpEnvelope, type Process, type Runtime, type RuntimeEvent } from "../../src/index.ts";
 
 // Own snapshot scope: the default one would leave a golden in ~/.cache/inbash/snapshots/default.
 const scope = `test-e2e-${process.pid}-${Date.now()}`;
@@ -25,6 +25,12 @@ async function until<T>(probe: () => Promise<T | undefined> | T | undefined, ms:
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     await new Promise((r) => setTimeout(r, 200));
   }
+}
+
+/** Every op.rejected in the persisted log. */
+async function rejections(): Promise<{ envelope: OpEnvelope; error: { code: string; message: string } }[]> {
+  const all: readonly RuntimeEvent[] = await runtime.events.history({ after: 0, limit: 1_000_000 });
+  return all.flatMap((e) => (e.type === "op.rejected" ? [e.data as { envelope: OpEnvelope; error: { code: string; message: string } }] : []));
 }
 
 beforeAll(async () => {
@@ -68,7 +74,7 @@ describe("e2e: one real runtime", () => {
   });
 
   it('exec("apk add curl jq sqlite") exits 0', async () => {
-    const r = await runtime.exec("apk add curl jq sqlite");
+    const r = await runtime.exec("apk add curl jq sqlite", { trust: "app" });
     expect(r.exitCode).toBe(0);
   });
 
@@ -80,31 +86,92 @@ describe("e2e: one real runtime", () => {
   });
 
   it("guest `inbash fetch | jq` through the policy gateway", async () => {
-    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${port}/search | jq -c .flights`);
+    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${port}/search | jq -c .flights`, { grants: { net: [`http://127.0.0.1:${port}`] } });
     expect(r.stdout.trim()).toBe(JSON.stringify(FLIGHTS.flights));
   });
 
-  it("guest `inbash fetch` to a host outside the guest allowlist is blocked", async () => {
+  it("guest `inbash fetch` to a host outside the guest allowlist is blocked (app: the gateway decides)", async () => {
     const otherPort = (other.address() as AddressInfo).port;
-    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${otherPort}/`, { reject: false });
+    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${otherPort}/`, { reject: false, trust: "app" });
     expect(r.exitCode).not.toBe(0);
     expect(`${r.stdout}${r.stderr}`).toMatch(/policy|blocked|not allowed|denied/i);
     expect(otherHits).toBe(0);
   });
 
-  it("cron job writes the store from the guest; the host reads it", async () => {
+  it("cron job writes the store from the guest; the host reads it (fire runs as agent with the job's grants)", async () => {
     // `@every` has a 10 s floor (JobSpec contract), so the job fires at ~10 s.
     const job = await runtime.cron.register({
       id: "flights",
       schedule: "@every 10s",
-      command: `echo '{"price":412}' | inbash store set flights LOS-LHR --ttl 300`,
+      command: `printf '{"uid":%s}' "$(id -u)" | inbash store set flights uid; inbash store set secrets x 1 2>/dev/null; echo '{"price":412}' | inbash store set flights LOS-LHR --ttl 300`,
+      grants: { store: ["flights"] },
     });
     const flights = runtime.store("flights");
     const value = await until(() => flights.get("LOS-LHR"), 40_000, "cron to write flights/LOS-LHR");
     expect(value).toEqual({ price: 412 });
     const entry = await flights.entry("LOS-LHR");
     expect(entry?.expiresAt).not.toBeNull();
+    const uid = (await flights.get("uid")) as { uid: number };
+    expect(uid.uid).not.toBe(0);
+    expect(await runtime.store("secrets").get("x")).toBeUndefined();
+    const denied = (await rejections()).find((e) => e.envelope.op.op === "store.set" && (e.envelope.op as { ns?: string }).ns === "secrets");
+    expect(denied?.envelope).toMatchObject({ trust: "agent", grants: { store: ["flights"] } });
+    expect(denied?.error.code).toBe("denied");
     await job.cancel("test done");
+  });
+
+  it("SEC-b: exec runs as an agent (uid != 0) by default; trust app runs as root", async () => {
+    expect((await runtime.exec("id -u")).stdout.trim()).not.toBe("0");
+    expect((await runtime.exec("id -u", { trust: "app" })).stdout.trim()).toBe("0");
+  });
+
+  it("SEC-b: guest store outside grants is denied (exit 1 + op.rejected); a granted namespace works", async () => {
+    const p = runtime.exec("inbash store set secrets k 1", { reject: false, grants: { store: ["flights"] } });
+    const r = await p;
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toMatch(/^inbash: denied: store namespace "secrets" is not granted/m);
+    const ev = (await rejections()).find((e) => e.envelope.origin === `guest:${p.id}`);
+    expect(ev?.envelope).toMatchObject({ trust: "agent", grants: { store: ["flights"] }, op: { op: "store.set", ns: "secrets" } });
+    expect(ev?.error.code).toBe("denied");
+    expect(await runtime.store("secrets").get("k")).toBeUndefined();
+    const ok = await runtime.exec("inbash store set flights granted 1 && inbash store get flights granted", { grants: { store: ["flights"] } });
+    expect(ok.stdout.trim()).toBe("1");
+    // No grants at all: even a read is denied.
+    const none = await runtime.exec("inbash store get flights granted", { reject: false });
+    expect(none.exitCode).toBe(1);
+    expect(none.stderr).toMatch(/inbash: denied:/);
+  });
+
+  it("SEC-b: guest net to an allowlisted origin outside grants is denied", async () => {
+    const before = (await rejections()).length;
+    const r = await runtime.exec(`inbash fetch http://127.0.0.1:${port}/search`, { reject: false, grants: { net: ["https://example.com"] } });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toMatch(new RegExp(`inbash: denied: net origin http://127.0.0.1:${port} is not granted`));
+    const after = await rejections();
+    expect(after.length).toBe(before + 1);
+    expect(after.at(-1)!.envelope.op).toEqual({ op: "net.fetch", spec: { url: `http://127.0.0.1:${port}/search` } });
+  });
+
+  it("SEC-b: the per-run guest RPC rate limit trips", async () => {
+    const r = await runtime.exec("for i in 1 2 3 4 5 6 7 8; do inbash store set flights r$i 1 || echo LIMITED; done", {
+      reject: false,
+      grants: { store: ["flights"], rate: 1 },
+    });
+    expect(r.stdout).toContain("LIMITED");
+    expect(r.stderr).toMatch(/inbash: rate-limited: guest RPC rate limit exceeded \(1\/s\)/);
+    expect((await rejections()).some((e) => e.error.code === "rate-limited")).toBe(true);
+  });
+
+  it("SEC-b: the guest CLI has no control verb: unknown verbs are a usage error and dispatch nothing", async () => {
+    const seq = runtime.events.seq();
+    for (const trust of ["agent", "app"] as const) {
+      const r = await runtime.exec("inbash control cancel machine:main", { reject: false, trust });
+      expect(r.exitCode).toBe(2);
+      expect(r.stderr).toMatch(/usage/i);
+    }
+    const since = await runtime.events.history({ after: seq, limit: 100_000 });
+    expect(since.some((e) => e.type === "op.dispatched" && e.data.envelope.op.op === "control")).toBe(false);
+    expect(runtime.machine.inspect().status).toBe("running");
   });
 
   it("machine pause queues exec; resume completes it", async () => {

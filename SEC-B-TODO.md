@@ -1,0 +1,17 @@
+# SEC-b TODO (handoff; branch agent/sec-b)
+
+Done (commit "sec-b: trust/grants validation, exec default agent, spawn table"):
+- core/ops.ts: `DEFAULT_TRUST`, `isGrants` (store: non-empty strings, net: exact http(s) origins, rate > 0); trust/grants validated on exec spec, job spec, envelope. Tests: test/core/ops.test.ts "SEC-b".
+- exec/index.ts: spawn table guestId -> RpcCaller {processId, trust, grants}; added at build, removed on settle. `ExecRpcRouter(processId, request, caller)`. RPCA (`call.run`) -> table entry, unknown run -> agent with {}; root queue -> app. exec/process.ts passes trust to guest.spawn (default agent). Tests: test/exec/exec.test.ts "SEC-b".
+
+Next, in order:
+1. boot.ts (outside Limits; needs lead OK): `rpc: (p, r, caller) => guestRpc(p, r, caller)` and `createGuestRpc({ store, net, state, source, rate })`. Today the 2-arg arrow drops the caller, so nothing is enforced yet.
+2. assemble/guest-rpc.ts: when caller.trust is "agent": a call other than store.* / net.fetch is denied; a store ns not in grants.store is denied; a net origin (`new URL(url).origin`) not in grants.net is denied (the gateway still applies the guest allowlist, which gives the intersection); token bucket per caller (WeakMap<RpcCaller, bucket>; default 20/s with burst 40; grants.rate overrides perSecond). A denial returns `{ok:false, code:"denied", message}` (the CLI prints `inbash: denied: ...`, exit 1) and commits `op.rejected` on source with origin `guest:<id>`, the caller's trust and grants on the envelope, and error code "denied". Reads have no Op: pass the call's shape. App callers keep today's path. Add a rate option to BootOptions (assemble/types.ts).
+3. Cron: migration v4 `ALTER TABLE jobs ADD COLUMN trust TEXT NOT NULL DEFAULT 'agent'; ADD COLUMN grants TEXT` (db/schema.ts). JobRow is in src/runtime/cron.ts (outside Limits): either add `trust`/`grants` there (needs OK) or use `JobRow & {trust?, grants?}` in db/types.ts + sqlite.ts (JOB_COLS, toJob, jobUpsert). cron/controller.ts: SPEC_FIELDS + rowFromSpec/specFromRow, then trust/grants in the fire's exec spec (~line 404).
+4. Callers that need root -> `{trust:"app"}`: grep `apk add` and writes outside the run dirs in test/** and examples/flyaux/lib/runtime.ts (install exec ~145 -> app; search exec ~176 + cron.register ~147 -> `grants:{store:["flights"], net:[origin]}`; /tmp/flyaux -> $TMPDIR).
+5. Real-v86 tests (e2e project): id -u agent vs app, store/net grant denials + op.rejected, a control attempt (the CLI has no control verb: expect exit 2 usage and no control op), rate limit trips, a cron fire as agent with grants.
+
+## SEC-b2 progress (baton)
+Done + committed: guest-rpc agent policy (store/net grants, call-kind deny, per-run bucket 20/s burst 40, `BootOptions.guestRpcRate`, op.rejected with code denied|rate-limited), boot passes caller; cron trust/grants (JobRow fields, db v4 migration + test, fire exec spec); callers (exec.real/browser/e2e use trust app where root needed; flyaux install app, search+cron grants, $TMPDIR in search.sh); new real-v86 SEC-b tests in test/e2e/runtime.test.ts.
+e2e project green (15/15). Not yet verified: flyaux e2e, `pnpm -r build && pnpm -r run typecheck && pnpm check:graph`, k2/store/net suites. Package typecheck + assemble/exec/cron/k3 units are green.
+Watch: agent TMPDIR must exist for search.sh; the e2e `store get` output format; rate test assumes 8 RPCs take < ~6 s.

@@ -107,6 +107,8 @@ function toJob(row: Row): JobRow {
     max_retries: num(row, "max_retries"),
     backoff_ms: num(row, "backoff_ms"),
     timeout_ms: num(row, "timeout_ms"),
+    trust: str(row, "trust") as JobRow["trust"],
+    grants: strOrNull(row, "grants"),
     next_run: numOrNull(row, "next_run"),
     last_run: numOrNull(row, "last_run"),
     status: str(row, "status") as JobRow["status"],
@@ -147,7 +149,8 @@ function isInt(n: number, min: number): boolean {
   return Number.isSafeInteger(n) && n >= min;
 }
 
-const JOB_COLS = "id, schedule, command, next_run, last_run, status, retries, tz, catch_up, max_retries, backoff_ms, timeout_ms, missed, skipped, updated_at";
+const JOB_COLS =
+  "id, schedule, command, next_run, last_run, status, retries, tz, catch_up, max_retries, backoff_ms, timeout_ms, missed, skipped, updated_at, trust, grants";
 const RUN_COLS = "job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until, started_at, ended_at, exit_code, retry_at";
 const OUTBOX_COLS =
   "key, kind, job_id, scheduled_for, last_scheduled_for, attempt, status, exit_code, started_at, ended_at, duration_ms, count, created_at, tries, next_try_at";
@@ -315,12 +318,13 @@ export class SqliteDb implements DbApi {
     const command = canonicalJsonText(row.command);
     const catchUp = canonicalJsonText(row.catch_up);
     this.#run(
-      `INSERT INTO jobs (${JOB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO jobs (${JOB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET schedule = excluded.schedule, command = excluded.command,
          next_run = excluded.next_run, status = excluded.status,
          retries = excluded.retries, tz = excluded.tz, catch_up = excluded.catch_up,
          max_retries = excluded.max_retries, backoff_ms = excluded.backoff_ms,
-         timeout_ms = excluded.timeout_ms, updated_at = excluded.updated_at`,
+         timeout_ms = excluded.timeout_ms, updated_at = excluded.updated_at,
+         trust = excluded.trust, grants = excluded.grants`,
       [
         row.id,
         row.schedule,
@@ -337,6 +341,8 @@ export class SqliteDb implements DbApi {
         row.missed,
         row.skipped,
         row.updated_at,
+        row.trust,
+        row.grants,
       ],
     );
   }

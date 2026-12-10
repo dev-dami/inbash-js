@@ -342,6 +342,84 @@ describe("exec: guest RPC routing", () => {
   });
 });
 
+describe("exec: trust and the spawn table (SEC-b)", () => {
+  it("exec defaults to trust agent; { trust: 'app' } opts in to root", async () => {
+    const guest = createTestGuest();
+    const spawn = vi.spyOn(guest, "spawn");
+    const h = harness(guest);
+    await h.runtime.exec("true", { reject: false });
+    await h.runtime.exec("true", { trust: "app", reject: false });
+    expect(spawn.mock.calls.map(([r]) => r.trust)).toEqual(["agent", "app"]);
+  });
+
+  it("an RPCA call gets trust and grants from the host spawn table by run id, never from the frame", async () => {
+    const guest = createTestGuest();
+    const callers: unknown[] = [];
+    const h = harness(guest, {
+      rpc: async (_processId, _request, caller) => {
+        callers.push(caller);
+        return { ok: true, value: null };
+      },
+    });
+    const agent = h.runtime.exec("sleep 9", { start: false, grants: { store: ["flights"] } });
+    const app = h.runtime.exec("sleep 9", { start: false, trust: "app" });
+    const gid = agent.id.slice("process:".length);
+    const rpc: GuestRpc = { call: "store.get", ns: "flights", key: "k" };
+    await guest.rpc({ from: gid, run: gid, rpc });
+    // An unknown run id is an agent with nothing granted.
+    await guest.rpc({ from: "zzz", run: "zzz", rpc });
+    // The root queue (RPCQ) is root: app trust, whatever `from` claims.
+    await guest.rpc({ from: gid, rpc });
+    await guest.rpc({ from: app.id.slice("process:".length), rpc });
+    expect(callers).toEqual([
+      { processId: agent.id, trust: "agent", grants: { store: ["flights"] } },
+      { processId: "process:zzz", trust: "agent", grants: {} },
+      { processId: agent.id, trust: "app", grants: {} },
+      { processId: app.id, trust: "app", grants: {} },
+    ]);
+    await agent.cancel();
+    await app.cancel();
+  });
+
+  it("grants are copied and frozen at exec(): mutating the caller's object cannot widen a live run (SEC-b F3)", async () => {
+    const guest = createTestGuest();
+    const callers: { grants: { store?: readonly string[] } }[] = [];
+    const h = harness(guest, {
+      rpc: async (_p, _r, caller) => {
+        callers.push(caller as never);
+        return { ok: true, value: null };
+      },
+    });
+    const grants = { store: ["a"] as string[], net: [] as string[] };
+    const run = h.runtime.exec("sleep 9", { start: false, grants });
+    grants.store.push("secrets");
+    grants.net.push("https://evil.example");
+    (grants as { rate?: number }).rate = 1_000;
+    const gid = run.id.slice("process:".length);
+    await guest.rpc({ from: gid, run: gid, rpc: { call: "store.list", ns: "secrets" } });
+    expect(callers[0]!.grants).toEqual({ store: ["a"], net: [] });
+    expect(Object.isFrozen(callers[0]!.grants)).toBe(true);
+    expect(Object.isFrozen(callers[0]!.grants.store)).toBe(true);
+    await run.cancel();
+  });
+
+  it("a settled run leaves the spawn table: its run id no longer carries its grants", async () => {
+    const guest = createTestGuest();
+    const callers: unknown[] = [];
+    const h = harness(guest, {
+      rpc: async (_p, _r, caller) => {
+        callers.push(caller);
+        return { ok: true, value: null };
+      },
+    });
+    const p = h.runtime.exec("true", { grants: { store: ["a"] }, reject: false });
+    await p;
+    const gid = p.id.slice("process:".length);
+    await guest.rpc({ from: gid, run: gid, rpc: { call: "store.list", ns: "a" } });
+    expect(callers).toEqual([{ processId: p.id, trust: "agent", grants: {} }]);
+  });
+});
+
 describe("exec: machine down", () => {
   it("reap settles running, paused and idle processes as failed KILL machine-down", async () => {
     const guest = createTestGuest();

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { argv } from "../../src/core/command.ts";
-import { createDispatch, envelope, isOp } from "../../src/core/ops.ts";
+import { createDispatch, envelope, isGrants, isOp } from "../../src/core/ops.ts";
 import type { Op, OpHandlers } from "../../src/core/ops.ts";
 import { createState } from "../../src/core/state.ts";
 import { TestStore } from "./helpers.ts";
@@ -90,5 +90,43 @@ describe("ops", () => {
     await expect(dispatch(envelope({ op: "store.clear", ns: "a" }))).rejects.toBe(boom);
     expect(state.events.tail(2).map((e) => e.type)).toEqual(["op.dispatched", "op.rejected"]);
     expect(state.events.tail(1)[0]).toMatchObject({ data: { error: { name: "Error", code: "frozen", message: "nope" } } });
+  });
+});
+
+describe("ops: trust and grants (SEC-b)", () => {
+  const cmd = argv("true");
+  it("exec and cron.register specs accept trust and grants", () => {
+    expect(isOp({ op: "exec", spec: { command: cmd, trust: "app" } })).toBe(true);
+    expect(isOp({ op: "exec", spec: { command: cmd, trust: "agent", grants: { store: ["flights"], net: ["https://api.example"], rate: 5 } } })).toBe(true);
+    expect(isOp({ op: "cron.register", spec: { id: "j", schedule: "@every 30s", command: cmd, trust: "agent", grants: { store: [] } } })).toBe(true);
+  });
+
+  it("rejects bad trust and malformed grants", () => {
+    expect(isOp({ op: "exec", spec: { command: cmd, trust: "root" } })).toBe(false);
+    expect(isOp({ op: "exec", spec: { command: cmd, grants: { store: "flights" } } })).toBe(false);
+    expect(isOp({ op: "exec", spec: { command: cmd, grants: { store: [1] } } })).toBe(false);
+    expect(isOp({ op: "exec", spec: { command: cmd, grants: { fs: ["/"] } } })).toBe(false);
+    expect(isOp({ op: "exec", spec: { command: cmd, grants: { net: ["https://api.example/path"] } } })).toBe(false);
+    expect(isOp({ op: "exec", spec: { command: cmd, grants: { rate: 0 } } })).toBe(false);
+    expect(isOp({ op: "cron.register", spec: { id: "j", schedule: "@every 30s", command: cmd, trust: "nobody" } })).toBe(false);
+  });
+
+  it("an envelope may carry the caller's trust and grants", async () => {
+    const state = createState();
+    new TestStore(state, "m");
+    const dispatch = createDispatch(state, "store:m", handlers());
+    const env = { ...envelope(exec, "guest:abc"), trust: "agent" as const, grants: { store: ["a"] } };
+    await expect(dispatch(env)).resolves.toMatchObject({ envelope: { trust: "agent", grants: { store: ["a"] } } });
+    await expect(dispatch({ ...envelope(exec), trust: "god" } as never)).rejects.toThrow(/trust/);
+  });
+});
+
+describe("isGrants: reserved store namespaces (SEC-b F4)", () => {
+  it("rejects namespaces starting with __ (internal: __net cache, outbox)", () => {
+    expect(isGrants({ store: ["__net"] })).toBe(false);
+    expect(isGrants({ store: ["ok", "__outbox"] })).toBe(false);
+    expect(isGrants({ store: ["__"] })).toBe(false);
+    expect(isGrants({ store: ["_one", "flights", "a__b"] })).toBe(true);
+    expect(isOp({ op: "exec", spec: { command: "true", grants: { store: ["__net"] } } })).toBe(false);
   });
 });

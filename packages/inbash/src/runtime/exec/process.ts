@@ -24,6 +24,7 @@
  */
 import type { Command } from "../../core/command.ts";
 import { describe } from "../../core/command.ts";
+import type { Trust } from "../../core/ops.ts";
 import { isTerminal, serializeError } from "../../core/controller.ts";
 import type { Caps, ControllerId, ProcessDetail, SerializedError, Signal, Snapshot, Unsubscribe, Verb } from "../../core/controller.ts";
 import { ControllerMachine } from "../../core/machine.ts";
@@ -44,6 +45,8 @@ export interface ProcessInit {
   /** Guest-side id, `[a-z0-9]{1,32}`; the controller id is `process:<guestId>`. */
   readonly guestId: string;
   readonly command: Command;
+  /** Passed to Guest.spawn. Default "agent" (§11). */
+  readonly trust?: Trust;
   readonly parent?: ControllerId | null;
   readonly label?: string;
   readonly reject?: boolean;
@@ -87,6 +90,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   readonly signal: (signal: Signal) => Promise<Snapshot<"process">>;
   readonly #deps: ProcessDeps;
   readonly #command: Command;
+  readonly #trust: Trust;
   readonly #reject: boolean;
   readonly #maxBuffer: number;
   readonly #graceMs: number;
@@ -116,6 +120,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     this.#deps = deps;
     this.guestId = init.guestId;
     this.#command = init.command;
+    this.#trust = init.trust ?? "agent";
     this.#reject = init.reject ?? true;
     this.#maxBuffer = init.maxBuffer ?? DEFAULT_MAX_BUFFER;
     this.#graceMs = init.graceMs ?? DEFAULT_GRACE_MS;
@@ -171,7 +176,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   async #spawn(signal: AbortSignal): Promise<void> {
     let handle: SpawnHandle;
     try {
-      handle = this.#deps.guest.spawn({ id: this.guestId, command: this.#command });
+      handle = this.#deps.guest.spawn({ id: this.guestId, command: this.#command, trust: this.#trust });
     } catch (error) {
       this.#end(null, { ...serializeError(error), code: "spawn" }, {}, []);
       return;

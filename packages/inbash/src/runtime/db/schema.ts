@@ -82,6 +82,11 @@ export const MIGRATIONS: readonly string[] = [
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS outbox_order ON outbox (created_at, key);
   `,
+  // v4 (§11): each job's fire trust and grants. Rows from before default to an ungranted agent.
+  `
+  ALTER TABLE jobs ADD COLUMN trust TEXT NOT NULL DEFAULT 'agent';
+  ALTER TABLE jobs ADD COLUMN grants TEXT;
+  `,
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;
