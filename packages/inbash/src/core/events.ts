@@ -8,8 +8,20 @@
  *
  * Every event is structured-clone and JSON safe (no Uint8Array, no functions).
  */
-import type { CacheOutcome, ControllerId, Kind, MachinePhase, SerializedError, Signal, Status, Unsubscribe, Verb } from "./controller.ts";
-import type { OpEnvelope } from "./ops.ts";
+import type {
+  CacheOutcome,
+  CatchUp,
+  ControllerId,
+  Kind,
+  MachinePhase,
+  RequestPhase,
+  SerializedError,
+  Signal,
+  Status,
+  Unsubscribe,
+  Verb,
+} from "./controller.ts";
+import type { JobSpec, OpEnvelope } from "./ops.ts";
 
 export interface EventMap {
   "controller.registered": { readonly kind: Kind; readonly parent: ControllerId | null; readonly label: string };
@@ -42,12 +54,23 @@ export interface EventMap {
   };
   "job.missed": { readonly count: number; readonly firstAt: number; readonly lastAt: number; readonly ran: number };
   "job.recovered": { readonly scheduledFor: number; readonly outcome: "retry" | "failed" };
+  /** A fire came due while the job was paused or idle and was not run. */
+  "job.skipped": { readonly job: string; readonly scheduledFor: number };
+  /**
+   * A register upserted an existing job with a different spec. `schedule` and
+   * `catchUp` are always present; any other spec field appears only if it changed.
+   */
+  "job.updated": { readonly job: string; readonly schedule: string; readonly catchUp: CatchUp } & Partial<
+    Pick<JobSpec, "command" | "tz" | "maxRetries" | "backoffMs" | "timeoutMs">
+  >;
   "job.settled": { readonly scheduledFor: number; readonly outcome: "succeeded" | "failed"; readonly exitCode: number | null };
 
   "store.opened": { readonly ns: string; readonly keys: number; readonly bytes: number };
   "store.written": { readonly key: string; readonly op: "set" | "delete" | "expire" | "clear"; readonly rev: number };
 
   "request.sent": { readonly method: string; readonly url: string };
+  /** Cumulative bytes transferred so far in `phase`. */
+  "request.progress": { readonly bytes: number; readonly phase: RequestPhase };
   "request.response": { readonly httpStatus: number; readonly cache: CacheOutcome; readonly bytes: number };
   "request.blocked": { readonly url: string; readonly rule: string };
 

@@ -252,4 +252,30 @@ describe("RuntimeState", () => {
     s.opened(3, 12);
     expect(state.events.tail(1)[0]).toMatchObject({ type: "store.opened", source: "store:a", data: { ns: "a", keys: 3, bytes: 12 } });
   });
+
+  it("re-register keeps observers subscribed by id", async () => {
+    const state = createState();
+    const first = new TestStore(state, "a");
+    const seen: string[] = [];
+    state.observe("store:a", (snap) => seen.push(snap.status));
+    await first.cancel();
+    const second = new TestStore(state, "a");
+    await second.start();
+    expect(seen).toEqual(["cancelled", "running"]);
+  });
+
+  it("job.skipped, job.updated and request.progress are committable", () => {
+    const state = createState();
+    const s = new TestStore(state, "a");
+    state.commit(s.id, {}, [
+      { type: "job.skipped", data: { job: "refresh", scheduledFor: 60_000 } },
+      { type: "job.updated", data: { job: "refresh", schedule: "0 * * * *", catchUp: { max: 2 }, timeoutMs: 5_000 } },
+      { type: "request.progress", data: { bytes: 1024, phase: "body" } },
+    ]);
+    expect(state.events.tail(3).map((e) => [e.type, e.data])).toEqual([
+      ["job.skipped", { job: "refresh", scheduledFor: 60_000 }],
+      ["job.updated", { job: "refresh", schedule: "0 * * * *", catchUp: { max: 2 }, timeoutMs: 5_000 }],
+      ["request.progress", { bytes: 1024, phase: "body" }],
+    ]);
+  });
 });

@@ -27,6 +27,8 @@ export interface ExecSpec {
   /** Grace between TERM and KILL on cancel. Default 2000. */
   readonly graceMs?: number;
   readonly label?: string;
+  /** Parent controller, e.g. the `job:<id>` whose fire this run is. Cancel cascades from it. */
+  readonly parent?: ControllerId;
 }
 
 export interface JobSpec {
@@ -62,7 +64,8 @@ export interface RequestSpec {
 
 export type Op =
   | { readonly op: "exec"; readonly spec: ExecSpec }
-  | { readonly op: "cron.register"; readonly spec: JobSpec }
+  /** `start: false` registers (or updates) the job `idle`, unarmed. Default true. */
+  | { readonly op: "cron.register"; readonly spec: JobSpec; readonly start?: boolean }
   | { readonly op: "cron.run"; readonly id: string }
   | { readonly op: "store.set"; readonly ns: string; readonly key: string; readonly value: Json; readonly ttl?: number; readonly ifRev?: number }
   | { readonly op: "store.delete"; readonly ns: string; readonly key: string }
@@ -204,13 +207,14 @@ function isJson(value: unknown, depth = 0): boolean {
   return Object.values(value).every((v) => isJson(v, depth + 1));
 }
 
+const target: Check = (v) => str(v) && TARGET.test(v as string);
 const headers: Check = (v) => Array.isArray(v) && v.every((h) => Array.isArray(h) && h.length === 2 && str(h[0]) && str(h[1]));
 const catchUp: Check = (v) => bool(v) || fields(v, "catchUp", { max: int }) === null;
 const cache: Check = (v) => fields(v, "cache", { ttl: ms, "key?": str, "staleWhileRevalidate?": ms }) === null;
 
 const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
   exec: {
-    spec: (v) => fields(v, "exec spec", { command: isCommand, "timeoutMs?": ms, "reject?": bool, "maxBuffer?": int, "graceMs?": ms, "label?": str }) === null,
+    spec: (v) => fields(v, "exec spec", { command: isCommand, "timeoutMs?": ms, "reject?": bool, "maxBuffer?": int, "graceMs?": ms, "label?": str, "parent?": target }) === null,
   },
   "cron.register": {
     spec: (v) =>
@@ -224,6 +228,7 @@ const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
         "backoffMs?": ms,
         "timeoutMs?": ms,
       }) === null,
+    "start?": bool,
   },
   "cron.run": { id: str },
   "store.set": { ns: str, key: str, value: (v) => isJson(v), "ttl?": ms, "ifRev?": int },
@@ -241,7 +246,7 @@ const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
         "timeoutMs?": ms,
       }) === null,
   },
-  control: { verb: (v) => VERBS.has(v as string), target: (v) => str(v) && TARGET.test(v as string), "reason?": str },
+  control: { verb: (v) => VERBS.has(v as string), target, "reason?": str },
 };
 
 function opProblem(value: unknown): string | null {

@@ -48,7 +48,7 @@ export type PendingEvent = { [T in EventType]: { readonly type: T; readonly data
  * from the package entry: only controllers mutate state.
  */
 export interface StateWriter extends RuntimeState {
-  /** Adds the controller (rev 1, `since` = now) and commits `controller.registered`. A live id is unique; a terminal one may be re-registered (new lifetime: snapshot replaced, rev continues). */
+  /** Adds the controller (rev 1, `since` = now) and commits `controller.registered`. A live id is unique; a terminal one may be re-registered (new lifetime: snapshot replaced, rev continues, observers by id kept). */
   readonly register: <K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) => Snapshot<K>;
   /**
    * Every snapshot change carries at least one event that explains it; a
@@ -198,7 +198,7 @@ export function createState(options: StateOptions = {}): StateWriter {
       if (old && !isTerminal(old.snapshot.status)) throw new Error(`${controller.id} is already registered`);
       if (old) link(old.snapshot.parent, controller.id, false);
       const snapshot = Object.freeze({ ...initial, rev: (old?.snapshot.rev ?? 0) + 1, seq: seq + 1, since: now() }) as Snapshot<K>;
-      const entry: Entry = { controller: controller as unknown as AnyController, snapshot: snapshot as AnySnapshot, observers: new Set() };
+      const entry: Entry = { controller: controller as unknown as AnyController, snapshot: snapshot as AnySnapshot, observers: old?.observers ?? new Set() };
       entries.set(controller.id, entry);
       link(snapshot.parent, controller.id, true);
       write(entry, {}, [{ type: "controller.registered", data: { kind: snapshot.kind, parent: snapshot.parent, label: snapshot.label } }]);
