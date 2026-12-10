@@ -120,6 +120,13 @@ export interface MachineDetail {
   readonly bootMs: number | null;
   /** ms from start to the agent's answer after a snapshot restore; null after a cold boot. */
   readonly restoreMs: number | null;
+  /**
+   * Why the last snapshot candidate was skipped (it failed to load or restore) before the next
+   * candidate or the cold boot took over; null/absent: none was.
+   */
+  readonly restoreFallback?: { readonly candidate: "session" | "golden"; readonly reason: string } | null;
+  /** The last snapshot save that failed (e.g. ENOSPC); the snapshot of that kind is stale. null/absent: none. */
+  readonly saveError?: { readonly kind: "session" | "golden"; readonly reason: string } | null;
   readonly role: "leader" | "follower";
 }
 
