@@ -28,6 +28,11 @@ export class TestStore extends ControllerMachine<"store"> {
     this.update({}, [{ type: "store.written", data: { key, op: "delete", rev: 0 } }]);
   }
 
+  /** Emit a store.opened event without changing the snapshot. */
+  opened(keys: number, bytes: number): void {
+    this.update({}, [{ type: "store.opened", data: { ns: this.inspect().detail.namespace, keys, bytes } }]);
+  }
+
   succeed(): void {
     this.finish("succeeded");
   }

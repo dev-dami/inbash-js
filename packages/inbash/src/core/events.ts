@@ -44,6 +44,7 @@ export interface EventMap {
   "job.recovered": { readonly scheduledFor: number; readonly outcome: "retry" | "failed" };
   "job.settled": { readonly scheduledFor: number; readonly outcome: "succeeded" | "failed"; readonly exitCode: number | null };
 
+  "store.opened": { readonly ns: string; readonly keys: number; readonly bytes: number };
   "store.written": { readonly key: string; readonly op: "set" | "delete" | "expire" | "clear"; readonly rev: number };
 
   "request.sent": { readonly method: string; readonly url: string };
