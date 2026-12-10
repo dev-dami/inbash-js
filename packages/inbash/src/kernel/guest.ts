@@ -46,6 +46,13 @@
  *                                            Every OUT of a process is written before its
  *                                            EXIT, and the driver delivers both channels in
  *                                            arrival order, so OUT always precedes EXIT.
+ *                                            K1-fix: <len> <= MAX_FRAME_BYTES (1 MiB); the
+ *                                            agent splits larger flushes. The host treats a
+ *                                            longer or malformed header as a desync: it drops
+ *                                            it and scans for the next header line. REAP takes
+ *                                            the bulk lock before killing watchers, and the host
+ *                                            resets its bulk parser on `ACK reap` and on
+ *                                            handshake, so a cut frame cannot stall later output.
  *
  * stdout and stderr are separate files in guest tmpfs, so streams never merge
  * (the spike's tty capture merged them). Order *between* the two streams is only
@@ -64,6 +71,10 @@ export const FRAME_PREFIX = "\x1eINB1 ";
 export const AGENT_PROTOCOL = 1;
 /** Max raw bytes per PUT chunk (base64 line stays < PIPE_BUF = 4096). */
 export const CHUNK_BYTES = 2048;
+/** Max payload bytes of one bulk OUT frame; a longer header is treated as a desync. */
+export const MAX_FRAME_BYTES: number = 1024 * 1024;
+/** Max bytes of a bulk header line kept while scanning for a newline. */
+const MAX_HEADER_BYTES = 512;
 
 export interface SpawnRequest {
   /** Host-chosen id, `[a-z0-9]{1,32}`. */
@@ -75,6 +86,8 @@ export interface SpawnRequest {
 export interface GuestExit {
   readonly exitCode: number | null;
   readonly signal: Signal | null;
+  /** Set when the host settled the exit itself (e.g. "reaped": REAP killed it before EXIT arrived). */
+  readonly reason?: string;
 }
 
 export interface SpawnHandle {
@@ -162,6 +175,8 @@ interface Proc {
   readonly resolvePid: (pid: number) => void;
   readonly resolveExit: (exit: GuestExit) => void;
   readonly fail: (e: Error) => void;
+  /** Settle as killed by REAP: exit {exitCode: null, signal: "KILL", reason: "reaped"}. */
+  readonly reap: () => void;
   readonly listeners: Set<OutputListener>;
   /** OUT chunks received before the first listener attached. */
   backlog: [stream: "stdout" | "stderr", bytes: Uint8Array, offset: number][] | null;
@@ -246,6 +261,7 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
         return;
       }
       case "ACK":
+        if (a === "reap") reaped();
         settleAck(a, null);
         return;
       case "ERR": {
@@ -264,6 +280,14 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       default:
         noise++;
     }
+  };
+
+  // REAP killed every process the agent started: settle what never got an EXIT.
+  const reaped = (): void => {
+    resetBulk();
+    const killed = [...procs.values()];
+    procs.clear();
+    for (const p of killed) p.reap();
   };
 
   driver.onSerial((chunk) => {
@@ -285,6 +309,11 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
   // Payload pieces are delivered as they arrive, with their own offsets.
   let head = "";
   let body: { id: string; stream: "stdout" | "stderr"; offset: number; left: number } | null = null;
+  function resetBulk(): void {
+    head = "";
+    body = null;
+  }
+  const isCount = (s: string | undefined): boolean => s !== undefined && /^[0-9]{1,10}$/.test(s);
   const deliver = (id: string, stream: "stdout" | "stderr", bytes: Uint8Array, offset: number): void => {
     const p = procs.get(id);
     if (!p) return;
@@ -306,24 +335,32 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       const nl = bytes.indexOf(10, i);
       const end = nl < 0 ? bytes.length : nl;
       for (let k = i; k < end; k++) head += String.fromCharCode(bytes[k] as number);
+      if (head.length > MAX_HEADER_BYTES) {
+        // Not a header (payload bytes after a desync): keep only a possible header start.
+        const at = head.lastIndexOf(FRAME_PREFIX[0] as string);
+        head = at >= 0 && head.length - at <= MAX_HEADER_BYTES ? head.slice(at) : "";
+      }
       if (nl < 0) return;
       i = nl + 1;
       const line = head;
       head = "";
       const at = line.indexOf(FRAME_PREFIX);
       const [kind, id = "", stream, offset, len] = at < 0 ? [] : line.slice(at + FRAME_PREFIX.length).split(" ");
-      if (kind !== "OUT") {
+      const left = Number(len);
+      if (kind !== "OUT" || (stream !== "1" && stream !== "2") || !isCount(offset) || !isCount(len) || left > MAX_FRAME_BYTES) {
+        // Noise, or a forged/cut header: drop it and resync on the next header line.
         noise++;
         continue;
       }
       frames++;
-      const left = Number(len);
       if (left > 0) body = { id, stream: stream === "2" ? "stderr" : "stdout", offset: Number(offset), left };
     }
   });
 
   const handshake = (via: "cold" | "restored", timeoutMs = 60_000): Promise<Handshake> =>
     new Promise<Handshake>((resolve, reject) => {
+      // A (re)connect starts on a frame boundary: drop any half-parsed bulk frame.
+      resetBulk();
       const timer = setTimeout(() => {
         onReady = null;
         pongs.clear();
@@ -373,6 +410,10 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       fail: (e) => {
         rejectPid(e);
         rejectExit(e);
+      },
+      reap: () => {
+        rejectPid(new Error(`inbash: ${id} reaped before its PID arrived`));
+        resolveExit({ exitCode: null, signal: "KILL", reason: "reaped" });
       },
       listeners: new Set(),
       backlog: [],

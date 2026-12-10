@@ -43,10 +43,19 @@ send() {
   } >&5 6>"$D/bulk.lock"
 }
 
+# Like send, in frames of at most 1 MiB (the host rejects longer frames as a desync).
+sendr() {
+  s=$3
+  while [ "$s" -lt "$4" ]; do
+    e=$((s + 1048576)); [ "$e" -gt "$4" ] && e=$4
+    send "$1" "$2" "$s" "$e"; s=$e
+  done
+}
+
 flush() {
   set -- $(stat -c %s "$d/out" "$d/err" 2>/dev/null)
-  if [ "${1:-0}" -gt "$o1" ]; then send 1 "$d/out" "$o1" "$1"; o1=$1; fi
-  if [ "${2:-0}" -gt "$o2" ]; then send 2 "$d/err" "$o2" "$2"; o2=$2; fi
+  if [ "${1:-0}" -gt "$o1" ]; then sendr 1 "$d/out" "$o1" "$1"; o1=$1; fi
+  if [ "${2:-0}" -gt "$o2" ]; then sendr 2 "$d/err" "$o2" "$2"; o2=$2; fi
 }
 
 # Per-process watcher: start the process in its own session, stream, report exit.
@@ -106,6 +115,13 @@ do_put() {
 }
 
 do_reap() {
+  # Take the bulk lock first so no watcher is killed between an OUT header and
+  # the end of its payload (a cut frame would desync the host's bulk parser).
+  # flock(2) locks the open file description, so the lock taken by the child
+  # `flock` stays held through fd 7 until `exec 7>&-`. The timeout bounds a
+  # guest process squatting on the lock; the host resyncs on `ACK reap` anyway.
+  exec 7>"$D/bulk.lock"
+  timeout 5 flock 7 2>/dev/null
   for x in "$P"/*; do
     [ -d "$x" ] || continue
     # Freeze the watcher, kill its children (its `sleep`), then the watcher itself.
@@ -116,6 +132,7 @@ do_reap() {
   done
   rm -rf "$P"/* "$R"/* "$D"/put/*
   emit ACK reap
+  exec 7>&-
 }
 
 emit READY "$VERSION"
