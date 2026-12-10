@@ -133,6 +133,7 @@ describe("runtime: the machine fails machine-down when its driver dies", () => {
       serialWrite: () => {},
       onSerial: (l) => (serial.add(l), () => serial.delete(l)),
       onBulk: () => () => {},
+      bulkWrite: async () => {},
       saveState: async () => new ArrayBuffer(0),
       onDown: (l) => {
         die = l;

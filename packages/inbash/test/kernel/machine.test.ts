@@ -146,7 +146,8 @@ describe("kernel: exec over inbashd", () => {
       const before = calls;
       const r = await run(m.guest, "head -c 9437184 /dev/zero | tr '\\0' x | inbash store set ns huge");
       expect(r.exitCode).toBe(2);
-      expect(r.stderr).toMatch(/^inbash: value too large \(9437184 > 8388608 bytes\)/);
+      // The request is argv + value: 9437184 value bytes plus the NUL-separated fields.
+      expect(r.stderr).toMatch(/^inbash: request too large \(94372\d\d > 8388608 bytes\)\n$/);
       expect(calls).toBe(before);
       off();
     });

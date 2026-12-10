@@ -36,11 +36,13 @@ async function handle(msg: Exclude<ToWorker, { readonly t: "serial" }>): Promise
     const d = createV86Driver({ wasmUrl: msg.wasmUrl, loadV86: () => import("v86") });
     driver = d;
     d.onSerial((chunk) => scope.postMessage({ t: "serial", chunk }));
-    d.onBulk((bytes) => {
-      // Own the bytes so the buffer can be transferred, not cloned.
-      const copy = bytes.slice();
-      scope.postMessage({ t: "bulk", bytes: copy }, [copy.buffer]);
-    });
+    for (const port of [0, 1]) {
+      d.onBulk((bytes) => {
+        // Own the bytes so the buffer can be transferred, not cloned.
+        const copy = bytes.slice();
+        scope.postMessage({ t: "bulk", port, bytes: copy }, [copy.buffer]);
+      }, port);
+    }
     const image: ResolvedImage = {
       manifest: msg.manifest,
       load: async (artifact: Artifact) => {
@@ -53,8 +55,12 @@ async function handle(msg: Exclude<ToWorker, { readonly t: "serial" }>): Promise
     return undefined;
   }
   if (driver === null) {
-    if (msg.method === "destroy") return undefined;
+    if (msg.t === "call" && msg.method === "destroy") return undefined;
     throw new KernelError("boot-timeout", "kernel not booted");
+  }
+  if (msg.t === "bulk-write") {
+    await driver.bulkWrite(msg.port, msg.bytes);
+    return undefined;
   }
   if (msg.method === "saveState") return driver.saveState();
   if (msg.method === "halt") await driver.halt();

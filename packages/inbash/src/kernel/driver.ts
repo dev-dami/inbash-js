@@ -15,6 +15,8 @@
  *  - K1: v86's UART has no baud throttle, but serial carries only ~136 KiB/s of payload
  *    (guest 8250 driver cost; host per-byte events ~1% of host CPU). virtio-console port 0
  *    (guest /dev/hvc0, `virtio_console.ko`) carries ~1.2 MiB/s with 64 KiB writes: `onBulk`.
+ *  - BR: port 1 (guest /dev/vport0p1, a plain virtio port, not hvc1) carries RPC frames both
+ *    ways: `onBulk(l, 1)` / `bulkWrite(1, ...)`.
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
@@ -58,11 +60,19 @@ export interface KernelDriver {
   /** Bytes from serial0, in order, latin1-decoded chunks. */
   readonly onSerial: (listener: (chunk: string) => void) => Unsubscribe;
   /**
-   * Bytes from the bulk channel (virtio-console port 0, guest /dev/hvc0), in order.
-   * Delivery is ordered with `onSerial` by arrival: bytes the guest wrote to hvc0
-   * before a serial line are delivered before that line.
+   * Bytes the guest wrote to virtio-console port `port` (default 0: guest /dev/hvc0,
+   * process output; 1: /dev/vport0p1, INB2 RPC frames), in order. Delivery of every port is
+   * ordered with `onSerial` by arrival: bytes the guest wrote to hvc0 before a serial
+   * line are delivered before that line.
    */
-  readonly onBulk: (listener: (bytes: Uint8Array) => void) => Unsubscribe;
+  readonly onBulk: (listener: (bytes: Uint8Array) => void, port?: number) => Unsubscribe;
+  /**
+   * Bytes to the guest on virtio-console port `port` (guest /dev/hvc<port>). Resolves when
+   * every byte is in a guest receive buffer. Calls on one port are written in call order,
+   * never interleaved. Back-pressure: the driver only hands the guest as many bytes as it
+   * has posted buffers for, and waits for the guest's queue notify (or polls) for more.
+   */
+  readonly bulkWrite: (port: number, bytes: Uint8Array) => Promise<void>;
   /** v86 `save_state()`: whole machine, RAM and initramfs included (~56 MB @128 MB). */
   readonly saveState: () => Promise<ArrayBuffer>;
   /**
@@ -87,7 +97,12 @@ export { createV86Driver, opaqueImport };
  * Worker). `wasmUrl` (v86's `build/v86.wasm`, served by the app) is required in
  * browsers; relative URLs resolve against the page.
  */
-export function v86Driver(options?: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriverFactory {
+export function v86Driver(options?: {
+  readonly wasmUrl?: string;
+  readonly worker?: boolean;
+  /** In-process driver only: false disables the bulkWrite notify hook (tests; default true). */
+  readonly kickHook?: boolean;
+}): KernelDriverFactory {
   const o = options ?? {};
   return () => ((o.worker ?? !isNode()) ? createWorkerDriver(o) : createV86Driver(o));
 }

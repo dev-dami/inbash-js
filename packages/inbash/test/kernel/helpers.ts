@@ -45,8 +45,8 @@ export interface Machine {
   readonly bootMs: number;
 }
 
-export async function bootMachine(state?: ArrayBuffer): Promise<Machine> {
-  const driver = await v86Driver()();
+export async function bootMachine(state?: ArrayBuffer, driverOptions?: { readonly kickHook?: boolean }): Promise<Machine> {
+  const driver = await v86Driver(driverOptions)();
   const guest = agentGuest(driver, { render: renderTemplate });
   const t0 = performance.now();
   await driver.boot({ image: distImage(), memoryBytes: MEMORY, network: { mode: "gateway" }, ...(state ? { state } : {}) });

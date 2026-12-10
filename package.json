@@ -14,7 +14,8 @@
     "test": "pnpm -r --parallel run test",
     "smoke:consumer": "node scripts/consumer-smoke.mjs",
     "check:graph": "node scripts/check-graph.mjs",
-    "smoke:next": "node scripts/next-smoke.mjs"
+    "smoke:next": "node scripts/next-smoke.mjs",
+    "perf:bridge": "pnpm --filter inbash run perf:bridge"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
