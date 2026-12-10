@@ -84,13 +84,13 @@ export function create(options: BootOptions = {}): Runtime {
     state,
     guest: gate,
     dispatch,
-    rpc: (processId, request) => guestRpc(processId, request),
+    rpc: (processId, request, caller) => guestRpc(processId, request, caller),
     caps: () => lazyProcessCaps(() => machine.capabilities()),
   });
   const store = createStoreRuntime({ state, db, dispatch, source });
   const net = createNet({ state, dispatch, kv: db, policy, onError });
   const cron = createCron({ state, db, exec: exec.exec, tabId, dispatch, onError, net, source });
-  const guestRpc = createGuestRpc({ store, net });
+  const guestRpc = createGuestRpc({ store, net, state, source, rate: options.guestRpcRate });
   table.wire({ exec, store, cron, net });
 
   const lifecycle = createLifecycle({ machine, gate, exec, cron, store, db: lazy, drained: log.drained, onError });
