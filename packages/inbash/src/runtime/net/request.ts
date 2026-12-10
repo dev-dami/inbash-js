@@ -42,9 +42,11 @@ export interface RequestInit {
   readonly dispatched: boolean;
 }
 
-export function toResponse(data: NetResponseData): NetResponse {
+export function toResponse(data: NetResponseData, raw?: Uint8Array): NetResponse {
+  const bytes = raw ?? new TextEncoder().encode(data.body);
   return Object.freeze({
     ...data,
+    bytes: (): Uint8Array => bytes.slice(),
     ok: data.status >= 200 && data.status < 300,
     json: <T = unknown>(): T => JSON.parse(data.body) as T,
     text: (): string => data.body,
@@ -110,13 +112,13 @@ export class RequestController extends ControllerMachine<"request"> implements R
     this.update({ detail: { ...this.inspect().detail, ...detail } }, events);
   }
 
-  succeed(data: NetResponseData, detail: Partial<RequestDetail>): void {
+  succeed(data: NetResponseData, detail: Partial<RequestDetail>, raw?: Uint8Array): void {
     if (this.closed) return;
     const deliver = (): void => {
       if (this.closed) return;
       const final = { ...this.inspect().detail, phase: "done" as const, httpStatus: data.status, cache: data.cache, ...detail };
       this.finish("succeeded", null, { detail: final }, [{ type: "request.response", data: { httpStatus: data.status, cache: data.cache, bytes: final.bytes } }]);
-      this.#resolve(toResponse(data));
+      this.#resolve(toResponse(data, raw));
     };
     if (this.#held) this.#deferred = deliver;
     else deliver();

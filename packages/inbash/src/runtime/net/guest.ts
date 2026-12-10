@@ -9,6 +9,7 @@
  */
 import type { RequestSpec } from "../../core/ops.ts";
 import { NetError } from "../network.ts";
+import { toBase64 } from "./cache.ts";
 import type { Net } from "./gateway.ts";
 
 export type GuestFetchFrame =
@@ -17,7 +18,7 @@ export type GuestFetchFrame =
       readonly ok: true;
       readonly status: number;
       readonly headers: readonly (readonly [string, string])[];
-      /** Base64 of the UTF-8 body. */
+      /** Base64 of the raw body bytes. */
       readonly body: string;
       readonly cache: string;
     }
@@ -85,15 +86,9 @@ export async function handleGuestFetch(
     const text = typeof stdin === "string" ? stdin : new TextDecoder().decode(stdin);
     const spec = parseGuestFetch(argv, text);
     const res = await net.submit(spec, `guest:${processId}`);
-    return { v: 1, ok: true, status: res.status, headers: res.headers, body: toBase64(new TextEncoder().encode(res.body)), cache: res.cache };
+    return { v: 1, ok: true, status: res.status, headers: res.headers, body: toBase64(res.bytes()), cache: res.cache };
   } catch (error) {
     const code = error instanceof NetError || error instanceof GuestUsageError ? error.code : "error";
     return { v: 1, ok: false, code, message: error instanceof Error ? error.message : String(error) };
   }
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
 }

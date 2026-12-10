@@ -49,13 +49,15 @@ export interface TestServer {
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 export { sleep };
 
-/** Routes: /hello, /slow (200 ms), /hang (never answers), /stream (30 x 1 KiB every 15 ms), /counter (v1, v2...), /echo. */
+/** Routes: /hello, /slow (200 ms), /hang (never answers), /stream (30 x 1 KiB every 15 ms), /counter (v1, v2...), /echo,
+ *  /redirect?to=<url>&status=302, /loop (redirects to itself), /binary (bytes 0..255). */
 export async function startServer(): Promise<TestServer> {
   const counts = new Map<string, number>();
   const seen: Seen[] = [];
   const closed: string[] = [];
   const server: Server = createServer((req, res) => {
     const path = (req.url ?? "/").split("?")[0]!;
+    const query = new URL(req.url ?? "/", "http://x").searchParams;
     counts.set(path, (counts.get(path) ?? 0) + 1);
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
@@ -90,6 +92,15 @@ export async function startServer(): Promise<TestServer> {
         case "/counter":
           res.writeHead(200, { "content-type": "text/plain" }).end(`v${counts.get(path)}`);
           return;
+        case "/redirect":
+          res.writeHead(Number(query.get("status") ?? 302), { location: query.get("to") ?? "/hello" }).end();
+          return;
+        case "/loop":
+          res.writeHead(302, { location: "/loop" }).end();
+          return;
+        case "/binary":
+          res.writeHead(200, { "content-type": "application/octet-stream" }).end(Buffer.from(Array.from({ length: 256 }, (_, i) => i)));
+          return;
         case "/echo":
           res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ method: req.method, headers: req.headers, body }));
           return;
@@ -121,14 +132,14 @@ export interface Rig {
   readonly clock: { now: number };
 }
 
-export async function rig(policy: NetPolicy): Promise<Rig> {
+export async function rig(policy: NetPolicy, opts: { readonly fetch?: typeof globalThis.fetch } = {}): Promise<Rig> {
   const clock = { now: 1_000_000 };
   const now = (): number => clock.now;
   const state = createState({ now });
   new TestMachine(state);
   const db = await createMemoryDb({ now });
   let dispatch: Dispatch | null = null;
-  const net = createNet({ state, dispatch: (env) => dispatch!(env), kv: db, now, policy });
+  const net = createNet({ state, dispatch: (env) => dispatch!(env), kv: db, now, policy, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   const none = (): null => null;
   const handlers: OpHandlers = {
     exec: none,

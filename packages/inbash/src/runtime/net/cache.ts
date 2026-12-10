@@ -18,6 +18,8 @@ export interface CachedResponse {
   readonly status: number;
   readonly headers: readonly (readonly [string, string])[];
   readonly body: string;
+  /** Raw body bytes. */
+  readonly bytes: Uint8Array;
   readonly storedAt: number;
 }
 
@@ -35,10 +37,23 @@ export function hash(text: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
-/** `host:` and `guest:` keys never share entries, so a host response fetched with credentials never reaches the guest. */
+/**
+ * `host:` and `guest:` keys never share entries, so a host response fetched
+ * with credentials never reaches the guest. Without an explicit key, the key
+ * includes a hash of the (post-strip) request headers, so requests differing
+ * only in Authorization never share an entry. Explicit keys are namespaced by
+ * the URL origin. `spec` must be the gateway's resolved spec (absolute url, stripped headers).
+ */
 export function cacheKey(spec: RequestSpec, origin: "host" | "guest"): string {
-  const base = spec.cache?.key ?? `${spec.method ?? "GET"} ${spec.url} ${hash(spec.body ?? "")}`;
-  return `${origin}:${base}`;
+  if (spec.cache?.key !== undefined) {
+    let urlOrigin = spec.url;
+    try {
+      urlOrigin = new URL(spec.url).origin;
+    } catch {}
+    return `${origin}:key:${urlOrigin}:${spec.cache.key}`;
+  }
+  const headers = (spec.headers ?? []).map(([k, v]) => [k.toLowerCase(), v]);
+  return `${origin}:${spec.method ?? "GET"} ${spec.url} ${hash(spec.body ?? "")} ${hash(JSON.stringify(headers))}`;
 }
 
 export async function cacheGet(kv: NetKv, key: string, ttlSeconds: number, now: number): Promise<CacheLookup> {
@@ -49,15 +64,34 @@ export async function cacheGet(kv: NetKv, key: string, ttlSeconds: number, now: 
 }
 
 export async function cachePut(kv: NetKv, key: string, entry: CachedResponse, ttlSeconds: number, swrSeconds: number): Promise<void> {
-  const value: Json = { url: entry.url, status: entry.status, headers: entry.headers.map(([k, v]) => [k, v]), body: entry.body, storedAt: entry.storedAt };
+  const value: Json = { url: entry.url, status: entry.status, headers: entry.headers.map(([k, v]) => [k, v]), body64: toBase64(entry.bytes), storedAt: entry.storedAt };
   await kv.kvSet(NET_NAMESPACE, key, value, { ttl: ttlSeconds + swrSeconds });
 }
 
 function asCached(value: Json): CachedResponse | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const v = value as { readonly [key: string]: Json };
-  const { url, status, headers, body, storedAt } = v;
-  if (typeof url !== "string" || typeof status !== "number" || typeof body !== "string" || typeof storedAt !== "number" || !Array.isArray(headers)) return null;
+  const { url, status, headers, body64, storedAt } = v;
+  if (typeof url !== "string" || typeof status !== "number" || typeof body64 !== "string" || typeof storedAt !== "number" || !Array.isArray(headers)) return null;
   const pairs = (headers as readonly Json[]).filter((h): h is readonly [string, string] => Array.isArray(h) && typeof h[0] === "string" && typeof h[1] === "string");
-  return { url, status, headers: pairs, body, storedAt };
+  let bytes: Uint8Array;
+  try {
+    bytes = fromBase64(body64);
+  } catch {
+    return null;
+  }
+  return { url, status, headers: pairs, body: new TextDecoder().decode(bytes), bytes, storedAt };
+}
+
+export function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+function fromBase64(text: string): Uint8Array {
+  const binary = atob(text);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
 }

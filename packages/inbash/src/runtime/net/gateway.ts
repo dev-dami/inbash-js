@@ -7,7 +7,8 @@
  *                    -> queued (held requests wait here, nothing sent)
  *                    -> cache lookup in `__net` (hit | stale + background refresh)
  *                    -> dedup: join an identical in-flight GET (coalesced)
- *                    -> Flight: fetch, pull the body, write the cache, deliver.
+ *                    -> Flight: fetch (manual redirects, each hop re-checked),
+ *                       pull the body (capped at maxBytes), write the cache, deliver.
  *
  * A Flight is one upstream fetch shared by its waiters (RequestControllers).
  * It stops pulling the body while every waiter is held and aborts the fetch
@@ -25,6 +26,7 @@ import type { NetController, NetPolicy, NetResponseData, Request } from "../netw
 import { cacheGet, cacheKey, cachePut, hash } from "./cache.ts";
 import type { NetKv } from "./cache.ts";
 import { DEFAULT_POLICY, DEFAULT_STRIP, checkPolicy, pageOrigin, stripHeaders } from "./policy.ts";
+import type { PolicyVerdict } from "./policy.ts";
 import { RequestController } from "./request.ts";
 import type { RequestHooks } from "./request.ts";
 
@@ -54,6 +56,21 @@ export interface Net extends NetController {
 
 /** Body progress commits at most this often (and always when a hold begins and at the end). */
 const PROGRESS_MS = 50;
+/** Redirect hops followed before failing. */
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A policy denial found inside a flight (a redirect hop): carries the rule for `blockedBy`. */
+class BlockedError extends NetError {
+  readonly rule: string;
+  readonly url: string;
+  constructor(url: string, rule: string) {
+    super("blocked", `${url} blocked by ${rule}`);
+    this.rule = rule;
+    this.url = url;
+  }
+}
 
 interface CacheWrite {
   readonly key: string;
@@ -106,11 +123,13 @@ export function createNet(options: NetOptions): Net {
       ]);
       return req.id;
     }
-    const strip = policy.stripFromGuest ?? DEFAULT_STRIP;
-    const headers = req.origin === "guest" ? stripHeaders(op.spec.headers ?? [], strip) : (op.spec.headers ?? []);
+    const headers = req.origin === "guest" ? stripHeaders(op.spec.headers ?? [], guestStrip()) : (op.spec.headers ?? []);
     void pipeline(req, { ...op.spec, url: verdict.url.href, headers }, refreshing.delete(env.id));
     return req.id;
   };
+
+  /** Defaults always apply; the policy list only adds to them. */
+  const guestStrip = (): readonly string[] => [...DEFAULT_STRIP, ...(policy.stripFromGuest ?? [])];
 
   const pipeline = async (req: RequestController, spec: RequestSpec, refresh: boolean): Promise<void> => {
     try {
@@ -127,7 +146,7 @@ export function createNet(options: NetOptions): Net {
         if (found.state === "fresh" || (found.state === "stale" && write.swr > 0)) {
           const { entry } = found;
           const cache = found.state === "fresh" ? "hit" : "stale";
-          req.succeed({ url: entry.url, status: entry.status, headers: entry.headers, body: entry.body, cache }, { bytes: byteLength(entry.body) });
+          req.succeed({ url: entry.url, status: entry.status, headers: entry.headers, body: entry.body, cache }, { bytes: entry.bytes.byteLength }, entry.bytes);
           if (cache === "stale") backgroundRefresh(req);
           return;
         }
@@ -136,16 +155,14 @@ export function createNet(options: NetOptions): Net {
       const dedup = spec.dedup ?? (method === "GET" || method === "HEAD");
       const key = `${req.origin}|${method} ${spec.url} ${hash(spec.body ?? "")} ${hash(JSON.stringify(spec.headers ?? []))}`;
       const existing = dedup ? flights.get(key) : undefined;
-      if (existing && !refresh) {
+      if (existing && !refresh && existing.joinable) {
         existing.join(req, "coalesced");
         return;
       }
-      const flight = new Flight(spec, write);
+      const flight = new Flight(spec, write, req.origin, dedup ? key : null);
       if (dedup) flights.set(key, flight);
       flight.join(req, outcome);
-      await flight.run().finally(() => {
-        if (flights.get(key) === flight) flights.delete(key);
-      });
+      await flight.run();
     } catch (error) {
       req.fail(error instanceof NetError ? error : new NetError("network", String(error)));
     }
@@ -161,6 +178,8 @@ export function createNet(options: NetOptions): Net {
   class Flight {
     readonly spec: RequestSpec;
     readonly write: CacheWrite | null;
+    readonly origin: "host" | "guest";
+    readonly key: string | null;
     readonly abort = new AbortController();
     readonly waiters = new Map<RequestController, "miss" | "bypass" | "coalesced">();
     #wakeups: (() => void)[] = [];
@@ -170,10 +189,41 @@ export function createNet(options: NetOptions): Net {
     #lastReport = 0;
     #done = false;
     #sent = false;
+    /** Timeout budget left (ms), counted only while the flight is not held. */
+    #remaining: number | undefined;
+    #timer: ReturnType<typeof setTimeout> | null = null;
+    #armedAt = 0;
+    #timing = false;
 
-    constructor(spec: RequestSpec, write: CacheWrite | null) {
+    constructor(spec: RequestSpec, write: CacheWrite | null, origin: "host" | "guest", key: string | null) {
       this.spec = spec;
       this.write = write;
+      this.origin = origin;
+      this.key = key;
+      this.#remaining = spec.timeoutMs;
+    }
+
+    /** Still taking joiners: not finished and not aborted. */
+    get joinable(): boolean {
+      return !this.#done && !this.abort.signal.aborted;
+    }
+
+    /** Drop from the dedup map now, so the next identical request starts a fresh flight. */
+    #forget(): void {
+      if (this.key !== null && flights.get(this.key) === this) flights.delete(this.key);
+    }
+
+    #arm(): void {
+      if (!this.#timing || this.#remaining === undefined || this.#timer !== null || this.abort.signal.aborted) return;
+      this.#armedAt = performance.now();
+      this.#timer = setTimeout(() => this.abort.abort(new NetError("timeout", `${this.spec.url} timed out after ${this.spec.timeoutMs} ms`)), this.#remaining);
+    }
+
+    #disarm(): void {
+      if (this.#timer === null) return;
+      clearTimeout(this.#timer);
+      this.#timer = null;
+      this.#remaining = Math.max(0, this.#remaining! - (performance.now() - this.#armedAt));
     }
 
     join(req: RequestController, cache: "miss" | "bypass" | "coalesced"): void {
@@ -186,7 +236,10 @@ export function createNet(options: NetOptions): Net {
 
     leave(req: RequestController): void {
       this.waiters.delete(req);
-      if (this.waiters.size === 0 && !this.#done) this.abort.abort(new NetError("aborted", "every waiter cancelled"));
+      if (this.waiters.size === 0 && !this.#done) {
+        this.#forget();
+        this.abort.abort(new NetError("aborted", "every waiter cancelled"));
+      }
       this.wake();
     }
 
@@ -203,10 +256,14 @@ export function createNet(options: NetOptions): Net {
     }
 
     async #gate(): Promise<void> {
+      if (!this.#allHeld()) return;
+      // The timeout clock stops while every waiter is held.
+      this.#disarm();
       while (this.#allHeld() && !this.abort.signal.aborted) {
         this.#progress(true);
         await new Promise<void>((resolve) => this.#wakeups.push(resolve));
       }
+      this.#arm();
     }
 
     #each(fn: (req: RequestController, cache: "miss" | "bypass" | "coalesced") => void): void {
@@ -226,25 +283,27 @@ export function createNet(options: NetOptions): Net {
 
     async run(): Promise<void> {
       const { spec } = this;
-      const timer = spec.timeoutMs === undefined ? null : setTimeout(() => this.abort.abort(new NetError("timeout", `${spec.url} timed out after ${spec.timeoutMs} ms`)), spec.timeoutMs);
       let release: (() => void) | null = null;
       try {
         await this.#gate();
         release = await slots.acquire(this.abort.signal);
         await this.#gate();
         this.abort.signal.throwIfAborted();
-        const method = spec.method ?? "GET";
+        // The timeout clock starts here: after the hold gate and the concurrency slot.
+        this.#timing = true;
+        this.#arm();
         this.#sent = true;
-        this.#each((req, cache) => req.patch({ cache }, [{ type: "request.sent", data: { method, url: spec.url } }]));
-        let res: Response;
-        try {
-          const init: RequestInit = { method, headers: spec.headers?.map(([k, v]): [string, string] => [k, v]) ?? [], signal: this.abort.signal };
-          if (spec.body !== undefined) init.body = spec.body;
-          res = await doFetch(spec.url, init);
-        } catch (error) {
-          throw this.abort.signal.aborted ? this.abort.signal.reason : fetchError(error, spec.url, self);
-        }
+        this.#each((req, cache) => req.patch({ cache }, [{ type: "request.sent", data: { method: spec.method ?? "GET", url: spec.url } }]));
+        const { res, url } = await this.#follow();
         const headers = [...res.headers].map(([k, v]) => [k, v] as const);
+        const max = policy.maxBytes ?? DEFAULT_MAX_BYTES;
+        const tooLarge = (): NetError => new NetError("too-large", `${url} body exceeds policy.maxBytes (${max} bytes)`);
+        const declared = Number(res.headers.get("content-length") ?? NaN);
+        if (declared > max) {
+          this.abort.abort(tooLarge());
+          void res.body?.cancel().catch(() => {});
+          throw this.abort.signal.reason;
+        }
         this.#detail = { phase: "headers", httpStatus: res.status, bytes: 0 };
         this.#each((req, cache) => req.patch({ phase: "headers", httpStatus: res.status }, [{ type: "request.response", data: { httpStatus: res.status, cache, bytes: 0 } }]));
         const chunks: Uint8Array[] = [];
@@ -258,32 +317,92 @@ export function createNet(options: NetOptions): Net {
               this.abort.signal.throwIfAborted();
               const { done, value } = await reader.read();
               if (done) break;
+              if (this.#bytes + value.byteLength > max) this.abort.abort(tooLarge());
+              this.abort.signal.throwIfAborted();
               chunks.push(value);
               this.#bytes += value.byteLength;
               this.#progress(false);
             }
           } catch (error) {
             void reader.cancel().catch(() => {});
-            throw this.abort.signal.aborted ? this.abort.signal.reason : fetchError(error, spec.url, self);
+            throw this.abort.signal.aborted ? this.abort.signal.reason : fetchError(error, url, self);
           }
         }
         this.#done = true;
-        const body = new TextDecoder().decode(concat(chunks, this.#bytes));
+        this.#forget();
+        this.#disarm();
+        const bytes = concat(chunks, this.#bytes);
+        const body = new TextDecoder().decode(bytes);
         if (this.write && res.ok) {
-          const entry = { url: spec.url, status: res.status, headers, body, storedAt: now() };
+          const entry = { url, status: res.status, headers, body, bytes, storedAt: now() };
           await cachePut(options.kv!, this.write.key, entry, this.write.ttl, this.write.swr).catch(onError);
         }
         this.#each((req, cache) => {
-          const data: NetResponseData = { url: spec.url, status: res.status, headers, body, cache };
-          req.succeed(data, { bytes: this.#bytes });
+          const data: NetResponseData = { url, status: res.status, headers, body, cache };
+          req.succeed(data, { bytes: this.#bytes }, bytes);
         });
       } catch (error) {
         this.#done = true;
+        this.#forget();
         const err = error instanceof NetError ? error : new NetError("network", String(error));
-        this.#each((req) => req.fail(err));
+        if (err instanceof BlockedError) {
+          this.#each((req) => req.fail(err, { blockedBy: err.rule }, [{ type: "request.blocked", data: { url: err.url, rule: err.rule } }]));
+        } else {
+          this.#each((req) => req.fail(err));
+        }
       } finally {
-        if (timer !== null) clearTimeout(timer);
+        this.#timing = false;
+        this.#disarm();
         release?.();
+      }
+    }
+
+    /**
+     * Fetch with `redirect: "manual"` and follow up to MAX_REDIRECTS hops by
+     * hand, re-running the policy check and header stripping on every hop.
+     */
+    async #follow(): Promise<{ res: Response; url: string }> {
+      const { spec } = this;
+      let url = spec.url;
+      let method: string = spec.method ?? "GET";
+      let body = spec.body;
+      let headers = spec.headers ?? [];
+      const credentials: RequestCredentials = this.origin === "guest" ? "omit" : (policy.credentials ?? "omit");
+      for (let hop = 0; ; hop++) {
+        let res: Response;
+        try {
+          const init: RequestInit = { method, headers: headers.map(([k, v]): [string, string] => [k, v]), signal: this.abort.signal, redirect: "manual", credentials };
+          if (body !== undefined) init.body = body;
+          res = await doFetch(url, init);
+        } catch (error) {
+          throw this.abort.signal.aborted ? this.abort.signal.reason : fetchError(error, url, self);
+        }
+        if (res.type === "opaqueredirect") {
+          throw new NetError(
+            "blocked",
+            `${url} redirected, and the browser hides the redirect target from page JavaScript (opaqueredirect), so the gateway cannot check it against the policy. Failing closed: request the final URL directly.`,
+          );
+        }
+        const location = REDIRECT_STATUS.has(res.status) ? res.headers.get("location") : null;
+        if (location === null) return { res, url };
+        void res.body?.cancel().catch(() => {});
+        if (hop >= MAX_REDIRECTS) throw new NetError("network", `${spec.url}: more than ${MAX_REDIRECTS} redirects`);
+        let verdict: PolicyVerdict;
+        try {
+          verdict = checkPolicy(policy, new URL(location, url).href, this.origin, self);
+        } catch {
+          verdict = { ok: false, rule: `invalid-url: ${location}` };
+        }
+        if (!verdict.ok) throw new BlockedError(url, `redirect ${url} -> ${location}: ${verdict.rule}`);
+        const next = verdict.url;
+        if (this.origin === "guest") headers = stripHeaders(headers, guestStrip());
+        if (next.origin !== new URL(url).origin) headers = stripHeaders(headers, DEFAULT_STRIP);
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+          if (method !== "HEAD") method = "GET";
+          body = undefined;
+          headers = stripHeaders(headers, ["content-*"]);
+        }
+        url = next.href;
       }
     }
   }
@@ -353,10 +472,6 @@ function concat(chunks: readonly Uint8Array[], total: number): Uint8Array {
     at += chunk.byteLength;
   }
   return out;
-}
-
-function byteLength(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
 }
 
 function macrotask(): Promise<void> {
