@@ -6,7 +6,8 @@ import { loadSqlite } from "../../src/runtime/db/sqlite.ts";
 import { createTestGuest } from "../../src/testing/index.ts";
 import type { TestGuest } from "../../src/testing/index.ts";
 import { createTab } from "./helpers.ts";
-import type { Tab } from "./helpers.ts";
+import type { Tab, TabOptions } from "./helpers.ts";
+import type { ExecController } from "../../src/runtime/process.ts";
 
 const MIN = 60_000;
 const at = (iso: string): number => Date.parse(iso);
@@ -39,16 +40,16 @@ function guest(): TestGuest {
   return g;
 }
 
-async function tab(id: string): Promise<Tab> {
-  const t = createTab(db, id, guest());
+async function tab(id: string, options?: TabOptions): Promise<Tab> {
+  const t = createTab(db, id, guest(), options);
   tabs.push(t);
   await t.cron.open();
   return t;
 }
 
-/** "Reload": the tab's scheduler stops; its rows stay as they were. */
+/** "Reload": the tab is gone; its rows stay as they were. */
 function reload(t: Tab): void {
-  t.cron.close();
+  t.kill();
   tabs.splice(tabs.indexOf(t), 1);
 }
 
@@ -236,5 +237,112 @@ describe("runtime.cron", () => {
     expect(proc.parent).toBe("job:flight-search");
     expect(t.events("job.fired").map((e) => (e.data as { reason: string }).reason)).toEqual(["manual"]);
     expect(t.events("op.dispatched").map((e) => (e.data as { envelope: { op: { op: string } } }).envelope.op.op)).toContain("cron.run");
+  });
+
+  describe("checker fixes", () => {
+    it("a run that finishes after the scheduler closed is settled; the next leader does not re-run it", async () => {
+      const a = await tab("a");
+      await a.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH, timeoutMs: MIN });
+      await advance(4 * MIN); // 00:05 fires; the run takes 100 ms
+      const slot = at("2026-01-01T00:05:00Z");
+      expect(fired(a)).toEqual([slot]);
+      a.cron.close(); // leadership lost mid-run; the process keeps going
+      await advance(1_000);
+      expect((await db.runHistory("flight-search", 5)).map((r) => [r.scheduled_for, r.attempt, r.status])).toEqual([[slot, 0, "succeeded"]]);
+      await advance(2 * MIN); // well past the lease
+      const b = await tab("b");
+      await advance(1_000);
+      expect(b.events("job.recovered")).toEqual([]);
+      expect(fired(b).filter((s) => s === slot)).toEqual([]);
+    });
+
+    it("a claim won as the scheduler closes is settled interrupted, not left running", async () => {
+      let t!: Tab;
+      t = await tab("a", {
+        db: (inner) => ({
+          ...inner,
+          runClaim: async (claim) => {
+            const won = await inner.runClaim(claim);
+            t.cron.close();
+            return won;
+          },
+        }),
+      });
+      await t.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH });
+      await advance(4 * MIN);
+      expect(fired(t)).toEqual([]);
+      expect((await db.runHistory("flight-search", 5)).map((r) => r.status)).toEqual(["interrupted"]);
+    });
+
+    it("a forward clock jump past the lease never interrupts this tab's live run", async () => {
+      const t = await tab("a");
+      await t.cron.controller.register({ id: "crawl", schedule: "*/5 * * * *", command: HANG, timeoutMs: MIN });
+      await advance(4 * MIN);
+      const slot = at("2026-01-01T00:05:00Z");
+      expect(fired(t)).toEqual([slot]);
+      vi.setSystemTime(Date.now() + 3 * MIN); // wall clock jumps; the run's timeout timer has not fired
+      t.cron.wake();
+      await advance(0);
+      expect(t.events("job.recovered")).toEqual([]);
+      expect((await db.runHistory("crawl", 5)).filter((r) => r.scheduled_for === slot).map((r) => [r.attempt, r.status])).toEqual([[0, "running"]]);
+      expect(t.events("job.fired").filter((e) => (e.data as { scheduledFor: number }).scheduledFor === slot)).toHaveLength(1);
+    });
+
+    it("an exec that throws synchronously settles the claim failed, emits job.settled and retries", async () => {
+      let calls = 0;
+      const t = await tab("a", {
+        exec: (base) =>
+          Object.assign(
+            ((...args: Parameters<ExecController>) => {
+              if (++calls === 1) throw new Error("spawn failed");
+              return base(...args);
+            }) as unknown as ExecController,
+            { get: base.get, list: base.list, observe: base.observe },
+          ),
+      });
+      await t.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH, maxRetries: 1, backoffMs: 1_000 });
+      await advance(4 * MIN);
+      const slot = at("2026-01-01T00:05:00Z");
+      expect(t.events("job.settled").map((e) => e.data)).toEqual([{ scheduledFor: slot, outcome: "failed", exitCode: null }]);
+      expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status])).toEqual([[0, "failed"]]);
+      await advance(1_500);
+      expect(t.events("job.fired").map((e) => e.data)).toEqual([expect.objectContaining({ scheduledFor: slot, attempt: 1, reason: "retry" })]);
+      expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status])).toEqual([
+        [1, "succeeded"],
+        [0, "failed"],
+      ]);
+    });
+
+    describe("timer ticks after sleep follow catchUp", () => {
+      const cases = [
+        { policy: false, runs: 0 },
+        { policy: true, runs: 1 },
+        { policy: { max: 3 }, runs: 3 },
+      ] as const;
+      for (const { policy, runs } of cases) {
+        it(`catchUp ${JSON.stringify(policy)} -> ${runs} run(s) after a 1 h sleep`, async () => {
+          const t = await tab("a");
+          await t.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH, catchUp: policy });
+          vi.setSystemTime(at("2026-01-01T01:02:00Z")); // machine slept: timers did not run
+          t.cron.wake();
+          await advance(10_000);
+          const missed = t.events("job.missed").map((e) => e.data);
+          expect(missed).toEqual([{ count: 12, firstAt: at("2026-01-01T00:05:00Z"), lastAt: at("2026-01-01T01:00:00Z"), ran: runs }]);
+          expect(fired(t)).toHaveLength(runs);
+          expect(t.events("job.fired").every((e) => (e.data as { reason: string }).reason === "catch-up")).toBe(true);
+          expect(t.cron.controller.get("flight-search")!.inspect().detail.missed).toBe(12 - runs);
+        });
+      }
+
+      it("an on-time tick still fires with catchUp false", async () => {
+        const t = await tab("a");
+        await t.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH, catchUp: false });
+        vi.setSystemTime(at("2026-01-01T00:05:20Z")); // 20 s late: throttled, not asleep
+        t.cron.wake();
+        await advance(0);
+        expect(t.events("job.fired").map((e) => e.data)).toEqual([expect.objectContaining({ scheduledFor: at("2026-01-01T00:05:00Z"), reason: "schedule" })]);
+        expect(t.events("job.missed")).toEqual([]);
+      });
+    });
   });
 });

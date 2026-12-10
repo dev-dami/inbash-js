@@ -60,6 +60,8 @@ const DEFAULTS = { catchUp: false as CatchUp, maxRetries: 2, backoffMs: 30_000, 
 /** Skipped fires recorded as `runs` rows per resume; the count in detail stays exact. */
 const SKIPPED_ROWS = 50;
 const MAX_DELAY = 2 ** 31 - 1;
+/** A timer tick is "on time" when the latest due slot is at most this late (or one period, if shorter). */
+const LATE_MS = 60_000;
 
 interface Fire {
   readonly scheduledFor: number;
@@ -116,6 +118,8 @@ class JobMachine extends ControllerMachine<"job"> {
   readonly #retryTimers = new Set<ReturnType<typeof setTimeout>>();
   #busy = false;
   #activeRun: ControllerId<"process"> | null = null;
+  /** The run row this job's live process holds, so recovery never interrupts it. */
+  #activeKey: { readonly scheduled_for: number; readonly attempt: number } | null = null;
   #missed = 0;
   #skipped = 0;
 
@@ -219,34 +223,42 @@ class JobMachine extends ControllerMachine<"job"> {
     this.#drop();
   }
 
-  /** Count and enqueue missed fires per catchUp (reopen step 2). */
-  async catchUp(now: number): Promise<void> {
+  /** Reopen step 2: count missed fires and enqueue them per catchUp (`false` runs none). */
+  catchUp(now: number): Promise<void> {
+    return this.#due(now, false);
+  }
+
+  /**
+   * A timer tick. The latest due slot is a normal "schedule" fire when it is on time
+   * (at most min(LATE_MS, one period) late). A tick after sleep, throttling or a stalled
+   * timer is late, and then the same catchUp policy as reopen decides: `false` skips every
+   * missed slot including the latest, `true` runs the latest, `{max}` runs the last max.
+   */
+  tick(now: number): Promise<void> {
+    return this.#due(now, true);
+  }
+
+  async #due(now: number, timer: boolean): Promise<void> {
     const from = this.row.next_run;
     if (!this.active || from === null || from > now) return;
     const policy = JSON.parse(this.row.catch_up) as CatchUp;
-    const keep = catchUpCount(policy, Number.MAX_SAFE_INTEGER);
-    const { count, first, last } = firesIn(this.schedule, from, now, Math.max(1, keep));
+    const keep = Math.max(1, catchUpCount(policy, Number.MAX_SAFE_INTEGER));
+    const { count, first, last } = firesIn(this.schedule, from, now, keep);
     await this.persist({ next_run: this.schedule.next(now) });
-    if (count === 0) return;
-    const ran = catchUpCount(policy, count);
-    const runs = ran === 0 ? [] : last.slice(last.length - ran);
-    this.#missed += count - ran;
-    this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[last.length - 1]!, ran } }], "missed");
-    for (const at of runs) this.enqueue({ scheduledFor: at, attempt: 0, reason: "catch-up" });
+    if (count === 0 || first === null) return;
+    const latest = last[last.length - 1]!;
+    const after = this.schedule.next(latest);
+    const onTime = timer && now - latest <= Math.min(LATE_MS, after === null ? LATE_MS : after - latest);
+    const ran = Math.max(catchUpCount(policy, count), onTime ? 1 : 0);
+    const runs = ran === 0 ? [] : last.slice(Math.max(0, last.length - ran));
+    this.#missed += count - runs.length;
+    if (!onTime || count > 1) this.sync([{ type: "job.missed", data: { count, firstAt: first, lastAt: latest, ran: runs.length } }], "missed");
+    for (const at of runs) this.enqueue({ scheduledFor: at, attempt: 0, reason: onTime && at === latest ? "schedule" : "catch-up" });
   }
 
-  /** A timer tick: run the latest due slot as a normal (possibly late) fire. */
-  async tick(now: number): Promise<void> {
-    const from = this.row.next_run;
-    if (!this.active || from === null || from > now) return;
-    const { count, first, last } = firesIn(this.schedule, from, now, 1);
-    await this.persist({ next_run: this.schedule.next(now) });
-    if (count === 0) return;
-    if (count > 1) {
-      this.#missed += count - 1;
-      this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[0]!, ran: 1 } }], "missed");
-    }
-    this.enqueue({ scheduledFor: last[0]!, attempt: 0, reason: "schedule" });
+  /** True when `run` is the row this job's live process holds. */
+  owns(run: RunRow): boolean {
+    return this.#activeKey !== null && this.#activeKey.scheduled_for === run.scheduled_for && this.#activeKey.attempt === run.attempt;
   }
 
   /** Recovery (reopen step 1) for one expired run of this job. */
@@ -279,22 +291,38 @@ class JobMachine extends ControllerMachine<"job"> {
     const { db, tabId, exec } = this.#cron.deps;
     const now = this.#cron.now();
     const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    let claimed = false;
     let proc: Process;
     try {
       // The PK (job_id, scheduled_for, attempt) makes this idempotent across tabs and reloads.
-      const claimed = await db.runClaim({ ...key, lease_tab: tabId, lease_until: now + this.row.timeout_ms + (this.#cron.deps.leaseMarginMs ?? 30_000) });
-      if (!claimed || this.#cron.closed()) {
+      claimed = await db.runClaim({ ...key, lease_tab: tabId, lease_until: now + this.row.timeout_ms + (this.#cron.deps.leaseMarginMs ?? 30_000) });
+      if (!claimed) {
         this.#busy = false;
         fire.started?.reject(new ControllerError("invalid-transition", this.id, `run ${fire.scheduledFor}#${fire.attempt} of ${this.id} was already claimed`));
         return this.#pump();
       }
+      if (this.#cron.closed()) {
+        // Leadership went while claiming: never leave a running row nobody will run.
+        this.#busy = false;
+        fire.started?.reject(new ControllerError("cancelled", this.id, `scheduler closed before run ${fire.scheduledFor}#${fire.attempt} of ${this.id} started`));
+        await db.runSettle(key, { status: "interrupted" });
+        return;
+      }
       proc = exec(JSON.parse(this.row.command) as Command, { parent: this.id, timeoutMs: this.row.timeout_ms, reject: false, label: `job ${this.row.id}` });
     } catch (error) {
-      this.#busy = false;
       fire.started?.reject(error);
-      return this.#pump();
+      try {
+        // exec threw after the claim: the run failed before it started.
+        if (claimed && !this.#cron.closed()) await this.#finish(fire, key, false, null);
+        else if (claimed) await db.runSettle(key, { status: "failed" });
+      } finally {
+        this.#busy = false;
+        void this.#pump();
+      }
+      return;
     }
     this.#activeRun = proc.id;
+    this.#activeKey = { scheduled_for: fire.scheduledFor, attempt: fire.attempt };
     this.row = { ...this.row, last_run: Math.max(this.row.last_run ?? fire.scheduledFor, fire.scheduledFor) };
     this.sync([{ type: "job.fired", data: { scheduledFor: fire.scheduledFor, run: proc.id, attempt: fire.attempt, reason: fire.reason } }], "fired");
     fire.started?.resolve(proc.id);
@@ -304,31 +332,45 @@ class JobMachine extends ControllerMachine<"job"> {
     );
   }
 
+  /**
+   * Always persists the outcome, even after close: a run that finishes after
+   * leadership loss is settled, so the next leader never re-runs it. Events,
+   * retries and the queue belong to the leader and are skipped once closed.
+   */
   async #settle(fire: Fire, proc: Process, result: ExecResult | null): Promise<void> {
-    if (this.#cron.closed()) return;
-    const { db } = this.#cron.deps;
     const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
     const exitCode = result?.exitCode ?? null;
     const ok = exitCode === 0 && proc.inspect().status !== "cancelled";
-    const retired = isTerminal(this.inspect().status);
-    const status = ok ? "succeeded" : retired ? "interrupted" : "failed";
+    const closed = this.#cron.closed();
     try {
-      await db.runSettle(key, { status, exit_code: exitCode });
-      const retry = !ok && !retired && this.active && fire.attempt < this.row.max_retries;
-      if (ok && this.row.retries !== 0) await this.persist({ retries: 0 });
-      if (retry) await this.persist({ retries: this.row.retries + 1 });
-      this.#activeRun = null;
-      this.sync([{ type: "job.settled", data: { scheduledFor: fire.scheduledFor, outcome: ok ? "succeeded" : "failed", exitCode } }], "settled");
-      if (retry) {
-        const timer = setTimeout(() => {
-          this.#retryTimers.delete(timer);
-          this.enqueue({ scheduledFor: fire.scheduledFor, attempt: fire.attempt + 1, reason: "retry" });
-        }, this.row.backoff_ms * 2 ** fire.attempt);
-        this.#retryTimers.add(timer);
-      }
+      if (closed) {
+        await this.#cron.deps.db.runSettle(key, { status: ok ? "succeeded" : "failed", exit_code: exitCode });
+        this.#activeRun = null;
+        this.#activeKey = null;
+      } else await this.#finish(fire, key, ok, exitCode);
     } finally {
       this.#busy = false;
-      void this.#pump();
+      if (!closed) void this.#pump();
+    }
+  }
+
+  /** Settle a run row, emit job.settled and schedule a retry when it failed. */
+  async #finish(fire: Fire, key: { readonly job_id: string; readonly scheduled_for: number; readonly attempt: number }, ok: boolean, exitCode: number | null): Promise<void> {
+    const retired = isTerminal(this.inspect().status);
+    const status = ok ? "succeeded" : retired ? "interrupted" : "failed";
+    await this.#cron.deps.db.runSettle(key, { status, exit_code: exitCode });
+    const retry = !ok && !retired && this.active && fire.attempt < this.row.max_retries;
+    if (ok && this.row.retries !== 0) await this.persist({ retries: 0 });
+    if (retry) await this.persist({ retries: this.row.retries + 1 });
+    this.#activeRun = null;
+    this.#activeKey = null;
+    this.sync([{ type: "job.settled", data: { scheduledFor: fire.scheduledFor, outcome: ok ? "succeeded" : "failed", exitCode } }], "settled");
+    if (retry) {
+      const timer = setTimeout(() => {
+        this.#retryTimers.delete(timer);
+        this.enqueue({ scheduledFor: fire.scheduledFor, attempt: fire.attempt + 1, reason: "retry" });
+      }, this.row.backoff_ms * 2 ** fire.attempt);
+      this.#retryTimers.add(timer);
     }
   }
 }
@@ -370,6 +412,9 @@ export function createCron(deps: CronDeps): CronRuntime {
   const recoverExpired = async (): Promise<void> => {
     for (const run of await deps.db.runsExpired()) {
       const job = jobs.get(run.job_id);
+      // A clock jump or stalled timer can make this tab's own live run look expired.
+      // There is no lease-renew call in Db, so this guard is what keeps it running.
+      if (job && run.lease_tab === deps.tabId && job.owns(run)) continue;
       if (job) await job.recover(run);
       else await deps.db.runSettle(run, { status: "failed" });
     }

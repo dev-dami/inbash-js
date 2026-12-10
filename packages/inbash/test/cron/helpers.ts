@@ -140,13 +140,37 @@ export interface Tab {
   readonly cron: CronRuntime;
   readonly dispatch: Dispatch;
   readonly events: (type?: RuntimeEvent["type"]) => RuntimeEvent[];
+  /** A reload: the scheduler stops and every later db call of this tab never returns (the tab is gone). */
+  readonly kill: () => void;
+}
+
+export interface TabOptions {
+  /** Wrap the tab's exec (e.g. one that throws). */
+  readonly exec?: (exec: ExecController) => ExecController;
+  /** Wrap the tab's db view (e.g. to act between a claim and its result). */
+  readonly db?: (db: Db) => Db;
+}
+
+/** A db view that stops answering once `dead()` is true. */
+function gated(db: Db, dead: () => boolean): Db {
+  return new Proxy(db, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver) as unknown;
+      if (typeof value !== "function" || key === "close") return value;
+      return (...args: unknown[]) => (dead() ? new Promise(() => {}) : (value as (...a: unknown[]) => unknown).apply(target, args));
+    },
+  });
 }
 
 /** One simulated tab: its own state, guest, exec and cron, over a shared db. */
-export function createTab(db: Db, tabId: string, guest: TestGuest = createTestGuest()): Tab {
+export function createTab(shared: Db, tabId: string, guest: TestGuest = createTestGuest(), options: TabOptions = {}): Tab {
   const state = createState();
   new TestMachine(state);
-  const exec = createTestExec(state, guest, tabId);
+  const base = createTestExec(state, guest, tabId);
+  const exec = options.exec ? options.exec(base) : base;
+  let dead = false;
+  const view = gated(shared, () => dead);
+  const db = options.db ? options.db(view) : view;
   let dispatch!: Dispatch;
   const cron = createCron({ state, db, exec, tabId, dispatch: (env) => dispatch(env) });
   const fail = (): never => {
@@ -165,7 +189,11 @@ export function createTab(db: Db, tabId: string, guest: TestGuest = createTestGu
   dispatch = createDispatch(state, "machine:main", handlers);
   const all: RuntimeEvent[] = [];
   state.events.subscribe((e) => all.push(e));
-  return { state, guest, exec, cron, dispatch, events: (type) => (type === undefined ? [...all] : all.filter((e) => e.type === type)) };
+  const kill = (): void => {
+    cron.close();
+    dead = true;
+  };
+  return { state, guest, exec, cron, dispatch, kill, events: (type) => (type === undefined ? [...all] : all.filter((e) => e.type === type)) };
 }
 
 export { envelope };
