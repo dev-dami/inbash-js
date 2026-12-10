@@ -1,7 +1,7 @@
 // The worker protocol runs here without a browser. OPFS / opfs-sahpool itself is
 // not exercised in Node: the handler is given an in-memory opener instead.
 import { describe, expect, it } from "vitest";
-import { connectDb, createHandler, type DbResponse, type PortLike } from "../../src/runtime/db/index.ts";
+import { connectDb, createHandler, SCHEMA_VERSION, type DbResponse, type PortLike } from "../../src/runtime/db/index.ts";
 import { openMemoryCore, loadSqlite } from "../../src/runtime/db/sqlite.ts";
 
 const memoryOpener = (release?: () => void) => async () => ({ db: openMemoryCore(await loadSqlite(), () => 5_000), ...(release ? { release } : {}) });
@@ -12,7 +12,7 @@ describe("worker handler (direct)", () => {
     const early = await handle({ id: 1, method: "kvGet", args: ["ns", "k"] });
     expect(early).toMatchObject({ id: 1, ok: false, error: { code: "closed" } });
 
-    expect(await handle({ id: 2, method: "open", args: [{ filename: "/x.sqlite3" }] })).toEqual({ id: 2, ok: true, result: 1 });
+    expect(await handle({ id: 2, method: "open", args: [{ filename: "/x.sqlite3" }] })).toEqual({ id: 2, ok: true, result: SCHEMA_VERSION });
     expect(await handle({ id: 3, method: "kvSet", args: ["ns", "k", { a: 1 }, { ttl: 1 }] })).toMatchObject({
       id: 3,
       ok: true,
@@ -53,7 +53,7 @@ describe("client over a MessageChannel", () => {
       port1.postMessage(response);
     };
     const db = await connectDb(port2 as PortLike, { filename: "/inbash.sqlite3" });
-    expect(await db.schemaVersion()).toBe(1);
+    expect(await db.schemaVersion()).toBe(SCHEMA_VERSION);
     await db.kvSet("ns", "k", [1, "two"]);
     expect((await db.kvGet("ns", "k"))?.value).toEqual([1, "two"]);
     await expect(db.kvSet("ns", "k", { f: undefined } as never)).rejects.toMatchObject({ name: "DbError", code: "not-json" });
