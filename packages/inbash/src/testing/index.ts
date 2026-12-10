@@ -19,6 +19,8 @@ export interface Scripted {
   readonly durationMs?: number;
   /** Never exit until signalled (for pause/cancel tests). */
   readonly hang?: boolean;
+  /** At spawn, send this guest CLI call to the onRpc handler (from = the process id), as `inbash store ...` would. */
+  readonly rpc?: GuestRpcCall["rpc"];
 }
 
 /**
@@ -89,6 +91,7 @@ export function createTestGuest(): TestGuest {
       },
     };
     running.set(request.id, entry);
+    if (response.rpc && rpcHandler) void rpcHandler({ n: ++nextRpc, from: request.id, rpc: response.rpc });
     if (!response.hang) {
       entry.timer = setTimeout(() => {
         entry.timer = null;
@@ -149,3 +152,6 @@ export function createTestGuest(): TestGuest {
     stats: () => ({ frames: 0, noise: 0, running: running.size }),
   };
 }
+
+export { testAdapter, TEST_BOOT, FULL_CAPS, type TestAdapter } from "./test-adapter.ts";
+export { runConformance, conformanceScripts, type AdapterFactory, type ConformanceOptions, type ConformanceTestApi } from "./conformance.ts";
