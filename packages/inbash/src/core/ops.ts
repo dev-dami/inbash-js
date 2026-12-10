@@ -8,8 +8,11 @@
  * Words: a *Command* is what a guest process runs. An *Op* is what the
  * runtime is asked to do (exec a Command, set a key, pause a controller...).
  */
+import { CommandError, isCommand } from "./command.ts";
 import type { Command } from "./command.ts";
+import { TRANSITIONS, serializeError } from "./controller.ts";
 import type { CatchUp, ControllerId, Verb } from "./controller.ts";
+import type { StateWriter } from "./state.ts";
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 
@@ -92,7 +95,163 @@ export interface OpResult {
   readonly target: ControllerId | null;
 }
 
+/** One handler per op name. Returns the controller the op created or touched, or null. */
+export type OpHandlers = {
+  readonly [N in OpName]: (
+    op: Extract<Op, { readonly op: N }>,
+    envelope: OpEnvelope,
+  ) => ControllerId | null | Promise<ControllerId | null>;
+};
+
+/** Dispatches an envelope; the same envelope id is handled once and returns the first result. */
+export type Dispatch = (envelope: OpEnvelope) => Promise<OpResult>;
+
+/** Type guard for untrusted JSON (BroadcastChannel messages, stored envelopes, guest RPC). */
 export function isOp(value: unknown): value is Op {
-  void value;
-  throw new Error("not implemented");
+  return opProblem(value) === null;
+}
+
+/** Type guard for a whole envelope, including its op. */
+export function isEnvelope(value: unknown): value is OpEnvelope {
+  return envelopeProblem(value) === null;
+}
+
+/** Wrap an op for dispatch. Plain JSON: it survives `JSON.parse(JSON.stringify(env))` unchanged. */
+export function envelope(op: Op, origin: Origin = "local", at: number = Date.now()): OpEnvelope {
+  return { v: 1, id: crypto.randomUUID(), at, origin, op };
+}
+
+/** How many settled envelope ids dispatch remembers for dedup. */
+const DEDUP_KEEP = 1_000;
+
+/**
+ * The funnel. For each envelope:
+ *  - already seen id: returns the first dispatch's promise (no new event, handler not rerun);
+ *  - malformed envelope or op: commits `op.rejected` and rejects with CommandError("bad-shape");
+ *  - otherwise commits `op.dispatched`, then runs the handler; a handler failure commits
+ *    `op.rejected` and rejects with the handler's own error.
+ * Events are committed on `source`, which must be a registered controller (the machine).
+ */
+export function createDispatch(state: StateWriter, source: ControllerId, handlers: OpHandlers): Dispatch {
+  const seen = new Map<string, Promise<OpResult>>();
+
+  const reject = (env: OpEnvelope, error: unknown): never => {
+    state.commit(source, {}, [{ type: "op.rejected", data: { envelope: env, error: serializeError(error) } }]);
+    throw error;
+  };
+
+  const run = async (env: OpEnvelope): Promise<OpResult> => {
+    const bad = envelopeProblem(env);
+    if (bad !== null) return reject(env, new CommandError("bad-shape", bad));
+    state.commit(source, {}, [{ type: "op.dispatched", data: { envelope: env } }]);
+    const handler = handlers[env.op.op] as (op: Op, envelope: OpEnvelope) => ControllerId | null | Promise<ControllerId | null>;
+    try {
+      return { envelope: env, target: await handler(env.op, env) };
+    } catch (error) {
+      return reject(env, error);
+    }
+  };
+
+  return (env) => {
+    const id = typeof env?.id === "string" ? env.id : null;
+    const known = id === null ? undefined : seen.get(id);
+    if (known) return known;
+    const result = run(env);
+    if (id !== null) {
+      seen.set(id, result);
+      if (seen.size > DEDUP_KEEP) seen.delete(seen.keys().next().value as string);
+    }
+    return result;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Validation. Each check returns null when valid, else a message.
+
+type Rec = Readonly<Record<string, unknown>>;
+type Check = (value: unknown) => boolean;
+
+const ORIGIN = /^(local|tab:.+|guest:.+|cron:.+|replay:\d+)$/;
+const TARGET = /^(machine|process|job|store|request):.+$/;
+const JOB_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+const VERBS = new Set(Object.keys(TRANSITIONS));
+
+const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const str: Check = (v) => typeof v === "string";
+const bool: Check = (v) => typeof v === "boolean";
+const ms: Check = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const int: Check = (v) => Number.isInteger(v) && (v as number) >= 0;
+
+/** Checks required (`!`-less) and optional (`?` suffix) fields, and rejects unknown keys. */
+function fields(value: unknown, what: string, spec: Readonly<Record<string, Check>>): string | null {
+  if (!isRec(value)) return `${what} must be an object`;
+  const known = new Map(Object.entries(spec).map(([k, check]) => [k.replace(/\?$/, ""), { check, optional: k.endsWith("?") }]));
+  for (const key of Object.keys(value)) if (!known.has(key)) return `unknown ${what} key ${key}`;
+  for (const [key, { check, optional }] of known) {
+    const v = value[key];
+    if (v === undefined ? !optional : !check(v)) return `bad ${what} ${key}`;
+  }
+  return null;
+}
+
+function isJson(value: unknown, depth = 0): boolean {
+  if (depth > 64) return false;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every((v) => isJson(v, depth + 1));
+  if (!isRec(value) || Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return false;
+  return Object.values(value).every((v) => isJson(v, depth + 1));
+}
+
+const headers: Check = (v) => Array.isArray(v) && v.every((h) => Array.isArray(h) && h.length === 2 && str(h[0]) && str(h[1]));
+const catchUp: Check = (v) => bool(v) || fields(v, "catchUp", { max: int }) === null;
+const cache: Check = (v) => fields(v, "cache", { ttl: ms, "key?": str, "staleWhileRevalidate?": ms }) === null;
+
+const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
+  exec: {
+    spec: (v) => fields(v, "exec spec", { command: isCommand, "timeoutMs?": ms, "reject?": bool, "maxBuffer?": int, "graceMs?": ms, "label?": str }) === null,
+  },
+  "cron.register": {
+    spec: (v) =>
+      fields(v, "job spec", {
+        id: (x) => str(x) && JOB_ID.test(x as string),
+        schedule: str,
+        command: isCommand,
+        "tz?": str,
+        "catchUp?": catchUp,
+        "maxRetries?": int,
+        "backoffMs?": ms,
+        "timeoutMs?": ms,
+      }) === null,
+  },
+  "cron.run": { id: str },
+  "store.set": { ns: str, key: str, value: (v) => isJson(v), "ttl?": ms },
+  "store.delete": { ns: str, key: str },
+  "store.clear": { ns: str },
+  "net.fetch": {
+    spec: (v) =>
+      fields(v, "request spec", {
+        url: str,
+        "method?": (x) => METHODS.has(x as string),
+        "headers?": headers,
+        "body?": str,
+        "cache?": cache,
+        "dedup?": bool,
+        "timeoutMs?": ms,
+      }) === null,
+  },
+  control: { verb: (v) => VERBS.has(v as string), target: (v) => str(v) && TARGET.test(v as string), "reason?": str },
+};
+
+function opProblem(value: unknown): string | null {
+  if (!isRec(value)) return "an op must be an object";
+  const name = value["op"];
+  if (typeof name !== "string" || !Object.hasOwn(OPS, name)) return `unknown op ${String(name)}`;
+  return fields(value, `${name} op`, { op: str, ...OPS[name as OpName] });
+}
+
+function envelopeProblem(value: unknown): string | null {
+  const bad = fields(value, "envelope", { v: (v) => v === 1, id: str, at: ms, origin: (v) => str(v) && ORIGIN.test(v as string), op: isRec });
+  return bad ?? opProblem((value as Rec)["op"]);
 }

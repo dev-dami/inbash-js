@@ -1,14 +1,15 @@
 /**
- * inbash/testing. TEST DOUBLES ONLY.
+ * inbash/testing. TEST DOUBLES ONLY. Never ship this in an app.
  *
  * `TestGuest` implements `Guest` with scripted responses keyed by the
  * *canonical Command* (never by parsing shell). It does not run anything and
  * is not a shell. Use it for controller unit tests; anything that claims
  * Linux behaviour must be tested against real v86 (vitest project "kernel").
  */
+import { canonical, describe } from "../core/command.ts";
 import type { Command } from "../core/command.ts";
 import type { Signal } from "../core/controller.ts";
-import type { Guest, GuestRpcCall, GuestRpcResult } from "../kernel/guest.ts";
+import type { Guest, GuestExit, GuestRpcCall, GuestRpcResult, SpawnHandle } from "../kernel/guest.ts";
 
 export interface Scripted {
   readonly stdout?: string;
@@ -20,8 +21,15 @@ export interface Scripted {
   readonly hang?: boolean;
 }
 
+/**
+ * A scripted Guest test double. Responses are looked up by `canonical(command)`;
+ * the command text is never parsed or run.
+ */
 export interface TestGuest extends Guest {
-  /** Register the response for one command. Unscripted commands exit 127 with a clear stderr. */
+  /**
+   * Register the response for one command (replaces an earlier one). Unscripted
+   * commands exit 127 with stderr `no script for: <describe>` plus the canonical key.
+   */
   readonly script: (command: Command, response: Scripted) => void;
   /** Signals received, in order, for assertions. */
   readonly signals: () => readonly { readonly id: string; readonly signal: Signal }[];
@@ -29,6 +37,115 @@ export interface TestGuest extends Guest {
   readonly rpc: (call: Omit<GuestRpcCall, "n">) => Promise<GuestRpcResult>;
 }
 
+interface Running {
+  readonly exit: (result: GuestExit) => void;
+  stopped: boolean;
+  /** A timed exit that came due while stopped; it happens on CONT. */
+  due: GuestExit | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const KILLING: ReadonlySet<Signal> = new Set(["TERM", "KILL", "INT", "HUP"]);
+const encoder = new TextEncoder();
+
+/** Create the scripted Guest test double. See `TestGuest`. */
 export function createTestGuest(): TestGuest {
-  throw new Error("not implemented");
+  const scripts = new Map<string, Scripted>();
+  const running = new Map<string, Running>();
+  const received: { readonly id: string; readonly signal: Signal }[] = [];
+  let rpcHandler: ((call: GuestRpcCall) => Promise<GuestRpcResult>) | null = null;
+  let nextPid = 100;
+  let nextRpc = 0;
+
+  const spawn = (request: { readonly id: string; readonly command: Command }): SpawnHandle => {
+    if (running.has(request.id)) throw new Error(`TestGuest: process ${request.id} is already running`);
+    const key = canonical(request.command);
+    const response: Scripted = scripts.get(key) ?? {
+      stderr: `TestGuest: no script for: ${describe(request.command)}\ncanonical key: ${key}\n`,
+      exitCode: 127,
+    };
+    const listeners = new Set<(stream: "stdout" | "stderr", bytes: Uint8Array, offset: number) => void>();
+    let settle!: (result: GuestExit) => void;
+    const exit = new Promise<GuestExit>((resolve) => (settle = resolve));
+
+    const emit = (stream: "stdout" | "stderr", text: string | undefined): void => {
+      if (!text) return;
+      const bytes = encoder.encode(text);
+      for (const listener of listeners) listener(stream, bytes, 0);
+    };
+    const entry: Running = {
+      stopped: false,
+      due: null,
+      timer: null,
+      exit(result) {
+        if (running.get(request.id) !== entry) return;
+        if (entry.timer !== null) clearTimeout(entry.timer);
+        running.delete(request.id);
+        if (result.signal === null) {
+          emit("stdout", response.stdout);
+          emit("stderr", response.stderr);
+        }
+        settle(result);
+      },
+    };
+    running.set(request.id, entry);
+    if (!response.hang) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        const result: GuestExit = { exitCode: response.exitCode ?? 0, signal: null };
+        if (entry.stopped) entry.due = result;
+        else entry.exit(result);
+      }, response.durationMs ?? 0);
+    }
+    const pid = nextPid++;
+    return {
+      id: request.id,
+      pid: Promise.resolve(pid),
+      exit,
+      onOutput(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+  };
+
+  const signal = async (id: string, sig: Signal): Promise<void> => {
+    received.push({ id, signal: sig });
+    const entry = running.get(id);
+    if (!entry) return;
+    if (KILLING.has(sig)) entry.exit({ exitCode: null, signal: sig });
+    else if (sig === "STOP") entry.stopped = true;
+    else if (sig === "CONT") {
+      entry.stopped = false;
+      if (entry.due) entry.exit(entry.due);
+    }
+  };
+
+  return {
+    script(command, response) {
+      scripts.set(canonical(command), response);
+    },
+    signals: () => [...received],
+    async rpc(call) {
+      const full: GuestRpcCall = { ...call, n: ++nextRpc };
+      if (!rpcHandler) return { ok: false, code: "no-handler", message: "TestGuest: no onRpc handler registered" };
+      return rpcHandler(full);
+    },
+    async handshake(via) {
+      return { agentVersion: "test", via, orphans: [] };
+    },
+    spawn,
+    signal,
+    async reap() {
+      for (const entry of [...running.values()]) entry.exit({ exitCode: null, signal: "KILL" });
+    },
+    async put() {},
+    onRpc(handler) {
+      rpcHandler = handler;
+      return () => {
+        if (rpcHandler === handler) rpcHandler = null;
+      };
+    },
+    stats: () => ({ frames: 0, noise: 0, running: running.size }),
+  };
 }
