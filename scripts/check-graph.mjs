@@ -104,6 +104,16 @@ for (const worker of WORKERS) {
   );
 }
 
+// 7: bundlers fold `typeof window|document|process` and polyfill `process` when they compile
+// the prebuilt workers as app code; the build rewrites the probes to `typeof globalThis.<x>`.
+const BARE_PROBE = /\btypeof\s+(?:window|document|process)\b/;
+for (const worker of WORKERS) {
+  for (const f of reached[worker]) {
+    const m = BARE_PROBE.exec(readDist(f));
+    if (m) failures.push(`${f} (reached from ${worker}) contains a bare "${m[0]}": bundlers fold it; the build must rewrite it to typeof globalThis.<name>`);
+  }
+}
+
 // 3: the main entry never references the worker-only packages.
 const WORKER_ONLY = /^(?:v86|@sqlite\.org\/sqlite-wasm)(?:\/|$)/;
 reached["index.js"] = reach(
