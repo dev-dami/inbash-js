@@ -182,6 +182,13 @@ export function create(options: BootOptions = {}): Runtime {
 
   // Committed events are mirrored to the db in order, then pruned to `persistKeep`.
   let persisted: Promise<void> = Promise.resolve();
+  /** Wait until every batch queued so far is in the db, including batches queued while waiting. */
+  const drained = async (): Promise<void> => {
+    for (let tail = persisted; ; tail = persisted) {
+      await tail;
+      if (tail === persisted) return;
+    }
+  };
   const sink = (events: readonly RuntimeEvent[]): void => {
     const last = events[events.length - 1];
     if (last === undefined) return;
@@ -311,7 +318,7 @@ export function create(options: BootOptions = {}): Runtime {
     tail: (limit, filter) => state.events.tail(limit, filter),
     history: async ({ after = 0, limit, filter }) => {
       if (opened === null) return state.events.history({ after, limit, ...(filter === undefined ? {} : { filter }) });
-      await persisted;
+      await drained();
       const rows = await db.eventRange({ after, limit: filter === undefined ? limit : limit * 4, ...(filter?.types === undefined ? {} : { types: filter.types }) });
       return (filter === undefined ? rows : rows.filter((e) => matches(e, filter))).slice(0, limit);
     },
@@ -325,7 +332,8 @@ export function create(options: BootOptions = {}): Runtime {
       store.dispose();
       exec.dispose();
       if (opened !== null) {
-        await persisted;
+        // Hand over only after the last batch: the next boot starts above eventMaxSeq.
+        await drained();
         // An injected db belongs to the caller.
         if (options.db === undefined) await (await opened).close().catch(onError);
       }

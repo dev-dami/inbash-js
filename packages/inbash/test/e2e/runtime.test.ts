@@ -1,9 +1,14 @@
 // One real boot of the whole runtime (v86 + agent + SQLite + cron + store + net), driven through the public API.
+import { rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Inbash, type Process, type Runtime, type RuntimeEvent } from "../../src/index.ts";
 
+// Own snapshot scope: the default one would leave a golden in ~/.cache/inbash/snapshots/default.
+const scope = `test-e2e-${process.pid}-${Date.now()}`;
 let runtime: Runtime;
 let server: Server;
 let port = 0;
@@ -40,6 +45,7 @@ beforeAll(async () => {
   await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
   runtime = await Inbash.boot({
     storage: "memory",
+    scope,
     memory: 128 * 1024 * 1024,
     net: { allow: [], guest: [`127.0.0.1:${port}`] },
   });
@@ -50,6 +56,7 @@ afterAll(async () => {
   await runtime?.shutdown(); // idempotent
   await new Promise<void>((resolve) => server?.close(() => resolve()));
   await new Promise<void>((resolve) => other?.close(() => resolve()));
+  await rm(join(homedir(), ".cache", "inbash", "snapshots", scope), { recursive: true, force: true });
 });
 
 describe("e2e: one real runtime", () => {

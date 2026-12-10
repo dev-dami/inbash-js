@@ -413,8 +413,9 @@ class JobMachine extends ControllerMachine<"job"> {
     this.sync([{ type: "job.fired", data: { scheduledFor: fire.scheduledFor, run: proc.id, attempt: fire.attempt, reason: fire.reason } }]);
     fire.started?.resolve(proc.id);
     proc.then(
-      (result) => void this.#settle(fire, proc, result),
-      () => void this.#settle(fire, proc, null),
+      // A db that is gone (tab closing) rejects the settle: report it, never leave it unhandled.
+      (result) => void this.#settle(fire, proc, result).catch(this.#cron.onError),
+      () => void this.#settle(fire, proc, null).catch(this.#cron.onError),
     );
   }
 

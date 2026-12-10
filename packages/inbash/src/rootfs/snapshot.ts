@@ -20,7 +20,10 @@
  * shutdown. Writes go to the inactive slot; index.json flips after the write
  * completes, so a torn write never replaces a good snapshot.
  *
- * Blobs are gzip-compressed (CompressionStream) where it exists.
+ * Restore speed first: session blobs are read on every reload, so they are stored
+ * raw (gunzip of a ~73 MB state costs ~2.4 s in Node, more than the restore
+ * itself). In browsers golden blobs are gzipped (CompressionStream) to save
+ * quota; the fs backend (Node) stores everything raw.
  *
  * Restore never resurrects processes: after PONG the runtime REAPs orphans and
  * cron recovery marks their runs interrupted. Durable data (store, cron, events)
@@ -85,8 +88,8 @@ export interface SnapshotStoreOptions {
   readonly backend: "opfs" | "fs" | "memory";
   /** fs: the directory. Default `~/.cache/inbash/snapshots/<scope>`. */
   readonly dir?: string;
-  /** gzip blobs. Default: true where CompressionStream exists. */
-  readonly compress?: boolean;
+  /** gzip blobs: every one, none, or golden only. Default: false for "fs", else "golden" where CompressionStream exists. */
+  readonly compress?: boolean | "golden";
 }
 
 /** Raw blob storage, one flat directory. */
@@ -110,7 +113,7 @@ const SLOTS = ["session-a.v86", "session-b.v86"] as const;
 
 export function snapshotStore(options: SnapshotStoreOptions): SnapshotStore {
   const blobs = options.backend === "memory" ? memoryBlobs() : options.backend === "fs" ? fsBlobs(options) : opfsBlobs(options.scope);
-  const compress = options.compress ?? typeof CompressionStream === "function";
+  const compress = options.compress ?? (options.backend === "fs" || typeof CompressionStream !== "function" ? false : "golden");
   // Writers (save, reject, prune) run one at a time so index.json flips stay ordered.
   let chain: Promise<unknown> = Promise.resolve();
   const serial = <T>(work: () => Promise<T>): Promise<T> => {
@@ -186,10 +189,11 @@ export function snapshotStore(options: SnapshotStoreOptions): SnapshotStore {
       serial(async () => {
         const index = await readIndex();
         const raw = state instanceof Uint8Array ? state : new Uint8Array(state);
-        const data = compress ? await gzip(raw) : raw;
+        const zipped = compress === true || (compress === "golden" && kind === "golden");
+        const data = zipped ? await gzip(raw) : raw;
         const file = kind === "golden" ? `golden-${key}.v86` : index.session?.file === SLOTS[0] ? SLOTS[1] : SLOTS[0];
         await blobs.write(file, data);
-        const info: SnapshotInfo = { kind, key, savedAt: Date.now(), bytes: raw.byteLength, stored: data.byteLength, gzip: compress, seq, file };
+        const info: SnapshotInfo = { kind, key, savedAt: Date.now(), bytes: raw.byteLength, stored: data.byteLength, gzip: zipped, seq, file };
         const previous = index[kind];
         await writeIndex({ ...index, [kind]: info });
         // A golden for another key is dead weight; the inactive session slot is kept for the next save.

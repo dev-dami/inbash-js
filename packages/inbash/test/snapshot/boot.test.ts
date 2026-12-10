@@ -77,28 +77,35 @@ describe("snapshot boot path (real v86)", () => {
     const session = infos.find((i) => i.kind === "session");
     const golden = infos.find((i) => i.kind === "golden");
     expect(session).toBeDefined();
-    console.log(`[snapshot] golden raw=${golden!.bytes} stored=${golden!.stored} gzip=${golden!.gzip}; session raw=${session!.bytes} stored=${session!.stored}`);
+    // stdout, not console.log: the reporter drops console output of passing tests.
+    process.stdout.write(`[snapshot] golden raw=${golden!.bytes} stored=${golden!.stored} gzip=${golden!.gzip}; session raw=${session!.bytes} stored=${session!.stored} gzip=${session!.gzip}\n`);
   });
 
   it("the next boot restores the session snapshot in < 2 s: file and store value there, sleep gone, cron run interrupted", async () => {
     second = await boot({ scope, memory: 128 * MB, snapshot: "session", db: shared, net: { allow: [] } }).then((r) => (runtimes.push(r), r));
-    const detail = second.machine.inspect().detail;
-    console.log(`[snapshot] node restoreMs=${detail.restoreMs} bootMs=${detail.bootMs}`);
-    expect(detail.phase).toBe("ready");
-    expect(detail.restoreMs).not.toBeNull();
-    expect(detail.restoreMs!).toBeLessThan(2_000);
-    const phaseEvents = (await second.events.history({ after: 0, limit: 10_000, filter: { types: ["machine.phase"] } })).map((e) => (e.data as { phase: string }).phase);
-    phases.push(...phaseEvents);
-    expect(phases).toContain("restoring");
-    const cat = await second.exec("cat /root/marker.txt", { reject: false });
-    expect(cat.stdout.trim()).toBe("snapshot-ok");
-    expect(await second.store("s").get("k")).toEqual({ v: 42 });
-    const ps = await second.exec("ps -o args | grep -c '^sleep 100' || true", { reject: false });
-    expect(ps.stdout.trim()).toBe("0");
-    const runs = await second.cron.get("slow")!.history(5);
-    expect(runs[0]?.status).toBe("interrupted");
-    await second.cron.get("slow")!.cancel("test done");
-    await second.shutdown();
+    // Shut down even when an assertion fails: the next test boots over the same Db, and two live
+    // runtimes on one Db hand out the same seqs ("event seq N exists"); browsers prevent that with the leader lock.
+    try {
+      const detail = second.machine.inspect().detail;
+      process.stdout.write(`[snapshot] node restoreMs=${detail.restoreMs} bootMs=${detail.bootMs}\n`);
+      expect(detail.phase).toBe("ready");
+      expect(detail.restoreMs).not.toBeNull();
+      // Soft: a slow restore still runs (and reports) the functional checks below.
+      expect.soft(detail.restoreMs!).toBeLessThan(2_000);
+      const phaseEvents = (await second.events.history({ after: 0, limit: 10_000, filter: { types: ["machine.phase"] } })).map((e) => (e.data as { phase: string }).phase);
+      phases.push(...phaseEvents);
+      expect(phases).toContain("restoring");
+      const cat = await second.exec("cat /root/marker.txt", { reject: false });
+      expect(cat.stdout.trim()).toBe("snapshot-ok");
+      expect(await second.store("s").get("k")).toEqual({ v: 42 });
+      const ps = await second.exec("ps -o args | grep -c '^sleep 100' || true", { reject: false });
+      expect(ps.stdout.trim()).toBe("0");
+      const runs = await second.cron.get("slow")!.history(5);
+      expect(runs[0]?.status).toBe("interrupted");
+      await second.cron.get("slow")!.cancel("test done");
+    } finally {
+      await second.shutdown();
+    }
   });
 
   it("a memory change invalidates the key: cold boot, old blobs pruned", async () => {

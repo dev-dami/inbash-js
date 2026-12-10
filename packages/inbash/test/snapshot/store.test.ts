@@ -25,7 +25,7 @@ const blob = (fill: number, size = 4096): Uint8Array => new Uint8Array(size).fil
 const bytes = (buf: ArrayBuffer): number[] => [...new Uint8Array(buf).slice(0, 2)];
 
 describe.each(["fs", "memory"] as const)("snapshot store (%s)", (backend) => {
-  const make = async (compress?: boolean) => {
+  const make = async (compress?: boolean | "golden") => {
     const dir = await mkdtemp(join(tmpdir(), "inbash-snap-"));
     dirs.push(dir);
     return { dir, store: snapshotStore({ scope: "t", backend, dir, ...(compress === undefined ? {} : { compress }) }) };
@@ -58,6 +58,22 @@ describe.each(["fs", "memory"] as const)("snapshot store (%s)", (backend) => {
     expect(bytes(golden!.state)).toEqual([1, 1]);
     expect(await store.loadBest(key, "off")).toBeNull();
     if (backend === "fs") expect((await readdir(dir)).sort()).toEqual([`golden-${key}.v86`, "index.json", "session-a.v86", "session-b.v86"]);
+  });
+
+  it("session blobs are raw by default (restore reads them on every reload); \"golden\" gzips golden only", async () => {
+    const plain = (await make()).store;
+    const key = await plain.key(PARTS);
+    const state = new Uint8Array(1 << 20);
+    state.set([7, 8, 9], 1000);
+    expect((await plain.save("session", key, state, 1)).gzip).toBe(false);
+    const { store } = await make("golden");
+    const session = await store.save("session", key, state, 1);
+    const golden = await store.save("golden", key, state, 1);
+    expect([session.gzip, session.stored]).toEqual([false, 1 << 20]);
+    expect(golden.gzip).toBe(true);
+    expect(golden.stored).toBeLessThan(golden.bytes / 10);
+    expect([...new Uint8Array((await store.loadBest(key, "golden"))!.state).slice(1000, 1003)]).toEqual([7, 8, 9]);
+    expect([...new Uint8Array((await store.loadBest(key, "session"))!.state).slice(1000, 1003)]).toEqual([7, 8, 9]);
   });
 
   it("gzip shrinks a zero-heavy state and round-trips", async () => {

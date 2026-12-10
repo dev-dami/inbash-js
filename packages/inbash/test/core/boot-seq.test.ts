@@ -4,7 +4,7 @@
  * pre-open events are re-stamped above the max and persisted exactly once, and
  * controller snapshots committed before the open carry the re-stamped seqs.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { create } from "../../src/runtime/boot.ts";
 import { createMemoryDb, type Db } from "../../src/runtime/db/index.ts";
 import type { RuntimeEvent } from "../../src/core/events.ts";
@@ -47,5 +47,56 @@ describe.each([3, 100])("boot over a db with max seq %i", (max) => {
     await runtime.shutdown();
     expect(await db.eventMaxSeq()).toBe(runtime.state.events.seq());
     await db.close();
+  });
+});
+
+/** A Db whose calls reject once `kill()` is called (the tab died). */
+const mortal = (db: Db): { readonly db: Db; readonly kill: () => void } => {
+  let dead = false;
+  const proxy = new Proxy(db, {
+    get: (target, key, receiver) => {
+      const value = Reflect.get(target, key, receiver) as unknown;
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => (dead ? Promise.reject(new Error("tab died")) : (value as (...a: unknown[]) => unknown).apply(target, args));
+    },
+  });
+  return { db: proxy, kill: () => (dead = true) };
+};
+
+describe("two tabs in turn over one db", () => {
+  // B2b seq collision: the second boot must start above the true persisted max. Only one
+  // runtime may write the db at a time (the leader lock in browsers; in tests, shut down first).
+  it("the next boot continues above the dead tab's last persisted event: no duplicate seq, gap-free", async () => {
+    const shared = await createMemoryDb();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const tab = mortal(shared);
+      const first = create({ kernel: { guest: createTestGuest() }, db: tab.db, tabs: "solo" });
+      await first.machine.start();
+      await first.store("s").set("k", 1);
+      await first.events.history({ after: 0, limit: 1 }); // waits for the sink chain
+      const persisted = await shared.eventMaxSeq();
+      expect(persisted).toBe(first.state.events.seq());
+      tab.kill();
+      await first.store("s").set("k", 2).catch(() => {});
+      await first.shutdown();
+      // The dead tab's later events (the failed set, shutdown) never reached the db.
+      expect(await shared.eventMaxSeq()).toBe(persisted);
+      expect(first.state.events.seq()).toBeGreaterThan(persisted);
+      errors.mockClear();
+
+      const second = create({ kernel: { guest: createTestGuest() }, db: shared, tabs: "solo" });
+      await second.machine.start();
+      expect(await second.store("s").get("k")).toBe(1);
+      await second.store("s").set("k", 3);
+      await second.shutdown();
+      expect(errors.mock.calls.map((c) => String(c[0]))).toEqual([]);
+      const seqs = (await shared.eventRange({ after: 0, limit: 10_000 })).map((e) => e.seq);
+      expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, i) => i + 1));
+      expect(seqs.at(-1)).toBe(second.state.events.seq());
+    } finally {
+      errors.mockRestore();
+      await shared.close();
+    }
   });
 });
