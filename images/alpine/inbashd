@@ -63,6 +63,11 @@ S=$D/s
 T=$D/tag
 U=$D/uid
 SEQ0=1000000000
+# Each pool user runs in its own cgroup $G/inbN (pids.max 128): run end kills it with
+# cgroup.kill (atomic, no fork race); the /proc uid sweep is only the fallback, and a
+# uid that still has processes after it is quarantined ($U/inbN = "q <id>": never
+# reassigned, its files left alone). The su string also sets ulimit -u 128 -n 256.
+G=/sys/fs/cgroup
 
 umask 077
 stty raw -echo 2>/dev/null
@@ -76,6 +81,9 @@ chmod 600 "$F" "$Q" "$D/sleep.fifo" "$D/bulk.lock"
 cat 0<>"$F" &      # the emitter; stdout is ttyS0
 exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
 chmod 600 "$D/agent.log"
+echo +pids > "$G/cgroup.subtree_control"
+set --; N=1; while [ $N -le 16 ]; do set -- "$@" "$G/inb$N"; N=$((N + 1)); done
+mkdir -p "$@"; for x; do echo 128 > "$x/pids.max"; done; set --
 modprobe virtio_pci; modprobe virtio_console
 i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
@@ -121,7 +129,7 @@ watch() {
     relay "$id" "$((10000 + ${u#inb}))" 2>>"$D/agent.log" &
     echo $! > "$d/relay"
     ( exec 3>&- 4>&- 5>&- 8>&-
-      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; exec su -s /bin/sh "$1" -c "cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" \
+      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
         <"$d/in" >"$d/out" 2>"$d/err"
       echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
   else
@@ -136,11 +144,16 @@ watch() {
   echo "$PFX PID $id $(cat "$d/pid" 2>/dev/null || echo 0)" >&4
   while [ -d "$d" ] && [ ! -e "$d/code" ]; do flush; sleep 0.05; done
   [ -d "$d" ] || exit 0
-  [ -n "$u" ] && sweep "$((10000 + ${u#inb}))"
+  qu=
+  [ -n "$u" ] && { ukill "$u" || qu=1; }
   flush
   echo "$PFX EXIT $id $(cat "$d/code")" >&4
   if [ -n "$u" ]; then
     r=; read -r r < "$d/relay"; [ -n "$r" ] && kill -KILL "$r" 2>/dev/null
+    if [ -n "$qu" ]; then
+      echo "q $id" > "$U/$u"; echo "quarantine $u: processes survived run $id" >&2
+      sleep 60; rm -rf "$d"; exit 0
+    fi
     # Files the run left in the shared temp dirs go before $u is reused (after EXIT:
     # off the latency path). Its private TMPDIR is $C/<id>/tmp.
     find /tmp /var/tmp /dev/shm -xdev -user "$((10000 + ${u#inb}))" -delete 2>/dev/null
@@ -149,9 +162,25 @@ watch() {
   sleep 60; rm -rf "$d"
 }
 
+# Kill every process of pool user $1 (inbN): cgroup.kill, then wait (fork-free) until
+# its cgroup is empty; fallback: the uid sweep. Returns 1 if processes remain.
+ukill() {
+  echo 1 > "$G/$1/cgroup.kill" 2>/dev/null
+  ck=0
+  while [ $ck -lt 50 ]; do
+    cp=; { while read -r ca cb; do [ "$ca" = populated ] && { cp=$cb; break; }; done; } 2>/dev/null < "$G/$1/cgroup.events"
+    [ "$cp" = 0 ] && return 0
+    read -t 0.02 -r _ <> "$D/sleep.fifo"
+    ck=$((ck + 1))
+  done
+  echo "ukill $1: cgroup not empty, sweeping" >&2
+  sweep "$((10000 + ${1#inb}))"
+}
+
 # Kill every process whose real uid matches the case pattern $1: STOP all (no
 # new forks), then KILL; rescan until none is left (zombies are skipped: init
 # reaps them). /proc is read with the `read` builtin (no fork per process).
+# Returns 1 if processes are still left after 20 rounds.
 sweep() {
   k=0
   while [ $k -lt 20 ]; do
@@ -168,6 +197,7 @@ sweep() {
     kill -STOP $ps 2>/dev/null; kill -KILL $ps 2>/dev/null
     k=$((k + 1)); sleep 0.05
   done
+  return 1
 }
 
 # Real uid of pid $1 into $ou (empty if gone).
@@ -390,16 +420,18 @@ do_reap() {
     for x in $late; do g=; read -r g 2>/dev/null < "$x/pid"; [ -n "$g" ] && ks="$ks -$g"; done
   fi
   [ -n "${ks# }$ws" ] && kill -KILL $ks $ws 2>/dev/null
-  # Pool-user processes that left their process group (setsid, double fork).
-  sweep '100[0-9][0-9]'
-  # Their temp files too, only if a pool user was taken (find is a fork).
+  # Pool-user processes that left their process group (setsid, double fork): kill
+  # every pool cgroup at once, then wait per taken uid. A uid with survivors stays
+  # quarantined; the others' temp files go (find is a fork, only if a uid was taken).
+  N=1; while [ $N -le 16 ]; do echo 1 > "$G/inb$N/cgroup.kill" 2>/dev/null; N=$((N + 1)); done
+  qs=; set --
   for x in "$U"/inb*; do
     [ -e "$x" ] || break
-    set --; for x in "$U"/inb*; do set -- "$@" -o -user "$((10000 + ${x##*/inb}))"; done; shift
-    find /tmp /var/tmp /dev/shm -xdev \( "$@" \) -delete 2>/dev/null
-    break
+    if ukill "${x##*/}"; then set -- "$@" -o -user "$((10000 + ${x##*/inb}))"; else qs="$qs ${x##*/}"; fi
   done
+  if [ $# -gt 0 ]; then shift; find /tmp /var/tmp /dev/shm -xdev \( "$@" \) -delete 2>/dev/null; fi
   rm -rf "$P"/* "$R"/* "$D"/put/* "$C"/* "$S"/* "$T"/* "$U"/*
+  for x in $qs; do echo "q reap" > "$U/$x"; echo "quarantine $x: processes survived reap" >&2; done
   emit ACK reap
   exec 7>&-
 }

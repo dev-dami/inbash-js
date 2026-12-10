@@ -234,9 +234,29 @@ describe("SEC-a: cleanup and cost", () => {
     expect(u).toMatch(/^inb[0-9]+$/);
     // Processes are swept before EXIT; the uid is freed just after it (once the run's
     // temp files are deleted), so wait a bounded moment for the uid file.
-    const r = await app(`ps -o user | grep -cx ${u}; i=0; while [ -e /tmp/inbash/uid/${u} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; ls /tmp/inbash/uid | grep -cx ${u}`);
+    // Zombies (killed, not yet reaped by init) are dead: count live processes only.
+    const r = await app(`ps -o user,stat | awk -v u=${u} '$1==u && $2 !~ /^Z/' | wc -l; i=0; while [ -e /tmp/inbash/uid/${u} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; ls /tmp/inbash/uid | grep -cx ${u}`);
     expect(r.stdout.trim().split("\n")).toEqual(["0", "0"]);
   });
+
+  it("fork bomb: capped (ulimit -u 128 -n 256, pids.max 128); run end leaves no process of the uid, or quarantines it", async () => {
+    // Fork-free waits inside the run (the bomb may exhaust the uid's process slots).
+    const a = await agent(
+      'id -un; ulimit -u; ulimit -n; b() { b & b & wait; }; (b) >/dev/null 2>&1 & read -t 4 -r _ <> "$INBASH_CHAN/w"; echo bombed',
+    );
+    const [u, nproc, nofile, bombed] = a.stdout.trim().split("\n");
+    expect(u).toMatch(/^inb[0-9]+$/);
+    expect([nproc, nofile, bombed]).toEqual(["128", "256", "bombed"]);
+    const r = await app(
+      `ps -o user,stat | awk -v u=${u} '$1==u && $2 !~ /^Z/' | wc -l; cat /sys/fs/cgroup/${u}/pids.max; head -1 /sys/fs/cgroup/${u}/cgroup.events; f=/tmp/inbash/uid/${u}; i=0; while [ -e $f ] && ! grep -q '^q ' $f && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; cat $f 2>/dev/null || echo free; ps -o user,stat | awk -v u=${u} '$1==u' | wc -l`,
+    );
+    const [n, pmax, ev, state, zombies] = r.stdout.trim().split("\n");
+    expect(n).toBe("0");
+    expect(pmax).toBe("128");
+    expect(ev).toBe("populated 0");
+    expect(state).toMatch(/^(free|q t[0-9]+)$/);
+    console.log(`SEC fork bomb: uid ${state}, ${zombies} zombie(s) left for init`);
+  }, 120_000);
 
   it("su overhead per spawn (reported)", async () => {
     await agent("true");

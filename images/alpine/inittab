@@ -1,5 +1,6 @@
 ::sysinit:/bin/mount -t proc -o hidepid=2 proc /proc
 ::sysinit:/bin/mount -t sysfs sysfs /sys
+::sysinit:/bin/mount -t cgroup2 cgroup2 /sys/fs/cgroup
 ::sysinit:/bin/mount -t devtmpfs devtmpfs /dev
 ::sysinit:/bin/mkdir -p /dev/pts /dev/shm
 ::sysinit:/bin/mount -t devpts devpts /dev/pts
