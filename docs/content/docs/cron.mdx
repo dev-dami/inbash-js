@@ -1,11 +1,11 @@
 ---
 title: cron
-description: Recurring execution with durable state in SQLite. The leader tab is the only clock.
+description: Recurring execution with durable state in SQLite. The tab that owns the scope is the only clock.
 ---
 
 `runtime.cron.register(spec)` stores a job in SQLite and arms it. A job is a `Controller<"job">`: you pause, resume and cancel it like any other controller, and each fire starts a [process](/docs/exec) whose parent is `job:<id>`.
 
-There is no `crond` in the guest. The scheduler runs on the host, in the leader tab, and it is the only clock. What happens to fires that came due while the tab was closed is on [durable cron](/docs/durable-cron).
+There is no `crond` in the guest. The scheduler runs on the host, in the one tab that owns the scope, and it is the only clock. Today one tab owns a scope; multi-tab leader election is designed but not built (see [one tab per scope](/docs/browser-limits#one-tab-per-scope)). What happens to fires that came due while the tab was closed is on [durable cron](/docs/durable-cron).
 
 ## Registering a job
 
@@ -17,7 +17,7 @@ const route = "LOS-LHR";
 const job = await runtime.cron.register({
   id: "flight-search",
   schedule: "*/5 * * * *",
-  command: sh`node /app/search.js ${route}`,
+  command: sh`jq -c . /data/${route}.json`,
   catchUp: true,
 });
 
@@ -45,7 +45,7 @@ The command is stored as canonical JSON, never as a glued string. That is why a 
 |---|---|---|
 | 5-field cron | `0 7 * * 1-5` | minute, hour, day of month, month, day of week; parsed by croner |
 | nickname | `@hourly`, `@daily` | croner's nicknames |
-| `@every` | `@every 30s`, `@every 15m` | a fixed interval for while-open refresh loops; minimum 10 s |
+| `@every` | `@every 30s`, `@every 15m` | a fixed interval for while-open refresh loops; units `s`, `m` or `h`, epoch-aligned; minimum 10 s |
 
 A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every` under 10 s, rejects `register`.
 
@@ -60,7 +60,7 @@ catchUpCount({ max: 3 }, 12);                               // 3: of 12 missed f
 
 ## Catch-up
 
-`catchUp` decides what happens to fires that came due while no tab was running the scheduler. It applies when a tab reopens and becomes leader.
+`catchUp` decides what happens to fires that came due while no tab was running the scheduler. It applies when a tab reopens and takes the scope, and also when a timer tick arrives late: a fire more than min(60 s, one period) late counts as missed and follows the same policy.
 
 | `catchUp` | missed fires | runs |
 |---|---|---|
@@ -68,7 +68,7 @@ catchUpCount({ max: 3 }, 12);                               // 3: of 12 missed f
 | `true` | coalesced | one run, now |
 | `{ max: n }` | the last `n` kept | up to `n` runs |
 
-Every policy emits `job.missed` with `count` (fires missed) and `ran` (fires run), and adds the count to the job's `missed` column. `false` is the default because a run that was due at 03:00 is usually wrong to run at 09:00. Use `true` for "make sure it ran today" and `{ max }` when each fire carries its own work.
+Every policy emits `job.missed` with `count` (fires missed) and `ran` (fires run), and adds the fires that did not run (`count - ran`) to the job's `missed` column. `job.missed` is emitted only when the tick was late or more than one fire was missed. `false` is the default because a run that was due at 03:00 is usually wrong to run at 09:00. Use `true` for "make sure it ran today" and `{ max }` when each fire carries its own work.
 
 Catch-up is only for fires missed while closed. Fires missed while the job was paused are a different thing; see the next section.
 
@@ -93,7 +93,7 @@ await job.cancel("retired");      // row and runs stay; register("flight-search"
 await runtime.cron.remove("flight-search");   // deletes the row and its runs
 ```
 
-Pause is disarm, not freeze. It does not pause the process the job already started, because pause never cascades ([rule 5](/docs/controllers#rules)). If you want the run stopped too, pause or cancel its process. Cancel does cascade: retiring a job cancels its active run.
+Pause also drops the job's pending durable retries. Pause is disarm, not freeze. It does not pause the process the job already started, because pause never cascades ([rule 5](/docs/controllers#rules)). If you want the run stopped too, pause or cancel its process. Cancel does cascade: retiring a job cancels its active run.
 
 A paused job does not remember its fires. Each fire that comes due while paused (or while `idle`) emits `job.skipped`, adds to the job's `skipped` column, and is gone. `rearm` computes the next fire after now.
 

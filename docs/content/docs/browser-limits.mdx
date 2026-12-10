@@ -9,8 +9,8 @@ Inbash runs a Linux machine inside a browser tab. The tab sets the limits: when 
 
 Close the tab and the machine stops. Every guest process, cron timer and in-flight request goes with it. Nothing runs between visits.
 
-- **Closing.** `pagehide` does not fire reliably, on mobile least of all. Save state on `visibilitychange` to `hidden`, not on unload. Better still, write to [store](/docs/store) as you go.
-- **Throttling.** Browsers throttle timers in hidden tabs, and can freeze or discard a tab entirely. A cron job in a background tab fires late, or not at all. When the tab comes back, the [cron](/docs/cron) catch-up policy decides what happens to the runs it missed.
+- **Closing.** `pagehide` does not fire reliably [assumed]. Save state on `visibilitychange` to `hidden`, not on unload. Better still, write to [store](/docs/store) as you go.
+- **Throttling.** Browsers throttle timers in hidden tabs [assumed: browsers may also freeze or discard a hidden tab]. A cron job in a background tab fires late, or not at all. When the tab comes back, the [cron](/docs/cron) catch-up policy decides what happens to the runs it missed.
 - **Background work.** Periodic Background Sync is experimental. It works only in Chrome, only for an installed app, and only when the browser's engagement rules allow it. Do not count on it.
 
 ## Storage
@@ -30,7 +30,7 @@ const { persisted, usage, quota } = await runtime.persist();   // ask the browse
 const now = await runtime.store.estimate();                    // { usage, quota, persisted }
 ```
 
-`runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. Anything you cannot afford to lose should also live on a server.
+`runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. In Node there is no browser quota: `estimate()` sums open store handle bytes, reports `quota` as `Number.MAX_SAFE_INTEGER` and `persisted` as `false`, and `persist()` returns zeros. Anything you cannot afford to lose should also live on a server.
 
 ## One tab per scope
 

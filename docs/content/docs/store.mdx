@@ -118,7 +118,7 @@ Each call becomes a guest RPC, then an Op with origin `guest:<processId>`. Guest
 const { usage, quota, persisted } = await runtime.store.estimate();
 ```
 
-`estimate()` reports the origin's usage and quota in bytes, and whether storage is persisted. There is no per-namespace quota. The browser's quota covers the whole origin, and eviction removes the whole origin's data at once. Call `runtime.persist()` to ask the browser to keep it. The numbers per browser are in [browser limits](/docs/browser-limits#storage).
+`estimate()` reports the origin's usage and quota in bytes, and whether storage is persisted. There is no per-namespace quota. The browser's quota covers the whole origin, and eviction removes the whole origin's data at once. Call `runtime.persist()` to ask the browser to keep it. In Node there is no browser quota: `estimate()` sums the bytes of open store handles, `quota` is `Number.MAX_SAFE_INTEGER` and `persisted` is `false`, and `persist()` returns zeros. The numbers per browser are in [browser limits](/docs/browser-limits#storage).
 
 ## Errors
 

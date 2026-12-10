@@ -59,15 +59,15 @@ The rows are typed as `JobRow` and `RunRow`. `job.history()` returns `RunRow`s; 
 | run rows: attempts, leases, exit codes, pending `retry_at` | the guest file system (snapshot restore is landing in this sprint; until then every boot is cold) |
 | [store](/docs/store) namespaces | timers armed by the old tab |
 
-A process does not survive a reload because the VM it ran in is gone. Its run row survives with `status = running` and a lease that is about to expire. That is how the next leader knows the run was interrupted.
+A process does not survive a reload because the VM it ran in is gone. Its run row survives with `status = running` and a lease that is about to expire. That is how the next tab to open the scope knows the run was interrupted.
 
 ## Recovery on reopen
 
-When a tab opens the database and becomes leader, the scheduler runs three steps before it arms anything.
+When a tab opens the database and takes the scope, the scheduler runs three steps before it arms anything.
 
 1. **Recover interrupted runs.** Every run with `status = running` whose `lease_until` is in the past is marked `interrupted`. If the job has retries left, a new attempt is due now (reason `retry`); otherwise the fire is `failed`. Each emits `job.recovered` with `outcome` `retry` or `failed`. Then failed or interrupted runs whose `retry_at` has come get their next attempt. That check also runs on every tick.
-2. **Count missed fires.** For every `active` job with `next_run <= now`, count the fires in `[next_run, now]` and apply `catchUp`: `false` skips them all, `true` runs one coalesced run, `{ max }` runs the last `max`. Emit `job.missed { count, firstAt, lastAt, ran }`, add `count` to `jobs.missed`, and set `next_run` to the first fire after now. Jobs that are `paused` or `idle` do not catch up: their due fires emit `job.skipped` and add to `jobs.skipped`.
-3. **Arm one timer** for the earliest `next_run`. Re-check on `visibilitychange` to visible and on machine resume, because background timers are throttled. A late fire is a normal fire.
+2. **Count missed fires.** For every `active` job with `next_run <= now`, count the fires in `[next_run, now]` and apply `catchUp`: `false` skips them all, `true` runs one coalesced run, `{ max }` runs the last `max`. Emit `job.missed { count, firstAt, lastAt, ran }`, add `count - ran` to `jobs.missed`, and set `next_run` to the first fire after now. Jobs that are `paused` or `idle` do not catch up: their due fires emit `job.skipped` and add to `jobs.skipped`.
+3. **Arm one timer** for the earliest `next_run`. Re-check on `visibilitychange` to visible and on machine resume, because background timers are throttled. A fire that is late by more than min(60 s, one period), such as one from a hidden tab, counts as missed and follows `catchUp`: with `false`, even the latest slot is skipped.
 
 <div className="ib-inline-only">
   <Ledger
@@ -90,9 +90,9 @@ The tab crashed at 08:57, during the 08:55 run of `flight-search`, and reopened 
 
 A run that starts writes `lease_tab` (this tab) and `lease_until` (now plus `leaseMs`, 30 s). While the process runs, the tab renews the lease every `leaseMs / 3`, 10 s. Neither value is a boot option.
 
-The lease is how a new leader tells a dead run from a live one. A run whose lease is still in the future belongs to a tab that is alive, so recovery leaves it alone.
+The lease is how a reopened tab tells a dead run from a live one. A run whose lease is still in the future belongs to a tab that is alive, so recovery leaves it alone. Today one tab owns a scope, so this double run needs a second tab and cannot happen yet. It is the limit of the multi-tab design, which is not built (see [browser limits](/docs/browser-limits#one-tab-per-scope)).
 
-The failure case is a tab that is alive but stops renewing: a frozen main thread, or a hidden tab throttled hard enough to miss three heartbeats. Its lease expires while its process is still running. If another tab becomes leader in that window, recovery marks the run `interrupted` and starts the next attempt. **For a moment two attempts of the same fire run at once.** The primary key does not prevent this, because the second attempt is a different row.
+The failure case is a tab that is alive but stops renewing: a frozen main thread, or a hidden tab throttled hard enough to miss three heartbeats. Its lease expires while its process is still running. Once multi-tab lands, if another tab takes over in that window, recovery marks the run `interrupted` and starts the next attempt. **For a moment two attempts of the same fire run at once.** The primary key does not prevent this, because the second attempt is a different row.
 
 When the first tab next tries to renew, it finds the row no longer leased to it and emits `job.lease-lost` with the job and its process id. Listen for it if a double run matters:
 
@@ -107,7 +107,7 @@ The fix that always works is the one from [cron](/docs/cron#fires-are-idempotent
 Durable means the schedule's *state* survives. It does not mean the schedule *runs*.
 
 - **Nothing runs after the tab closes.** The scheduler is JavaScript in a page. No page, no clock. Fires that come due while closed are handled on reopen by `catchUp`; they are never run on time.
-- **Hidden tabs are throttled.** Browsers slow timers in background tabs. A fire in a hidden tab can be late; the scheduler re-checks when the tab becomes visible and runs it then.
+- **Hidden tabs are throttled.** Browsers slow timers in background tabs. A fire in a hidden tab can be late; the scheduler re-checks when the tab becomes visible. If it is more than min(60 s, one period) late it counts as missed and follows `catchUp`, so with the default `false` it is skipped.
 - **Periodic Background Sync is not a scheduler.** It is experimental, Chrome-only, limited to installed apps and gated on site engagement, and the browser chooses when it fires. Inbash does not use it.
 - **The whole origin can be evicted.** Under storage pressure the browser deletes all of an origin's data, jobs and runs included. Safari can delete script-writable storage after seven days without interaction. See [browser limits](/docs/browser-limits).
 

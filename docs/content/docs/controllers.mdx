@@ -93,4 +93,4 @@ Each controller change and its events are committed together with a gap-free `se
 
 ## Errors
 
-Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is what a follower tab's in-flight controllers get when the leader tab dies.
+Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is reserved for multi-tab operation, which is designed but not built: today one tab owns a scope and nothing produces it.

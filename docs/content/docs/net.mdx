@@ -5,11 +5,11 @@ description: One gateway with an allowlist policy, coalescing and a cache. Every
 
 `runtime.net.fetch(url)` sends a request through one host-side gateway and returns a `Request`. Requests from app code and from the guest (`inbash fetch`) all go through it. A `Request` is two things at once: a promise of the response, and a `Controller<"request">` you can hold, release and abort.
 
-## CORS truth
+## CORS and credentials
 
 The gateway runs in the page, so CORS binds it like any other `fetch`. It cannot reach a provider that does not allow your origin, and it never holds provider credentials. There is no setting that gets around this. Page JavaScript cannot bypass CORS.
 
-If a provider blocks browsers, or needs an API key, put an authenticated gateway on your own server. The server keeps the credentials, talks to the provider server side, and exposes routes your origin may call. Then allowlist those routes (often just `self`). Flyaux works this way.
+If a provider blocks browsers, or needs an API key, put an authenticated gateway on your own server. The server keeps the credentials, talks to the provider server side, and exposes routes your origin may call. Then allowlist those routes (often just `self`). The example app, Flyaux, works this way.
 
 ## Policy
 
@@ -30,13 +30,13 @@ runtime.net.policy();   // the policy in force
 
 | field | default | meaning |
 |---|---|---|
-| `allow` | `["self"]` | hosts app code may reach |
+| `allow` | required when you pass a policy; `["self"]` only when `net` is omitted | hosts app code may reach |
 | `guest` | `[]` | hosts the guest may reach through `inbash fetch`; a separate list, so the guest reaches nothing until you name hosts |
 | `stripFromGuest` | `[]` | extra headers dropped from guest requests, added to the defaults, never replacing them |
 | `credentials` | `"omit"` | fetch `credentials` for host requests; guest requests always use `"omit"` |
 | `private` | `false` | let `*` and `*.domain` match private and loopback addresses |
 | `maxBytes` | 8 MiB | response body cap; over it the upstream is aborted, the request fails `too-large` and nothing is cached |
-| `maxConcurrent` | | how many requests may be in flight at once; the rest wait queued |
+| `maxConcurrent` | unlimited (`Infinity`) | how many requests may be in flight at once; the rest wait queued |
 
 Patterns in `allow` and `guest`:
 
@@ -57,7 +57,7 @@ Guest requests always lose `Authorization`, `Cookie` and every `Proxy-*` header,
 
 ## Private addresses
 
-`*` and `*.domain` never match private or loopback addresses unless `private: true`. That covers `localhost`, 127.0.0.0/8, 0.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 192.0.0/24, 198.18/15, 224/4, `::1`, `::`, fc00::/7, fe80::/10, fec0::/10, and the IPv4-mapped, IPv4-compatible and NAT64 forms of those. To allow one such host, list it explicitly: `127.0.0.1`, `10.0.0.5:8080`.
+`*` and `*.domain` never match private or loopback addresses unless `private: true`. That covers `localhost`, `*.localhost`, 127.0.0.0/8, 0.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 192.0.0/24, 198.18/15, 224/4, 240/4, `::1`, `::`, fc00::/7, fe80::/10, fec0::/10, and the IPv4-mapped, IPv4-compatible and NAT64 forms of those. To allow one such host, list it explicitly: `127.0.0.1`, `10.0.0.5:8080`.
 
 This check sees the URL only, never the resolved address. In Node it is not an SSRF boundary: a public name that resolves to a private address, or re-resolves to one between checks (DNS rebinding), is not caught. A server that needs SSRF protection must pin and check the resolved IP itself, with a custom lookup or agent, or run behind an egress proxy.
 
