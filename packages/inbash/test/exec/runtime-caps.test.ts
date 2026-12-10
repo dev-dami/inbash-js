@@ -10,7 +10,8 @@ import { ControllerError } from "../../src/core/controller.ts";
 import { KernelError } from "../../src/kernel/errors.ts";
 import type { ImageManifest } from "../../src/rootfs/image.ts";
 import { create } from "../../src/runtime/boot.ts";
-import { testAdapter, type TestAdapter } from "../../src/testing/index.ts";
+import { FULL_CAPS, type Capabilities } from "../../src/kernel/adapter.ts";
+import { createTestGuest, testAdapter, type TestAdapter } from "../../src/testing/index.ts";
 
 const artifact = (path: string) => ({ path, bytes: 4, sha256: "0" });
 const manifest = {
@@ -147,5 +148,36 @@ describe("runtime: capabilities drive behaviour", () => {
     const rt = create({ kernel: a, image: { dir }, storage: "memory", scope });
     await expect(rt.machine.start()).rejects.toThrow(/already booted once; pass a factory/);
     await rt.shutdown().catch(() => {});
+  });
+});
+
+describe("runtime: injected guest reports capabilities", () => {
+  const boot = async (caps?: Partial<Capabilities>) => {
+    const guest = createTestGuest();
+    guest.script(script("sleep 100"), { hang: true });
+    const rt = create({ kernel: { guest: caps ? { ...guest, caps: { ...FULL_CAPS, ...caps } } : guest }, storage: "memory", snapshot: "off" });
+    await rt.machine.start();
+    return rt;
+  };
+
+  it("a plain TestGuest: pause/resume are available", async () => {
+    const rt = await boot();
+    const p = rt.exec("sleep 100", { reject: false });
+    await vi.waitFor(() => expect(p.inspect().status).toBe("running"));
+    expect(p.caps).toMatchObject({ pause: "SIGSTOP", resume: "SIGCONT" });
+    await p.pause();
+    await p.resume();
+    await p.cancel();
+    await rt.shutdown();
+  });
+
+  it("a guest declaring signals:false: pause rejects unsupported", async () => {
+    const rt = await boot({ signals: false });
+    const p = rt.exec("sleep 100", { reject: false });
+    await vi.waitFor(() => expect(p.inspect().status).toBe("running"));
+    expect(p.caps).toMatchObject({ pause: false, resume: false });
+    expect(isUnsupported(await p.pause().catch((e: unknown) => e))).toBe(true);
+    await p.cancel();
+    await rt.shutdown();
   });
 });

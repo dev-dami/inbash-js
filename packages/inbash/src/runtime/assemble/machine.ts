@@ -10,7 +10,7 @@
  * restoring a snapshot is not a crash: start tries the next snapshot on a fresh adapter.
  */
 import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
-import type { Capabilities, KernelAdapter } from "../../kernel/adapter.ts";
+import { V86_CAPS, type Capabilities, type KernelAdapter } from "../../kernel/adapter.ts";
 import type { ImageSource } from "../../rootfs/image.ts";
 import { MachineController, type MachineDeps } from "../machine/controller.ts";
 import { createImageLoader } from "./image.ts";
@@ -26,9 +26,14 @@ export class Machine extends MachineController {
     this.#onAdapter = onAdapter;
   }
 
-  /** The kernel's capabilities: the running adapter's, else the configured instance's; null with an injected guest or before a factory ran. */
+  /**
+   * The kernel's capabilities: the running adapter's, else the configured instance's; null before a factory ran.
+   * An injected `{ guest }` reports the guest's declared `caps`, else V86_CAPS: it is trusted to support
+   * signals (pause/resume) unless it says otherwise.
+   */
   capabilities(): Capabilities | null {
     const plan = this.#plan;
+    if (plan !== null && "guest" in plan) return plan.guest.caps ?? V86_CAPS;
     return this.kernelCaps() ?? (plan !== null && "caps" in plan ? plan.caps() : null);
   }
 
