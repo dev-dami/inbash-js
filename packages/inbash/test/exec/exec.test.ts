@@ -12,7 +12,9 @@ import { harness } from "./helpers.ts";
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 async function until(p: Process, status: Status): Promise<Snapshot<"process">> {
-  for (let i = 0; i < 50 && p.inspect().status !== status; i++) await tick();
+  // Bounded by wall time, not tick count: the TestGuest exits on a real setTimeout(0), which a fast burst of setImmediate ticks can outrun.
+  const deadline = process.hrtime.bigint() + 2_000_000_000n;
+  while (p.inspect().status !== status && process.hrtime.bigint() < deadline) await tick();
   expect(p.inspect().status).toBe(status);
   return p.inspect();
 }
