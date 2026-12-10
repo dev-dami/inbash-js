@@ -1,7 +1,9 @@
 #!/bin/sh
 # inbash: in-guest CLI. Each call is one INB2 RPCQ frame to the host on virtio-console
-# port 1 (/dev/hvc1); the host maps argv to an Op (policy, event stream) and answers
-# with an RPCR frame that inbashd's port-1 reader drops into $R/<pid>.res.
+# port 1 (/dev/vport0p1, held by inbashd): the CLI writes the payload to $R/<pid>.q and
+# its pid to inbashd's $Q, inbashd's writer frames it, the host maps argv to an Op
+# (policy, event stream) and answers with an RPCR frame that inbashd's port-1 reader
+# drops into $R/<pid>.res.
 #   inbash store get <ns> <key>
 #   inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string
 #   inbash store delete <ns> <key>
@@ -12,11 +14,11 @@
 # Request payload: NUL-terminated INBASH_PROC, argc, argv..., then the store set value.
 D=/tmp/inbash
 R=$D/rpc
-B=/dev/hvc1
+Q=$D/rpcq.fifo
 MAX=8388608
 
 die() { echo "inbash: $*" >&2; exit 2; }
-[ -p "$D/out.fifo" ] && [ -c "$B" ] || die "agent not running"
+[ -p "$D/out.fifo" ] && [ -p "$Q" ] || die "agent not running"
 q=$R/$$.q
 w=$R/$$.w
 trap 'rm -f "$q" "$w" "$R/$$.res" "$R/$$.part"' EXIT
@@ -43,8 +45,8 @@ size=$(stat -c %s "$q")
 rm -f "$R/$$.res" "$w"
 mkfifo "$w" || die "cannot create $w"
 exec 9<>"$w"
-# rpc.lock keeps a header and its payload contiguous on hvc1.
-{ flock 6; printf 'INB2 %s %10s %10s\n' RPCQ $$ "$size"; dd if="$q" bs=65536 2>/dev/null; } >"$B" 6>"$D/rpc.lock" || die "cannot write $B"
+# One short line: an atomic FIFO write; 1<> never blocks on a missing reader.
+echo $$ 1<>"$Q" || die "cannot write $Q"
 read -t 120 -r _ <&9 || die "timeout waiting for host"
 exec 3<"$R/$$.res" || die "no reply"
 read -r st <&3

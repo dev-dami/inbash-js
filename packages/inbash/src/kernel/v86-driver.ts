@@ -24,6 +24,8 @@ export interface BulkStats {
   readonly kicks: number;
   /** Times bulkWrite ran out of guest buffers and waited. */
   readonly waits: number;
+  /** True when port 1 is kept a generic port (/dev/vport0p1) instead of an hvc console. */
+  readonly port1Generic: boolean;
 }
 
 /** Minimal shape of v86 internals bulkWrite touches (names survive the release build). */
@@ -36,7 +38,12 @@ interface IoEntryLike {
 interface V86Internals {
   v86?: {
     cpu?: {
-      devices?: { virtio_console?: { virtio?: { queues?: VirtQueueLike[]; pci_bars?: ({ entries?: IoEntryLike[] } | undefined)[] } } };
+      devices?: {
+        virtio_console?: {
+          virtio?: { queues?: VirtQueueLike[]; pci_bars?: ({ entries?: IoEntryLike[] } | undefined)[] };
+          SendEvent?: (this: unknown, port: number, event: number, value: number) => void;
+        };
+      };
     };
   };
   bus: { send(name: string, value: unknown): void };
@@ -131,7 +138,7 @@ export function createV86Driver(options: {
   // bulkWrite back-pressure. The guest posts receive buffers and notifies (a 16-bit
   // write to the notify BAR at offset 0, where v86 0.5.494 runs an empty handler for
   // every receive queue). The hook wraps that io-port entry's write16 to wake writers.
-  const stats = { hooked: false, kicks: 0, waits: 0 };
+  const stats = { hooked: false, kicks: 0, waits: 0, port1Generic: false };
   let kickWaiters: (() => void)[] = [];
   const kicked = (): void => {
     stats.kicks++;
@@ -140,7 +147,20 @@ export function createV86Driver(options: {
     for (const wake of waiting) wake();
   };
   const installKickHook = (emu: V86Instance): void => {
-    const entry = (emu as unknown as V86Internals).v86?.cpu?.devices?.virtio_console?.virtio?.pci_bars?.[1]?.entries?.[0];
+    const vc = (emu as unknown as V86Internals).v86?.cpu?.devices?.virtio_console;
+    // v86 answers every guest PORT_READY with CONSOLE_PORT (event 4), which makes the port
+    // an hvc tty. hvc input runs 16 bytes per hvc_poll pass in the guest (1 MiB host->guest:
+    // 4.7 s); a generic port (/dev/vport0p1) copies whole buffers (0.4 s). The guest sends
+    // PORT_READY after emulator-ready, so dropping that one event here is in time.
+    const send = vc?.SendEvent;
+    if (vc !== undefined && typeof send === "function") {
+      vc.SendEvent = function (this: unknown, port: number, event: number, value: number): void {
+        if (port === 1 && event === 4) return;
+        send.call(this, port, event, value);
+      };
+      stats.port1Generic = true;
+    }
+    const entry = vc?.virtio?.pci_bars?.[1]?.entries?.[0];
     if (entry === undefined || typeof entry.write16 !== "function") return;
     const original = entry.write16;
     entry.write16 = function (this: unknown, value: number): void {

@@ -9,15 +9,18 @@
 # under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
 # RPC requests from the `inbash` CLI do not use the FIFO: v2 sends them on port 1.
 #
-# Port 1 (v2, /dev/hvc1, virtio-console port 1, root 0600): RPC requests
-# (guest->host) and replies (host->guest) as INB2 frames, raw bytes, no base64:
+# Port 1 (v2, /dev/vport0p1, a generic virtio-console port, root 0600): RPC
+# requests (guest->host) and replies (host->guest) as INB2 frames, raw bytes:
 #   "INB2 <type 4> <tag %10s> <len %10s>\n" (32 bytes) then <len> payload bytes.
-# Types: RPCQ (CLI request, tag = CLI pid), RPCR (host reply, same tag). The
-# agent holds hvc1 open on fd 8 (`stty raw -echo`: hvc resets termios on last
-# close) and one reader loop reads each header with `dd bs=32` (sh `read` costs
-# one syscall per byte) and each payload with one dd into $R/<tag>.part, then
-# renames it to $R/<tag>.res and wakes the CLI through its FIFO $R/<tag>.w.
-# CLI writers hold $D/rpc.lock so a header and its payload stay contiguous.
+# Types: RPCQ (CLI request, tag = CLI pid), RPCR (host reply, same tag). The host
+# driver keeps port 1 a generic port, not an hvc tty: hvc input moves 16 bytes per
+# poll pass (1 MiB host->guest 4.7 s vs 0.4 s). A generic port admits one opener,
+# so the agent holds it on fd 8 and is its only reader and writer:
+# - writer: the CLI writes its payload to $R/<pid>.q and its pid as one line to
+#   $Q; one loop sends header + payload per line, so frames never interleave.
+# - reader: reads each header with `dd bs=32` (sh `read` costs one syscall per
+#   byte) and each payload with one dd into $R/<tag>.part, renames it to
+#   $R/<tag>.res and wakes the CLI through its FIFO $R/<tag>.w.
 #
 # Bulk channel: process output (OUT) goes raw over virtio-console port 0
 # (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
@@ -31,19 +34,21 @@ P=$D/p
 R=$D/rpc
 F=$D/out.fifo
 H=/dev/hvc0
-B=/dev/hvc1
+B=/dev/vport0p1
+Q=$D/rpcq.fifo
 PFX="$(printf '\036')INB1"
 
 stty raw -echo 2>/dev/null
 mkdir -p "$P" "$R" "$D/put"
 [ -p "$F" ] || mkfifo "$F"
+[ -p "$Q" ] || mkfifo -m 600 "$Q"
 cat 0<>"$F" &      # the emitter; stdout is ttyS0
 exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
 modprobe virtio_pci; modprobe virtio_console
 i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
 i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
-exec 8<>"$B"; stty raw -echo -iexten <&8; chmod 600 "$B"
+exec 8<>"$B"; chmod 600 "$B"
 
 emit() { echo "$PFX $*" >&3; }
 b64() { printf '%s' "$1" | base64 -w0; }
@@ -145,6 +150,20 @@ reader() {
   done
 }
 
+# Port 1 writer: one RPCQ frame per pid line on $Q. The size comes from the open
+# file (fd 4), so header and payload always agree; a missing file is skipped (a
+# `{ } 4<` redirect failure does not exit ash, an `exec 4<` one would).
+writer() {
+  exec 0<>"$Q" 1>&8 3>&- 5>&- 8>&-
+  while read -r t; do
+    case $t in ''|*[!0-9]*) continue;; esac
+    { n=$(stat -L -c %s /proc/self/fd/4) || continue
+      printf 'INB2 RPCQ %10s %10s\n' "$t" "$n"
+      dd bs=65536 iflag=count_bytes count="$n" <&4 2>/dev/null
+    } 4<"$R/$t.q"
+  done
+}
+
 do_reap() {
   # Take the bulk lock first so no watcher is killed between an OUT header and
   # the end of its payload (a cut frame would desync the host's bulk parser).
@@ -158,9 +177,8 @@ do_reap() {
   # the watcher (STOPped first so it forks nothing new), its subshell (it would
   # otherwise write code into a dir being removed) and the process group (the
   # setsid'd command and everything it started).
-  exec 7>"$D/bulk.lock" 9>"$D/rpc.lock"
+  exec 7>"$D/bulk.lock"
   timeout 5 flock 7 2>/dev/null
-  timeout 5 flock 9 2>/dev/null
   ws= ks= late=
   for x in "$P"/*; do
     [ -d "$x" ] || continue
@@ -178,10 +196,11 @@ do_reap() {
   [ -n "${ks# }$ws" ] && kill -KILL $ks $ws 2>/dev/null
   rm -rf "$P"/* "$R"/* "$D"/put/*
   emit ACK reap
-  exec 7>&- 9>&-
+  exec 7>&-
 }
 
 reader 2>>"$D/agent.log" &
+writer 2>>"$D/agent.log" &
 emit READY "$VERSION"
 while IFS= read -r line; do
   set -f; set -- $line; set +f
