@@ -4,6 +4,14 @@
  * `new Worker(new URL("./v86.worker.js", import.meta.url), { type: "module" })`.
  * It runs the in-process v86 driver and relays its serial and bulk deliveries
  * in arrival order; the message types live in worker-driver.ts.
+ *
+ * Bundling note: this is the only entry that imports `v86` statically. v86's
+ * `libv86.mjs` probes Node behind runtime guards (`import("node:crypto")`,
+ * `import("node:fs/promises")`, `require("crypto" | "fs" | "perf_hooks")`); none run
+ * in a worker. Browser builds of this entry should mark them external (rolldown/Vite:
+ * `external: [/^node:/, "crypto", "fs", "perf_hooks"]`; webpack: `resolve.fallback`
+ * false for crypto/fs/perf_hooks plus `externals` for `node:`). `pnpm smoke:consumer`
+ * checks exactly that set.
  */
 import type { Artifact, ResolvedImage } from "../rootfs/image.ts";
 import { createV86Driver, KernelError, type KernelDriver } from "./driver.ts";
@@ -23,7 +31,7 @@ const serialize = (error: unknown): SerializedError =>
 async function handle(msg: Exclude<ToWorker, { readonly t: "serial" }>): Promise<ArrayBuffer | undefined> {
   if (msg.t === "boot") {
     if (driver !== null) throw new Error("v86 worker: already booted");
-    const d = createV86Driver({ wasmUrl: msg.wasmUrl });
+    const d = createV86Driver({ wasmUrl: msg.wasmUrl, loadV86: () => import("v86") });
     driver = d;
     d.onSerial((chunk) => scope.postMessage({ t: "serial", chunk }));
     d.onBulk((bytes) => {

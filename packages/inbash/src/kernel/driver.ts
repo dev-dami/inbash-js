@@ -102,14 +102,24 @@ function isNode(): boolean {
 }
 
 type V86Instance = import("v86").V86;
+type V86Module = typeof import("v86");
+
+/**
+ * A dynamic import bundlers cannot see: the specifier is built at runtime and the
+ * call carries webpack's and Vite's ignore comments, so browser bundles never try to
+ * resolve Node built-ins or pull v86 into the main-thread bundle. Node-only paths.
+ * @internal
+ */
+export const opaqueImport = (...parts: readonly string[]): Promise<unknown> => {
+  const spec = parts.join("");
+  return import(/* webpackIgnore: true */ /* @vite-ignore */ spec);
+};
 
 async function locateWasm(explicit: string | undefined): Promise<string> {
   if (explicit !== undefined) return explicit;
   const proc = (globalThis as { process?: { versions?: { node?: string } } }).process;
   if (typeof proc?.versions?.node !== "string") throw new KernelError("bios", "v86Driver: pass options.wasmUrl in browsers");
-  // Variable specifier: keeps bundlers and browser type-checking away from node:module.
-  const nodeModule = "node:module";
-  const { createRequire } = (await import(nodeModule)) as {
+  const { createRequire } = (await opaqueImport("node", ":module")) as {
     createRequire: (url: string) => { resolve: (id: string) => string };
   };
   const require = createRequire(import.meta.url);
@@ -117,7 +127,14 @@ async function locateWasm(explicit: string | undefined): Promise<string> {
 }
 
 /** The in-process driver; `v86.worker.ts` runs it inside the worker. @internal */
-export function createV86Driver(options: { readonly wasmUrl?: string }): KernelDriver {
+export function createV86Driver(options: {
+  readonly wasmUrl?: string;
+  /**
+   * Loads v86. Default: an opaque import (Node). The worker entry passes a literal
+   * `import("v86")` so the app's bundler puts v86 in the worker bundle only.
+   */
+  readonly loadV86?: () => Promise<V86Module>;
+}): KernelDriver {
   let emulator: V86Instance | null = null;
   let destroyed = false;
   const listeners = new Set<(chunk: string) => void>();
@@ -170,7 +187,7 @@ export function createV86Driver(options: { readonly wasmUrl?: string }): KernelD
       throw new KernelError("memory", `memoryBytes ${o.memoryBytes} must exceed 64 MiB + initrd (${m.initrd.bytes} bytes)`);
     }
     const [{ V86 }, wasmPath, kernel, initrd, seabios, vgabios] = await Promise.all([
-      import("v86"),
+      (options.loadV86 ?? (() => opaqueImport("v86") as Promise<V86Module>))(),
       locateWasm(options.wasmUrl),
       o.image.load(m.kernel),
       o.image.load(m.initrd),

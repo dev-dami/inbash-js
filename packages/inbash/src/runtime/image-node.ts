@@ -1,8 +1,9 @@
 /**
  * Image loading for boot(): URL sources go to resolveImage; Node also reads a
  * build.sh dist directory (`{ dir }`, INBASH_IMAGE, ~/.cache). `node:fs` is imported
- * dynamically (variable specifier) so browser bundles never pull it in.
+ * through `opaqueImport` (runtime-built specifier) so browser bundles never see it.
  */
+import { opaqueImport } from "../kernel/driver.ts";
 import { resolveImage, type Artifact, type ImageManifest, type ImageSource, type ResolvedImage, type ResolveImageOptions } from "../rootfs/image.ts";
 
 interface NodeFs {
@@ -11,11 +12,7 @@ interface NodeFs {
   readonly stat: (path: string) => Promise<{ readonly mtimeMs: number }>;
 }
 
-const nodeFs = async (): Promise<NodeFs> => {
-  // Variable specifier: keeps bundlers and browser type-checking away from node:fs.
-  const spec = "node:fs/promises";
-  return (await import(spec)) as NodeFs;
-};
+const nodeFs = async (): Promise<NodeFs> => (await opaqueImport("node", ":fs/promises")) as NodeFs;
 
 const env = (name: string): string | undefined =>
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];

@@ -30,8 +30,8 @@ interface RolldownLog {
 type Rolldown = (options: {
   input: string;
   platform: "browser";
-  external: RegExp[];
-  onLog: (level: string, log: RolldownLog, fallback: (level: string, log: RolldownLog) => void) => void;
+  external?: (RegExp | string)[];
+  onLog: (level: string, log: RolldownLog) => void;
 }) => Promise<{
   write(options: Record<string, unknown>): Promise<unknown>;
   close(): Promise<void>;
@@ -59,11 +59,12 @@ async function bundle(out: string): Promise<void> {
     const build = await rolldown({
       input,
       platform: "browser",
-      external: [/^node:/],
-      // libv86.mjs probes crypto/fs/perf_hooks behind `typeof require` guards; unused in browsers.
-      onLog: (level, log, fallback) => {
-        if (log.code === "UNRESOLVED_IMPORT" && /'(crypto|fs|perf_hooks)'/.test(log.message)) return;
-        fallback(level, log);
+      // Only the v86 worker needs these: libv86.mjs's guarded Node probes, never run in a
+      // browser (see src/kernel/v86.worker.ts). The page bundle must resolve without them.
+      ...(name === "v86.worker" ? { external: [/^node:/, "crypto", "fs", "perf_hooks"] } : {}),
+      onLog: (level, log) => {
+        if (level !== "warn") return;
+        throw new Error(`browser test bundle ${name}: [${level}] ${log.code ?? ""} ${log.message}`);
       },
     });
     await build.write({ dir: out, format: "esm", entryFileNames: `${name}.js`, chunkFileNames: `${name}-[hash].js`, codeSplitting: false });
