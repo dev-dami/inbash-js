@@ -1,0 +1,59 @@
+/**
+ * Image loading for Node: a build.sh dist directory. `node:fs` is imported
+ * dynamically (variable specifier) so browser bundles never pull it in.
+ */
+import { resolveImage, type Artifact, type ImageManifest, type ImageSource, type ResolvedImage } from "../rootfs/image.ts";
+
+interface NodeFs {
+  readonly readFile: (path: string) => Promise<Uint8Array>;
+  readonly readdir: (path: string) => Promise<string[]>;
+  readonly stat: (path: string) => Promise<{ readonly mtimeMs: number }>;
+}
+
+const nodeFs = async (): Promise<NodeFs> => {
+  // Variable specifier: keeps bundlers and browser type-checking away from node:fs.
+  const spec = "node:fs/promises";
+  return (await import(spec)) as NodeFs;
+};
+
+const env = (name: string): string | undefined =>
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+
+/** INBASH_IMAGE, else the newest `~/.cache/inbash/images/alpine-*` holding a manifest.json. */
+export async function defaultImageDir(): Promise<string> {
+  const explicit = env("INBASH_IMAGE");
+  if (explicit !== undefined && explicit !== "") return explicit;
+  const home = env("HOME") ?? env("USERPROFILE");
+  if (home === undefined) throw new Error("no image: pass options.image or set INBASH_IMAGE");
+  const fs = await nodeFs();
+  const root = `${home}/.cache/inbash/images`;
+  let best: { dir: string; mtime: number } | null = null;
+  for (const name of await fs.readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith("alpine-")) continue;
+    const dir = `${root}/${name}`;
+    const st = await fs.stat(`${dir}/manifest.json`).catch(() => null);
+    if (st !== null && (best === null || st.mtimeMs > best.mtime)) best = { dir, mtime: st.mtimeMs };
+  }
+  if (best === null) throw new Error(`no image: pass options.image, set INBASH_IMAGE, or put a build in ${root}/alpine-*`);
+  return best.dir;
+}
+
+export async function loadImage(source: ImageSource | undefined): Promise<ResolvedImage> {
+  let dir: string;
+  if (source === undefined) dir = await defaultImageDir();
+  else if (typeof source === "object" && "dir" in source) dir = source.dir;
+  else return resolveImage(source);
+  const fs = await nodeFs();
+  const manifest = JSON.parse(new TextDecoder().decode(await fs.readFile(`${dir}/manifest.json`))) as ImageManifest;
+  return {
+    manifest,
+    load: async (artifact: Artifact) => {
+      const bytes = await fs.readFile(`${dir}/${artifact.path}`);
+      const copy = bytes.slice().buffer as ArrayBuffer;
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+      const sha = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+      if (sha !== artifact.sha256) throw new Error(`${artifact.path}: sha256 ${sha} != ${artifact.sha256}`);
+      return copy;
+    },
+  };
+}
