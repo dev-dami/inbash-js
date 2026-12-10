@@ -1,13 +1,15 @@
 /**
  * The synchronous core: one SQLite connection (sqlite-wasm oo1), prepared
  * statements cached per SQL text, transactions where atomicity matters.
- * Used in-process in Node (in-memory) and inside the browser worker (opfs-sahpool).
+ * Used in-process in Node (in-memory) and inside the browser db worker
+ * (opfs-sahpool for "persistent", in-memory for "memory").
  */
 import type { BindingSpec, Database, PreparedStatement, Sqlite3Static, SqlValue } from "@sqlite.org/sqlite-wasm";
 import type { EventType, RuntimeEvent } from "../../core/events.ts";
 import type { Json } from "../../core/ops.ts";
 import type { JobRow, RunRow } from "../cron.ts";
 import type { Entry, SetOptions } from "../storage.ts";
+import { opaqueImport } from "../../kernel/opaque-import.ts";
 import { canonicalJsonText, toJsonText } from "./json.ts";
 import { META_DDL, MIGRATIONS, SCHEMA_VERSION } from "./schema.ts";
 import {
@@ -591,9 +593,13 @@ export class SqliteDb implements DbApi {
 }
 
 let module: Promise<Sqlite3Static> | undefined;
-/** The sqlite-wasm module, initialised once per realm. Dynamic import keeps it out of the main bundle. */
+/**
+ * Node only: the sqlite-wasm module, initialised once per realm. Reached through
+ * `opaqueImport` so app bundlers never follow it; in browsers sqlite-wasm lives
+ * only inside the pre-bundled `db.worker.js` (see worker.ts).
+ */
 export function loadSqlite(): Promise<Sqlite3Static> {
-  module ??= import("@sqlite.org/sqlite-wasm").then((mod) => mod.default());
+  module ??= (opaqueImport("@sqlite.org/sqlite-wasm") as Promise<{ default: () => Promise<Sqlite3Static> }>).then((mod) => mod.default());
   return module;
 }
 
@@ -627,7 +633,7 @@ export function toAsyncDb(core: SqliteDb): Db {
   return { ...methods, close } as unknown as Db;
 }
 
-/** Node (and tests): same SQL, in-memory, no worker. */
+/** Node (and tests): same SQL, in-memory, no worker. Browsers use `openWorkerDb({ memory: true })`. */
 export async function createMemoryDb(options: { readonly now?: Clock } = {}): Promise<Db> {
   return toAsyncDb(openMemoryCore(await loadSqlite(), options.now ?? Date.now));
 }

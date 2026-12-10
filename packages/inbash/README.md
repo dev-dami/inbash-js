@@ -21,6 +21,27 @@ ESM only. Node 22 or later, or a modern browser bundler.
 
 SQLite (`@sqlite.org/sqlite-wasm`) is loaded with a dynamic `import()` the first time storage opens, so it is never in the main chunk.
 
+## Browser setup
+
+```ts
+import { boot, v86Driver } from "inbash";
+
+const runtime = await boot({
+  kernel: v86Driver({ wasmUrl: "/assets/v86.wasm" }),
+  image: { url: "/image/manifest.json" },
+});
+```
+
+- **v86 wasm.** Serve v86's `build/v86.wasm` (from the `v86` package) as a static file and pass its URL as `v86Driver({ wasmUrl })`. It is required in browsers; relative URLs resolve against the page.
+- **Image.** The guest image is never bundled. Serve the files `images/alpine/build.sh` produces and point `image: { url }` at its `manifest.json` (an optional `integrity` is checked). Fetched images are cached in OPFS.
+- **SQLite.** In browsers SQLite runs in a worker (`db.worker.js`). It loads `sqlite3.wasm` from next to that file, which Vite, webpack and Turbopack emit as an asset. If you serve it elsewhere, pass `sqliteWasmUrl`.
+- **Workers.** The runtime starts `v86.worker.js` and `db.worker.js` with `new Worker(new URL("./<file>", import.meta.url), { type: "module" })`, so bundlers that understand that form copy them for you. Without a bundler, serve `dist/` as-is.
+- **Storage.** `storage: "persistent"` (default) keeps SQLite and session snapshots in OPFS; `storage: "memory"` keeps nothing past the tab and creates no OPFS scope directory.
+
+## Licenses
+
+inbash is MIT. `dist/` bundles v86 (BSD-2-Clause) and `@sqlite.org/sqlite-wasm` (Apache-2.0); see `THIRD_PARTY_NOTICES.md`.
+
 ## License
 
 MIT
