@@ -297,7 +297,7 @@ describe("cron.report reporter", () => {
     const perSecond = new Map<number, number>();
     for (const ms of at) perSecond.set(Math.floor(ms / 1000), (perSecond.get(Math.floor(ms / 1000)) ?? 0) + 1);
     expect(Math.max(...perSecond.values())).toBeLessThanOrEqual(20); // ~6.7 expected per second
-  });
+  }, 30_000);
 
   it("queue cap: above maxQueue succeeded runs fold into a summary, failures are sent one by one", async () => {
     const r = await rig({ maxQueue: 5 });

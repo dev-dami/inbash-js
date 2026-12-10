@@ -72,7 +72,7 @@ export interface KernelAdapter {
   readonly channels?: Readonly<Record<string, BulkChannel>>;
 }
 
-/** The capabilities v86 + inbashd have today (users and bulk land with cards SEC and BR). */
+/** The capabilities v86 + inbashd have: users (SEC); no raw bulk channel. */
 export const V86_CAPS: Capabilities = {
   processes: true,
   signals: true,
@@ -80,6 +80,7 @@ export const V86_CAPS: Capabilities = {
   posix: true,
   users: true,
   networking: ["gateway", "fetch", "wisp"],
+  // false: both virtio-console ports carry the agent's own framing (bridge v2), so v86 has no free raw bulk channel to expose.
   bulk: false,
 };
 

@@ -98,6 +98,16 @@ describe("agentGuest bulk parser", () => {
   });
 });
 
+describe("agentGuest ack timeout", () => {
+  it("a SIG that is never acknowledged rejects instead of hanging; a late ACK is ignored", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver, { render: renderTemplate, ackTimeoutMs: 30 });
+    g.spawn({ id: "a", command: script("sleep 9") });
+    await expect(g.signal("a", "TERM")).rejects.toThrow(/no ACK/);
+    f.line("ACK a");
+  });
+});
+
 describe("agentGuest REAP", () => {
   it("settles every pending proc as KILL with a reason; pid rejects if it never came", async () => {
     const f = fakeDriver();

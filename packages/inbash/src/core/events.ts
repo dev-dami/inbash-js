@@ -34,7 +34,7 @@ export interface EventMap {
   };
   /** An Op was accepted for execution. Replaying these in order reproduces intent. */
   "op.dispatched": { readonly envelope: OpEnvelope };
-  "op.rejected": { readonly envelope: OpEnvelope; readonly error: SerializedError };
+  "op.rejected": { readonly envelope: OpEnvelope; readonly error: SerializedError; /** Denials coalesced into this event (guest RPC), including it. */ readonly count?: number };
 
   "machine.phase": { readonly phase: MachinePhase; readonly detail: string | null };
   "machine.role": { readonly role: "leader" | "follower"; readonly tabId: string };

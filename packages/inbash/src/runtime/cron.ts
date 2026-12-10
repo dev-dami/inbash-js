@@ -31,7 +31,7 @@ import type { CatchUp, Controller, Listener, Snapshot, Unsubscribe } from "../co
 import type { JobSpec, Trust } from "../core/ops.ts";
 import type { ReportOptions } from "./cron/report.ts";
 
-/** Includes JobSpec's `trust`/`grants` (DESIGNED, §11: default "agent"; ignored today). */
+/** Includes JobSpec's `trust`/`grants` (§11: default "agent", an agent run is confined to its `grants` and needs caps.users). */
 export type JobInput = Omit<JobSpec, "command"> & { readonly command: CommandInput };
 
 /** The row as persisted. Column names match the spec's jobs table, plus policy columns. */
