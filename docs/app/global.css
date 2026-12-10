@@ -245,6 +245,24 @@ pre {
   color: var(--ib-ink-2);
 }
 
+/* rail ledger (~270px): source, type and data each get a row */
+#nd-toc .ib-ledger {
+  font-size: 11px;
+  line-height: 1.45;
+}
+#nd-toc .ib-ledger-line {
+  grid-template-columns: 4ch minmax(0, 1fr);
+  grid-template-areas: "seq src" ". type" ". data";
+  column-gap: 8px;
+  padding: 3px 10px;
+}
+#nd-toc .ib-l-type,
+#nd-toc .ib-l-data {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* wide ledger (home): one row per event */
 @media (min-width: 900px) {
   .ib-hero-ledger .ib-ledger-line {
@@ -400,9 +418,11 @@ pre {
   --tw-prose-td-borders: var(--ib-rule);
   font-size: 17px;
   line-height: 1.65;
-  max-width: var(--ib-measure);
+  /* No cap on the body: code, tables and the diagram use the column's full
+     width; only running text holds the 68ch measure. */
+  max-width: none;
 }
-.prose :where(p, li) {
+.prose :where(p, li, h2, h3) {
   max-width: var(--ib-measure);
 }
 .prose :where(h2) {
