@@ -122,7 +122,9 @@ export function DevicePanel({ rt, shown }: { rt: FlyauxRuntime; shown: number })
       <p className="device-note">
         Search runs on a Linux machine inside this tab. The server only hands out sample fares; merging sellers, currency maths, sorting and caching happen here.
       </p>
-      {rt.setupError || rt.run?.error ? <p className="device-err">{rt.setupError ?? rt.run?.error}</p> : null}
+      {rt.boot.error || rt.setupError || rt.run?.error ? (
+        <p className="device-err" title={rt.boot.error instanceof Error ? rt.boot.error.stack : undefined}>{rt.boot.error ? `boot: ${rt.boot.error instanceof Error ? rt.boot.error.message : String(rt.boot.error)}` : (rt.setupError ?? rt.run?.error)}</p>
+      ) : null}
 
       <h3>Machine</h3>
       <dl className="kv">
