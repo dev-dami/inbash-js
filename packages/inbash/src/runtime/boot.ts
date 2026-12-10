@@ -134,7 +134,15 @@ export function create(options: BootOptions = {}): Runtime {
   const scope = options.scope ?? "default";
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      opened = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }) : createMemoryDb();
+      opened =
+        storage === "persistent"
+          ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }).then(async (d) => {
+              // seq restarts at 1 each session; drop the previous session's events so
+              // `history` stays one seq space and appends don't collide on seq.
+              await d.eventPrune(Number.MAX_SAFE_INTEGER);
+              return d;
+            })
+          : createMemoryDb();
       opened.then(resolveDb, rejectDb);
     }
     return opened;
