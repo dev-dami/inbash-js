@@ -41,14 +41,13 @@ export type {
 export { matches } from "./core/events.ts";
 export type { EventFilter, EventMap, EventStream, EventType, RuntimeEvent, RuntimeEventOf } from "./core/events.ts";
 export type { RuntimeSnapshot, RuntimeState } from "./core/state.ts";
-export { isOp, isEnvelope } from "./core/ops.ts";
+export { isOp } from "./core/ops.ts";
 export type { ExecSpec, JobSpec, Json, Op, OpEnvelope, OpName, OpResult, Origin, RequestSpec } from "./core/ops.ts";
 
 export { ExecError } from "./runtime/process.ts";
 export type { ExecController, ExecOptions, ExecResult, Process } from "./runtime/process.ts";
-export { nextFires, catchUpCount, ScheduleError } from "./runtime/cron.ts";
+export { nextFires, ScheduleError } from "./runtime/cron.ts";
 export type { CronController, Job, JobInput, JobRow, ReportOptions, RunRow } from "./runtime/cron.ts";
-export type { OutboxRow } from "./runtime/db/types.ts";
 export { StoreError } from "./runtime/storage.ts";
 export type { Entry, SetOptions, Store, StoreController } from "./runtime/storage.ts";
 export { NetError } from "./runtime/network.ts";

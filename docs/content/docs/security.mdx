@@ -79,7 +79,7 @@ An agent process cannot open the serial line, the bulk port or the agent's FIFOs
 | limit | default | set with |
 |---|---|---|
 | per agent run | 20 calls/s, burst 40 | `guestRpcRate: { perSecond, burst }` at boot; `grants.rate` per process |
-| all agent runs together | 200 calls/s, burst 400 | not a boot option today |
+| all agent runs together | 200 calls/s, burst 400 | `guestRpcRate.globalPerSecond` / `globalBurst` |
 
 ```ts
 import { Inbash } from "inbash";
