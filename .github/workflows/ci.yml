@@ -4,12 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Called by release.yml, which skips the browser and flyaux jobs (they key off github.ref_type, not an input).
   workflow_call:
-    inputs:
-      full:
-        description: Also run the browser and flyaux jobs (the release workflow skips them).
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -26,6 +22,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
       - run: pnpm -r build
+      - name: Generated version is committed
+        run: git diff --exit-code packages/inbash/src/version.ts
       - run: pnpm -r run typecheck
       - run: pnpm check:pkg
       - run: pnpm check:graph
@@ -83,7 +81,10 @@ jobs:
         timeout-minutes: 15
 
   browser:
-    if: inputs.full != false
+    # Skip only in the release call. Inside a called workflow `github.*` is the caller's context,
+    # so ref_type is "tag" for the release and "branch" for pull_request/push. (`inputs.full != false`
+    # was wrong: on pull_request/push the input is null, which coerces like false, so the job never ran.)
+    if: ${{ github.ref_type != 'tag' }}
     needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -104,7 +105,7 @@ jobs:
         timeout-minutes: 12
 
   flyaux:
-    if: inputs.full != false
+    if: ${{ github.ref_type != 'tag' }} # see the browser job
     needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 40

@@ -69,7 +69,7 @@ const runtime = await boot({
 - Closing the tab stops the machine; cron fires only while a tab is open.
 - One tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
 - Guest NIC modes can bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)); the agent uid pool is capped at 16 runs ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
-- No hosted default image or golden snapshot ([#7](https://github.com/dev-dami/inbash-js/issues/7)); the guest is emulated i386 and slow (Node cold boot 8-11 s).
+- The default image ships as `@inbash/image` on npm via jsDelivr (self-host with `image: { url }`; verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7))); no golden snapshot yet; the guest is emulated i386 and slow (Node cold boot 8-11 s).
 - See the [changelog](./CHANGELOG.md) for the full list.
 
 ## Licenses

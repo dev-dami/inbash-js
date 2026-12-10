@@ -16,6 +16,7 @@ First release of `inbash` and `@inbash/react`.
 - Snapshots: save and restore of the machine to skip cold boot.
 - Durable cron with catch-up, a report outbox for runs, and `inbash/server`, a reference receiver for reported runs.
 - `@inbash/react`: `InbashProvider`, `useBoot`, `useRuntime`, `useController`, `useVerbs`, `useEvents`, `useStoreKey`, `ControllerVerbs`, `EventLog`, `ProcessOutput`.
+- `@inbash/image`: the default Alpine image (kernel, initrd, BIOS, manifest) as an npm package; `inbash` fetches `https://cdn.jsdelivr.net/npm/@inbash/image@<version>/manifest.json` when no `image` option is given.
 - Package metadata, `publishConfig`, and a published manifest without the workspace-only `inbash-source` export condition.
 
 ### Known limits
@@ -25,7 +26,7 @@ First release of `inbash` and `@inbash/react`.
 - Agent uid pool: 16-run cap and quarantined uids until restart ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
 - v86 has no raw bulk channel; `V86_CAPS.bulk` is false ([#5](https://github.com/dev-dami/inbash-js/issues/5)).
 - The guest `inbash` CLI has no bounded lock wait ([#6](https://github.com/dev-dami/inbash-js/issues/6)).
-- No hosted default Alpine image or golden snapshot ([#7](https://github.com/dev-dami/inbash-js/issues/7)).
+- The default image ships as `@inbash/image` on npm (served via jsDelivr; GitHub release assets are a mirror). Verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7)). No golden snapshot yet.
 - Benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
 - fs watch limits, agent default cwd and docs nits ([#10](https://github.com/dev-dami/inbash-js/issues/10)).
 

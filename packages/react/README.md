@@ -54,7 +54,7 @@ Also exported: `useBoot` (boot progress and errors), `useMachine`, `useVerbs`, `
 ## Limits
 
 - The runtime runs in the browser tab; during server rendering `InbashProvider` renders `fallback` only.
-- The hooks inherit the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), no hosted default image ([#7](https://github.com/dev-dami/inbash-js/issues/7)). See the [changelog](./CHANGELOG.md).
+- The hooks inherit the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), the default image is served from npm via jsDelivr (verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7))). See the [changelog](./CHANGELOG.md).
 - `useBoot` reads its options once; changing them later does not reboot.
 
 ## License

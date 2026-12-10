@@ -54,8 +54,11 @@ export interface ResolveImageOptions {
   readonly signal?: AbortSignal;
 }
 
-/** Manifest of the GitHub release matching this package version (browsers' and Node's last-resort default). */
-export const DEFAULT_IMAGE_MANIFEST: string = `https://github.com/dev-dami/inbash-js/releases/download/v${VERSION}/manifest.json`;
+/**
+ * Manifest of the `@inbash/image` npm package matching this package version (browsers' and Node's
+ * last-resort default). jsDelivr serves npm files with CORS headers, which GitHub release downloads lack.
+ */
+export const DEFAULT_IMAGE_MANIFEST: string = `https://cdn.jsdelivr.net/npm/@inbash/image@${VERSION}/manifest.json`;
 
 /** OPFS directory holding fetched artifacts, one file per sha256. */
 const OPFS_CACHE_DIR = "inbash-images";

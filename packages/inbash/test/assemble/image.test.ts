@@ -34,11 +34,11 @@ describe("createImageLoader", () => {
 });
 
 describe("default image", () => {
-  const manifestUrl = `https://github.com/dev-dami/inbash-js/releases/download/v${VERSION}/manifest.json`;
+  const manifestUrl = `https://cdn.jsdelivr.net/npm/@inbash/image@${VERSION}/manifest.json`;
   const sha = async (b: Uint8Array<ArrayBuffer>) =>
     Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", b)), (x) => x.toString(16).padStart(2, "0")).join("");
 
-  it("builds the release URL from the package version", () => {
+  it("builds the jsDelivr @inbash/image URL from the package version", () => {
     expect(DEFAULT_IMAGE_MANIFEST).toBe(manifestUrl);
     expect(VERSION).toBe((JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version);
   });

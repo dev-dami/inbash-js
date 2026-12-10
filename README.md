@@ -53,7 +53,7 @@ The pages live in [`docs/content/docs`](docs/content/docs):
 - One tab per storage scope today ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
 - The guest is emulated i386 and slow. Cold boot in Node is 8-11 s; snapshot restore is about 1.5 s.
 - Guest network card modes can bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)); the default has no NIC.
-- No hosted default image or golden snapshot yet ([#7](https://github.com/dev-dami/inbash-js/issues/7)); benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
+- The default image ships as `@inbash/image` on npm and is served through jsDelivr; self-host with `image: { url }`. Browser CORS is verified on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7)). There is no golden snapshot yet; benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
 
 The full list is in the [changelog](CHANGELOG.md).
 

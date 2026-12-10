@@ -1,0 +1,30 @@
+@inbash/image
+=============
+
+The files authored in this repository (the package scripts, manifest layout and
+the guest agent, `inbashd`) are MIT licensed; see LICENSE.
+
+The image itself is a compiled Alpine Linux system. It contains the Linux kernel
+and many Alpine packages, each under its own licence (mostly GPL, MIT and BSD,
+plus OpenSSL/Apache-2.0, MPL and others). Those licences are not changed by this
+package. The packages are listed, with exact versions, in PACKAGES.txt (copied
+from images/alpine/dist/packages.txt at release time).
+
+Source code
+-----------
+
+Alpine builds every package from a published recipe (APKBUILD) and upstream
+sources. For the versions in PACKAGES.txt, the recipes are in Alpine's aports
+repository, on the branch for the Alpine release named by the alpine-release
+entry in PACKAGES.txt:
+
+  https://gitlab.alpinelinux.org/alpine/aports
+
+Upstream source tarballs are mirrored at https://dl-cdn.alpinelinux.org/alpine/
+(the distfiles listing). To get the corresponding source for any GPL component,
+take it from those locations, or open an issue at
+https://github.com/dev-dami/inbash-js/issues.
+
+The BIOS files (seabios.bin, vgabios.bin) are SeaBIOS and VGABIOS builds (LGPL)
+fetched at the commit recorded in manifest.json ("v86Commit"); see
+images/alpine/fetch-bios.sh in the repository.
