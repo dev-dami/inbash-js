@@ -71,15 +71,16 @@ export function EventLog({ children, ...options }: EventLogProps): ReactNode {
 }
 
 export interface ProcessOutputProps {
-  readonly process: Controller<"process">;
+  /** The process to show, e.g. one returned by `runtime.exec(...)`. */
+  readonly exec: Controller<"process">;
   /** Keep at most this many chunks. Default 2000. */
   readonly limit?: number;
 }
 
 /** A process's streamed output. Each chunk is a span with `data-stream="stdout" | "stderr"`. */
-export function ProcessOutput({ process, limit = 2000 }: ProcessOutputProps): ReactNode {
-  const snapshot = useController(process);
-  const chunks = useEvents({ filter: { source: process.id, types: ["process.output"] }, limit });
+export function ProcessOutput({ exec, limit = 2000 }: ProcessOutputProps): ReactNode {
+  const snapshot = useController(exec);
+  const chunks = useEvents({ filter: { source: exec.id, types: ["process.output"] }, limit });
   return (
     <pre data-kind="process" data-status={snapshot.status} aria-label={snapshot.label}>
       {chunks.map((event) =>

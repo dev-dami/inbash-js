@@ -14,7 +14,7 @@ export type InbashRuntime = Omit<Runtime, "process">;
 const RuntimeContext = createContext<InbashRuntime | undefined>(undefined);
 
 export interface Boot {
-  /** null until the effect has created it (always null on the server). */
+  /** null until the effect has acquired it (always null on the server). */
   readonly runtime: InbashRuntime | null;
   /** The machine controller's snapshot: `detail.phase`, `detail.image.bytesFetched/bytesTotal`, `detail.role`. */
   readonly machine: Snapshot<"machine"> | undefined;
@@ -22,10 +22,71 @@ export interface Boot {
   readonly error: unknown;
 }
 
+/** How long a runtime with no holders survives, so StrictMode and quick remounts reuse it. */
+const RELEASE_GRACE_MS = 1000;
+
+interface Held {
+  readonly key: string;
+  readonly runtime: InbashRuntime;
+  /** `machine.start()`; rejects when the boot failed. */
+  readonly started: Promise<unknown>;
+  refs: number;
+  releaseTimer: ReturnType<typeof setTimeout> | undefined;
+}
+
+// A runtime is one per scope anyway (the leader lock is per scope), so it is
+// owned here, outside React: booting a VM costs seconds and hundreds of MB, and
+// React may mount, unmount and remount an effect at will.
+const held = new Map<string, Held>();
+
+/** Internal: the scope's runtime, created and started only if none is held. */
+function acquireRuntime(options: BootOptions): Held {
+  const key = options.scope ?? "default";
+  const existing = held.get(key);
+  if (existing) {
+    clearTimeout(existing.releaseTimer);
+    existing.releaseTimer = undefined;
+    existing.refs += 1;
+    return existing;
+  }
+  const runtime: InbashRuntime = create(options);
+  const entry: Held = {
+    key,
+    runtime,
+    started: runtime.machine.start().catch((reason: unknown) => {
+      // Evict a failed boot so the next acquire retries; holders still see the error.
+      if (held.get(key) === entry) held.delete(key);
+      throw reason;
+    }),
+    refs: 1,
+    releaseTimer: undefined,
+  };
+  // Holders attach their own handlers; this keeps a failure with no holder left from going unhandled.
+  entry.started.catch(() => {});
+  held.set(key, entry);
+  return entry;
+}
+
+/** Internal: drop one hold; shut the runtime down if nobody re-acquires it within the grace delay. */
+function releaseRuntime(entry: Held): void {
+  entry.refs -= 1;
+  if (entry.refs > 0) return;
+  clearTimeout(entry.releaseTimer);
+  entry.releaseTimer = setTimeout(() => {
+    entry.releaseTimer = undefined;
+    if (entry.refs > 0) return;
+    if (held.get(entry.key) === entry) held.delete(entry.key);
+    void entry.runtime.shutdown();
+  }, RELEASE_GRACE_MS);
+}
+
 /**
- * Create a runtime on mount (client only), start its machine, shut it down on
- * unmount. `options` is read once, at mount; `null` boots nothing. StrictMode's
- * mount, unmount, mount shuts the first runtime down and keeps the second.
+ * Hold the runtime for `options.scope` (default "default") while mounted,
+ * creating and starting it only if no component holds it yet. Components with
+ * the same scope share one runtime. On unmount the runtime shuts down after a
+ * 1 s grace delay unless something re-acquires it, so StrictMode's mount,
+ * unmount, mount boots exactly once. A boot that rejects is evicted, so the
+ * next mount retries. `options` is read once, at mount; `null` holds nothing.
  */
 export function useBoot(options: BootOptions | null): Boot {
   const initial = useRef(options);
@@ -35,16 +96,16 @@ export function useBoot(options: BootOptions | null): Boot {
   useEffect(() => {
     if (!enabled) return;
     let live = true;
-    const created: InbashRuntime = create(initial.current ?? {});
-    setRuntime(created);
+    const entry = acquireRuntime(initial.current ?? {});
+    setRuntime(entry.runtime);
     setError(undefined);
-    created.machine.start().catch((reason: unknown) => {
+    entry.started.catch((reason: unknown) => {
       if (live) setError(reason);
     });
     return () => {
       live = false;
-      setRuntime((current) => (current === created ? null : current));
-      void created.shutdown();
+      setRuntime((current) => (current === entry.runtime ? null : current));
+      releaseRuntime(entry);
     };
   }, [enabled]);
   const machine = useController(runtime?.machine);

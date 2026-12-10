@@ -48,8 +48,8 @@ export class FakeController<K extends Kind> {
   readonly caps: Caps<K>;
   /** Verbs called, in order. */
   readonly calls: Verb[] = [];
-  /** When true, `inspect` returns a fresh object each call (same rev), to prove hooks gate on rev. */
-  freshObjects = false;
+  /** When true, the next verb rejects with `invalid-transition`, as if another tab got there first. */
+  rejectNext = false;
   #snapshot: Snapshot<K>;
   readonly #listeners = new Set<Listener<Snapshot<K>>>();
 
@@ -76,7 +76,7 @@ export class FakeController<K extends Kind> {
   readonly pause = (reason?: string): Promise<Snapshot<K>> => this.#verb("pause", reason);
   readonly resume = (reason?: string): Promise<Snapshot<K>> => this.#verb("resume", reason);
   readonly cancel = (reason?: string): Promise<Snapshot<K>> => this.#verb("cancel", reason);
-  readonly inspect = (): Snapshot<K> => (this.freshObjects ? { ...this.#snapshot } : this.#snapshot);
+  readonly inspect = (): Snapshot<K> => this.#snapshot;
   readonly observe = (listener: Listener<Snapshot<K>>): (() => void) => {
     this.#listeners.add(listener);
     return () => {
@@ -107,7 +107,9 @@ export class FakeController<K extends Kind> {
     void reason;
     this.calls.push(verb);
     const rule = TRANSITIONS[verb];
-    if (!rule.from.includes(this.#snapshot.status)) {
+    const raced = this.rejectNext;
+    this.rejectNext = false;
+    if (raced || !rule.from.includes(this.#snapshot.status)) {
       return Promise.reject(new ControllerError("invalid-transition", this.id, `${verb} from ${this.#snapshot.status}`));
     }
     this.commit({ status: rule.to });

@@ -1,41 +1,59 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BootOptions } from "inbash";
 import { InbashProvider, useBoot, useMachine } from "../src/index.ts";
 import { FakeRuntime, machineDetail } from "./fake.ts";
 
 // `create` is the one seam out of this package: it would boot v86. Everything else stays real.
 const created: FakeRuntime[] = [];
+let failNextBoot = false;
 vi.mock("inbash", async (importOriginal) => ({
   ...(await importOriginal<typeof import("inbash")>()),
   create: () => {
     const runtime = new FakeRuntime();
+    // A machine already running rejects `start` with invalid-transition: a failed boot.
+    if (failNextBoot) runtime.machine.commit({ status: "running" });
+    failNextBoot = false;
     created.push(runtime);
     return runtime;
   },
 }));
 
-function Progress(): React.ReactNode {
-  const { machine } = useBoot({ memory: 128 * 1024 * 1024 });
+const GRACE = 1000;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  created.length = 0;
+  failNextBoot = false;
+});
+
+afterEach(() => {
+  // Unmount everything, then let every grace timer fire so no runtime leaks into the next test.
+  cleanup();
+  vi.runOnlyPendingTimers();
+  vi.useRealTimers();
+});
+
+function Progress({ options = { memory: 128 * 1024 * 1024 } }: { readonly options?: BootOptions }): React.ReactNode {
+  const { machine, error } = useBoot(options);
+  if (error) return <p>boot failed</p>;
   if (!machine) return <p>no machine</p>;
   const { phase, image } = machine.detail;
   return <progress data-phase={phase} data-status={machine.status} value={image.bytesFetched} max={image.bytesTotal ?? 1} />;
 }
 
 describe("useBoot", () => {
-  it("creates and starts one live runtime under StrictMode, follows the machine phase, shuts down on unmount", () => {
-    created.length = 0;
-    const { unmount } = render(
+  it("creates and starts exactly one runtime under StrictMode and follows the machine phase", () => {
+    render(
       <StrictMode>
         <Progress />
       </StrictMode>,
     );
-    // StrictMode mounted twice: the first runtime is already shut down, the second is live.
-    expect(created).toHaveLength(2);
-    const [first, live] = created as [FakeRuntime, FakeRuntime];
-    expect(first.shutdowns).toBe(1);
-    expect(live.shutdowns).toBe(0);
+    expect(created).toHaveLength(1);
+    const [live] = created as [FakeRuntime];
     expect(live.machine.calls).toEqual(["start"]);
+    expect(live.shutdowns).toBe(0);
 
     const bar = screen.getByRole("progressbar");
     expect(bar.getAttribute("data-status")).toBe("running");
@@ -44,10 +62,81 @@ describe("useBoot", () => {
     expect(bar.getAttribute("value")).toBe("5");
     act(() => live.machine.commit({ detail: { ...machineDetail, phase: "ready" } }));
     expect(bar.getAttribute("data-phase")).toBe("ready");
+  });
 
+  it("shuts down after the grace delay on unmount, not before", () => {
+    const { unmount } = render(<Progress />);
+    const [live] = created as [FakeRuntime];
     unmount();
-    expect(live.shutdowns).toBe(1);
     expect(live.machine.listenerCount).toBe(0);
+    vi.advanceTimersByTime(GRACE - 1);
+    expect(live.shutdowns).toBe(0);
+    vi.advanceTimersByTime(1);
+    expect(live.shutdowns).toBe(1);
+  });
+
+  it("reuses the same runtime when remounted within the grace delay", () => {
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE / 2);
+    render(<Progress />);
+    vi.advanceTimersByTime(GRACE * 2);
+    expect(created).toHaveLength(1);
+    expect(created[0]?.shutdowns).toBe(0);
+    expect(created[0]?.machine.calls).toEqual(["start"]);
+  });
+
+  it("boots a fresh runtime when remounted after the grace delay", () => {
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE);
+    render(<Progress />);
+    expect(created).toHaveLength(2);
+    expect(created[0]?.shutdowns).toBe(1);
+  });
+
+  it("evicts a runtime whose boot rejected, so the next mount retries", async () => {
+    failNextBoot = true;
+    const first = render(<Progress />);
+    await act(async () => {});
+    expect(screen.getByText("boot failed")).toBeTruthy();
+    // A new mount retries at once, even while the failed holder is still mounted.
+    render(<Progress />);
+    expect(created).toHaveLength(2);
+    expect(created[1]?.machine.calls).toEqual(["start"]);
+    first.unmount();
+    vi.advanceTimersByTime(GRACE);
+    expect(created[0]?.shutdowns).toBe(1);
+    expect(created[1]?.shutdowns).toBe(0);
+  });
+
+  it("shares one runtime between components with the same scope, separate ones per scope", () => {
+    const { unmount } = render(
+      <>
+        <Progress options={{ scope: "a" }} />
+        <Progress options={{ scope: "a" }} />
+        <Progress options={{ scope: "b" }} />
+      </>,
+    );
+    expect(created).toHaveLength(2);
+    expect(created[0]?.machine.calls).toEqual(["start"]);
+    unmount();
+    vi.advanceTimersByTime(GRACE);
+    expect(created.map((r) => r.shutdowns)).toEqual([1, 1]);
+  });
+
+  it("keeps the shared runtime while any holder is mounted", () => {
+    function Two({ both }: { readonly both: boolean }): React.ReactNode {
+      return (
+        <>
+          <Progress />
+          {both ? <Progress /> : null}
+        </>
+      );
+    }
+    const { rerender } = render(<Two both />);
+    rerender(<Two both={false} />);
+    vi.advanceTimersByTime(GRACE * 2);
+    expect(created).toHaveLength(1);
+    expect(created[0]?.shutdowns).toBe(0);
   });
 });
 
@@ -68,17 +157,19 @@ describe("<InbashProvider>", () => {
       </InbashProvider>,
     );
     expect(screen.getByText("down")).toBeTruthy();
+    expect(created).toHaveLength(0);
   });
 
   it("boots its own runtime when given options", () => {
-    created.length = 0;
     function Phase(): React.ReactNode {
       return <p>{useMachine().status}</p>;
     }
     render(
-      <InbashProvider options={{ storage: "memory" }} fallback={<p>booting</p>}>
-        <Phase />
-      </InbashProvider>,
+      <StrictMode>
+        <InbashProvider options={{ storage: "memory" }} fallback={<p>booting</p>}>
+          <Phase />
+        </InbashProvider>
+      </StrictMode>,
     );
     expect(created).toHaveLength(1);
     expect(screen.getByText("running")).toBeTruthy();

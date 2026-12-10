@@ -1,6 +1,6 @@
 import { act, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EventLog, InbashProvider, ProcessOutput, useEvents } from "../src/index.ts";
 import { fakeController, FakeRuntime, processDetail } from "./fake.ts";
 
@@ -46,6 +46,52 @@ describe("useEvents", () => {
     unmount();
     expect(runtime.events.subscriberCount).toBe(0);
   });
+
+  it("keeps only the newest `limit` events", () => {
+    const runtime = new FakeRuntime();
+    for (let i = 0; i < 5; i++) runtime.events.emit("process:1", "process.spawned", { pid: i });
+    render(
+      <InbashProvider runtime={runtime}>
+        <EventLog limit={2} />
+      </InbashProvider>,
+    );
+    expect(seqs()).toEqual(["4", "5"]);
+    act(() => runtime.events.emit("process:1", "process.signalled", { signal: "STOP" }));
+    expect(seqs()).toEqual(["5", "6"]);
+  });
+
+  it("resubscribes when the filter changes by value, not on a new object with the same value", () => {
+    const runtime = new FakeRuntime();
+    runtime.events.emit("process:1", "process.spawned", { pid: 1 });
+    runtime.events.emit("job:a", "job.missed", { count: 1, firstAt: 0, lastAt: 0, ran: 1 });
+    const subscribe = vi.spyOn(runtime.events, "subscribe");
+    const { rerender } = render(
+      <InbashProvider runtime={runtime}>
+        <EventLog filter={{ kind: "job" }} />
+      </InbashProvider>,
+    );
+    expect(seqs()).toEqual(["2"]);
+    const afterMount = subscribe.mock.calls.length;
+    rerender(
+      <InbashProvider runtime={runtime}>
+        <EventLog filter={{ kind: "job" }} />
+      </InbashProvider>,
+    );
+    expect(subscribe.mock.calls.length).toBe(afterMount);
+    rerender(
+      <InbashProvider runtime={runtime}>
+        <EventLog filter={{ kind: "process" }} />
+      </InbashProvider>,
+    );
+    expect(subscribe.mock.calls.length).toBe(afterMount + 1);
+    expect(runtime.events.subscriberCount).toBe(1);
+    expect(seqs()).toEqual(["1"]);
+    act(() => {
+      runtime.events.emit("job:a", "job.missed", { count: 1, firstAt: 0, lastAt: 0, ran: 1 });
+      runtime.events.emit("process:1", "process.signalled", { signal: "STOP" });
+    });
+    expect(seqs()).toEqual(["1", "4"]);
+  });
 });
 
 describe("<ProcessOutput>", () => {
@@ -54,7 +100,7 @@ describe("<ProcessOutput>", () => {
     const proc = fakeController("process", processDetail, { name: "7", status: "running" });
     render(
       <InbashProvider runtime={runtime}>
-        <ProcessOutput process={proc} />
+        <ProcessOutput exec={proc} />
       </InbashProvider>,
     );
     act(() => {

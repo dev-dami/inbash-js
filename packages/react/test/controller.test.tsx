@@ -1,12 +1,11 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ControllerVerbs, useController } from "../src/index.ts";
 import { fakeController, processDetail } from "./fake.ts";
 
 describe("useController", () => {
   it("re-renders only when the snapshot rev changes", () => {
     const proc = fakeController("process", processDetail);
-    proc.freshObjects = true; // a sloppy controller: new object per inspect, same rev
     let renders = 0;
     function Probe(): React.ReactNode {
       renders += 1;
@@ -41,7 +40,7 @@ describe("useController", () => {
 describe("<ControllerVerbs>", () => {
   function buttons(): Record<string, boolean> {
     return Object.fromEntries(
-      screen.getAllByRole("button").map((b) => [b.getAttribute("data-verb") ?? "", !(b as HTMLButtonElement).disabled]),
+      screen.getAllByRole("button").map((b) => [b.getAttribute("data-verb") ?? "", b.getAttribute("aria-disabled") !== "true"]),
     );
   }
 
@@ -70,14 +69,86 @@ describe("<ControllerVerbs>", () => {
     expect(buttons()).toEqual({ start: true, pause: false, resume: false, cancel: true });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /spawn/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Start" }));
     });
     expect(buttons()).toEqual({ start: false, pause: true, resume: false, cancel: true });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /SIGSTOP/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Pause" }));
     });
     expect(screen.getByRole("group").getAttribute("data-status")).toBe("paused");
     expect(buttons()).toEqual({ start: false, pause: false, resume: true, cancel: true });
+  });
+
+  it("names buttons by verb, puts the kind's semantics in the description", () => {
+    const proc = fakeController("process", processDetail, { status: "running" });
+    render(<ControllerVerbs controller={proc} />);
+    const pause = screen.getByRole("button", { name: "Pause" });
+    expect(pause.getAttribute("title")).toBe("SIGSTOP");
+  });
+
+  it("keeps keyboard focus on a button its verb just made unavailable, and ignores clicks on it", async () => {
+    const proc = fakeController("process", processDetail, { status: "running" });
+    render(<ControllerVerbs controller={proc} />);
+    const pause = screen.getByRole("button", { name: "Pause" });
+    pause.focus();
+    await act(async () => {
+      fireEvent.click(pause);
+    });
+    expect(pause.getAttribute("aria-disabled")).toBe("true");
+    expect(pause.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(pause);
+
+    await act(async () => {
+      fireEvent.click(pause);
+    });
+    expect(proc.calls).toEqual(["pause"]);
+  });
+
+  describe("verb errors", () => {
+    // Node's process, typed locally: this package has no @types/node.
+    const process = (globalThis as unknown as { process: { on(e: "unhandledRejection", f: (r: unknown) => void): void; off(e: "unhandledRejection", f: (r: unknown) => void): void } }).process;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    afterEach(() => {
+      process.off("unhandledRejection", onUnhandled);
+      unhandled.length = 0;
+      vi.unstubAllGlobals();
+    });
+
+    async function raceToInvalid(proc: ReturnType<typeof fakeController<"process">>): Promise<void> {
+      // Stands in for a race: the controller moved between render and click, so the verb rejects.
+      proc.rejectNext = true;
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Start" }));
+        await Promise.resolve();
+      });
+    }
+
+    it("hands a rejected verb to onError", async () => {
+      process.on("unhandledRejection", onUnhandled);
+      const proc = fakeController("process", processDetail);
+      const onError = vi.fn();
+      render(<ControllerVerbs controller={proc} onError={onError} />);
+      await raceToInvalid(proc);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: "invalid-transition" });
+      expect(unhandled).toEqual([]);
+    });
+
+    it("reports a rejected verb through reportError when there is no onError", async () => {
+      process.on("unhandledRejection", onUnhandled);
+      const reportError = vi.fn();
+      vi.stubGlobal("reportError", reportError);
+      const proc = fakeController("process", processDetail);
+      render(<ControllerVerbs controller={proc} />);
+      await raceToInvalid(proc);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(reportError).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+    });
   });
 });
