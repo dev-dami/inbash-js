@@ -12,6 +12,9 @@
  *  - memory must exceed 64 MB + initrd size (initrd is loaded at a fixed 64 MB).
  *  - serial round trip median 10 ms; stop()/run() of the whole VM works.
  *  - guest HTTP works via relay "fetch" after `modprobe virtio_net` + static IP; DHCP fails.
+ *  - K1: v86's UART has no baud throttle, but serial carries only ~136 KiB/s of payload
+ *    (guest 8250 driver cost; host per-byte events ~1% of host CPU). virtio-console port 0
+ *    (guest /dev/hvc0, `virtio_console.ko`) carries ~1.2 MiB/s with 64 KiB writes: `onBulk`.
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
@@ -52,6 +55,12 @@ export interface KernelDriver {
   readonly serialWrite: (data: string) => void;
   /** Bytes from serial0, in order, latin1-decoded chunks. */
   readonly onSerial: (listener: (chunk: string) => void) => Unsubscribe;
+  /**
+   * Bytes from the bulk channel (virtio-console port 0, guest /dev/hvc0), in order.
+   * Delivery is ordered with `onSerial` by arrival: bytes the guest wrote to hvc0
+   * before a serial line are delivered before that line.
+   */
+  readonly onBulk: (listener: (bytes: Uint8Array) => void) => Unsubscribe;
   /** v86 `save_state()`: whole machine, RAM and initramfs included (~56 MB @128 MB). */
   readonly saveState: () => Promise<ArrayBuffer>;
 }
@@ -68,11 +77,178 @@ export class KernelError extends Error {
   }
 }
 
+/** Driver identity; part of the snapshot key. */
+export const V86_DRIVER_NAME = "v86@0.5.494";
+
+const MIB = 1024 * 1024;
+
 /**
  * Real v86, in-process in Node; inside a dedicated Worker in browsers (keeps the
  * main thread free). Loads `v86` lazily so `inbash/command` users never pay for it.
+ *
+ * K1 ships the in-process path for both environments; `worker: true` is reserved
+ * for card B (boot) and currently rejects.
  */
 export function v86Driver(options?: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriverFactory {
-  void options;
-  throw new Error("not implemented");
+  return () => createV86Driver(options ?? {});
+}
+
+type V86Instance = import("v86").V86;
+
+async function locateWasm(explicit: string | undefined): Promise<string> {
+  if (explicit !== undefined) return explicit;
+  const proc = (globalThis as { process?: { versions?: { node?: string } } }).process;
+  if (typeof proc?.versions?.node !== "string") throw new KernelError("bios", "v86Driver: pass options.wasmUrl in browsers");
+  // Variable specifier: keeps bundlers and browser type-checking away from node:module.
+  const nodeModule = "node:module";
+  const { createRequire } = (await import(nodeModule)) as {
+    createRequire: (url: string) => { resolve: (id: string) => string };
+  };
+  const require = createRequire(import.meta.url);
+  return require.resolve("v86/build/v86.wasm");
+}
+
+function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriver {
+  let emulator: V86Instance | null = null;
+  let destroyed = false;
+  const listeners = new Set<(chunk: string) => void>();
+  const bulkListeners = new Set<(bytes: Uint8Array) => void>();
+  // Serial bytes arrive one event per byte, bulk bytes one event per virtqueue buffer.
+  // Both go into one queue in arrival order and are delivered per macrotask, serial
+  // runs batched into latin1 chunks.
+  let queue: (number | Uint8Array)[] = [];
+  let scheduled = false;
+  const flush = (): void => {
+    scheduled = false;
+    const items = queue;
+    queue = [];
+    let run: number[] = [];
+    const emitSerial = (): void => {
+      if (run.length === 0) return;
+      let chunk = "";
+      for (let i = 0; i < run.length; i += 8192) chunk += String.fromCharCode(...run.slice(i, i + 8192));
+      run = [];
+      for (const listener of listeners) listener(chunk);
+    };
+    for (const item of items) {
+      if (typeof item === "number") {
+        run.push(item);
+        continue;
+      }
+      emitSerial();
+      for (const listener of bulkListeners) listener(item);
+    }
+    emitSerial();
+  };
+  const enqueue = (item: number | Uint8Array): void => {
+    queue.push(item);
+    if (!scheduled) {
+      scheduled = true;
+      setTimeout(flush, 0);
+    }
+  };
+  const live = (): V86Instance => {
+    if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
+    if (emulator === null) throw new KernelError("boot-timeout", "kernel not booted");
+    return emulator;
+  };
+
+  const boot = async (o: KernelBootOptions): Promise<void> => {
+    if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
+    if (emulator !== null) throw new Error("v86Driver: already booted");
+    if (options.worker === true) throw new Error("v86Driver: worker mode is not implemented yet");
+    const m = o.image.manifest;
+    if (o.memoryBytes <= 64 * MIB + m.initrd.bytes) {
+      throw new KernelError("memory", `memoryBytes ${o.memoryBytes} must exceed 64 MiB + initrd (${m.initrd.bytes} bytes)`);
+    }
+    const [{ V86 }, wasmPath, kernel, initrd, seabios, vgabios] = await Promise.all([
+      import("v86"),
+      locateWasm(options.wasmUrl),
+      o.image.load(m.kernel),
+      o.image.load(m.initrd),
+      o.image.load(m.bios.seabios).catch((e: unknown) => {
+        throw new KernelError("bios", `cannot load SeaBIOS: ${String(e)}`);
+      }),
+      o.image.load(m.bios.vgabios).catch((e: unknown) => {
+        throw new KernelError("bios", `cannot load VGA BIOS: ${String(e)}`);
+      }),
+    ]);
+    o.signal?.throwIfAborted();
+    const net =
+      o.network.mode === "fetch"
+        ? { net_device: { type: "virtio", relay_url: "fetch", ...(o.network.proxy ? { cors_proxy: o.network.proxy } : {}) } }
+        : o.network.mode === "wisp"
+          ? { net_device: { type: "virtio", relay_url: o.network.url } }
+          : {};
+    const emu = new V86({
+      wasm_path: wasmPath,
+      bios: { buffer: seabios },
+      vga_bios: { buffer: vgabios },
+      memory_size: o.memoryBytes,
+      vga_memory_size: 2 * MIB,
+      bzimage: { buffer: kernel },
+      initrd: { buffer: initrd },
+      cmdline: m.cmdline,
+      autostart: true,
+      disable_keyboard: true,
+      disable_mouse: true,
+      disable_speaker: true,
+      // Bulk channel (onBulk). v86 0.5.494 exposes 4 console ports; inbashd uses port 0.
+      virtio_console: { type: "none" },
+      ...(o.state ? { initial_state: { buffer: o.state } } : {}),
+      ...net,
+    } as ConstructorParameters<typeof V86>[0]);
+    emulator = emu;
+    emu.add_listener("serial0-output-byte", enqueue);
+    emu.add_listener("virtio-console0-output-bytes", enqueue);
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        void destroy();
+        reject(o.signal?.reason ?? new Error("aborted"));
+      };
+      o.signal?.addEventListener("abort", onAbort, { once: true });
+      emu.add_listener("emulator-ready", () => {
+        o.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      });
+    });
+  };
+
+  const destroy = async (): Promise<void> => {
+    if (destroyed) return;
+    destroyed = true;
+    listeners.clear();
+    bulkListeners.clear();
+    const emu = emulator;
+    emulator = null;
+    if (emu !== null) await emu.destroy();
+  };
+
+  return {
+    name: V86_DRIVER_NAME,
+    boot,
+    halt: async () => {
+      await live().stop();
+    },
+    run: async () => {
+      await live().run();
+    },
+    destroy,
+    serialWrite: (data) => {
+      live().serial0_send(data);
+    },
+    onSerial: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    onBulk: (listener) => {
+      bulkListeners.add(listener);
+      return () => {
+        bulkListeners.delete(listener);
+      };
+    },
+    saveState: async () => live().save_state(),
+  };
 }

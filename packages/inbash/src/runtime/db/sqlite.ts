@@ -17,6 +17,7 @@ import {
   type DbApi,
   type DbMethod,
   type EventQuery,
+  type JobCounters,
   type KvExpired,
   type KvSetResult,
   type RunClaim,
@@ -41,8 +42,12 @@ const METHOD_SET: { readonly [K in DbMethod]: true } = {
   jobGet: true,
   jobList: true,
   jobDelete: true,
+  jobAddCounters: true,
   runClaim: true,
   runSettle: true,
+  runRenewLease: true,
+  runSetProcess: true,
+  runsPendingRetry: true,
   runsExpired: true,
   runHistory: true,
   eventAppend: true,
@@ -96,6 +101,8 @@ function toJob(row: Row): JobRow {
     last_run: numOrNull(row, "last_run"),
     status: str(row, "status") as JobRow["status"],
     retries: num(row, "retries"),
+    missed: num(row, "missed"),
+    skipped: num(row, "skipped"),
     updated_at: num(row, "updated_at"),
   };
 }
@@ -112,6 +119,7 @@ function toRun(row: Row): RunRow {
     started_at: numOrNull(row, "started_at"),
     ended_at: numOrNull(row, "ended_at"),
     exit_code: numOrNull(row, "exit_code"),
+    retry_at: numOrNull(row, "retry_at"),
   };
 }
 
@@ -129,8 +137,8 @@ function isInt(n: number, min: number): boolean {
   return Number.isSafeInteger(n) && n >= min;
 }
 
-const JOB_COLS = "id, schedule, command, next_run, last_run, status, retries, tz, catch_up, max_retries, backoff_ms, timeout_ms, updated_at";
-const RUN_COLS = "job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until, started_at, ended_at, exit_code";
+const JOB_COLS = "id, schedule, command, next_run, last_run, status, retries, tz, catch_up, max_retries, backoff_ms, timeout_ms, missed, skipped, updated_at";
+const RUN_COLS = "job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until, started_at, ended_at, exit_code, retry_at";
 
 export class SqliteDb implements DbApi {
   readonly #db: Database;
@@ -240,8 +248,9 @@ export class SqliteDb implements DbApi {
   }
 
   /** Deletes a visible row. Expired rows are left for `kvSweep` to report. */
-  kvDelete(ns: string, key: string): boolean {
-    return this.#run("DELETE FROM kv WHERE ns = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)", [ns, key, this.#now()]) > 0;
+  kvDelete(ns: string, key: string): { deleted: boolean; rev: number } {
+    const row = this.#all("DELETE FROM kv WHERE ns = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?) RETURNING rev", [ns, key, this.#now()])[0];
+    return row === undefined ? { deleted: false, rev: 0 } : { deleted: true, rev: num(row, "rev") };
   }
 
   kvList(ns: string, options: { readonly prefix?: string; readonly limit?: number } = {}): readonly Entry[] {
@@ -268,12 +277,12 @@ export class SqliteDb implements DbApi {
     }));
   }
 
-  /** Inserts or updates a job. On update `last_run` is kept: `runClaim` owns it. */
+  /** Inserts or updates a job. On update `last_run` (owned by `runClaim`) and the counters (owned by `jobAddCounters`) are kept. */
   jobUpsert(row: JobRow): void {
     const command = canonicalJsonText(row.command);
     const catchUp = canonicalJsonText(row.catch_up);
     this.#run(
-      `INSERT INTO jobs (${JOB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO jobs (${JOB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET schedule = excluded.schedule, command = excluded.command,
          next_run = excluded.next_run, status = excluded.status,
          retries = excluded.retries, tz = excluded.tz, catch_up = excluded.catch_up,
@@ -292,6 +301,8 @@ export class SqliteDb implements DbApi {
         row.max_retries,
         row.backoff_ms,
         row.timeout_ms,
+        row.missed,
+        row.skipped,
         row.updated_at,
       ],
     );
@@ -311,6 +322,15 @@ export class SqliteDb implements DbApi {
       this.#run("DELETE FROM runs WHERE job_id = ?", [id]);
       return this.#run("DELETE FROM jobs WHERE id = ?", [id]) > 0;
     });
+  }
+
+  jobAddCounters(id: string, counters: JobCounters): boolean {
+    const missed = counters.missed ?? 0;
+    const skipped = counters.skipped ?? 0;
+    if (!isInt(missed, 0) || !isInt(skipped, 0)) throw new DbError("invalid", "counters must be non-negative integers");
+    return (
+      this.#run("UPDATE jobs SET missed = missed + ?, skipped = skipped + ?, updated_at = ? WHERE id = ?", [missed, skipped, this.#now(), id]) > 0
+    );
   }
 
   /**
@@ -337,14 +357,51 @@ export class SqliteDb implements DbApi {
     });
   }
 
-  runSettle(key: RunKey, outcome: RunOutcome): boolean {
+  runSettle(key: RunKey, outcome: RunOutcome, retryAt: number | null = null): boolean {
+    if (retryAt !== null && !isInt(retryAt, 0)) throw new DbError("invalid", "retryAt must be a non-negative integer");
     return (
       this.#run(
-        `UPDATE runs SET status = ?, exit_code = ?, ended_at = ?, lease_until = NULL
+        `UPDATE runs SET status = ?, exit_code = ?, ended_at = ?, lease_until = NULL, retry_at = ?
          WHERE job_id = ? AND scheduled_for = ? AND attempt = ? AND status = 'running'`,
-        [outcome.status, outcome.exit_code ?? null, this.#now(), key.job_id, key.scheduled_for, key.attempt],
+        [outcome.status, outcome.exit_code ?? null, this.#now(), retryAt, key.job_id, key.scheduled_for, key.attempt],
       ) > 0
     );
+  }
+
+  runRenewLease(key: RunKey, leaseTab: string, leaseUntil: number): boolean {
+    if (!isInt(leaseUntil, 0)) throw new DbError("invalid", "leaseUntil must be a non-negative integer");
+    return (
+      this.#run(
+        `UPDATE runs SET lease_until = ?
+         WHERE job_id = ? AND scheduled_for = ? AND attempt = ? AND status = 'running' AND lease_tab = ?`,
+        [leaseUntil, key.job_id, key.scheduled_for, key.attempt, leaseTab],
+      ) > 0
+    );
+  }
+
+  runSetProcess(key: RunKey, processId: string): boolean {
+    return (
+      this.#run(
+        `UPDATE runs SET process_id = ?
+         WHERE job_id = ? AND scheduled_for = ? AND attempt = ? AND status = 'running'`,
+        [processId, key.job_id, key.scheduled_for, key.attempt],
+      ) > 0
+    );
+  }
+
+  runsPendingRetry(now: number): readonly RunRow[] {
+    const cols = RUN_COLS.split(", ").map((c) => `r.${c}`).join(", ");
+    return this.#all(
+      `SELECT ${cols} FROM runs r JOIN jobs j ON j.id = r.job_id
+       WHERE r.status IN ('failed', 'interrupted') AND r.attempt < j.max_retries AND j.status = 'active'
+         AND (
+           r.retry_at <= ?1
+           OR (r.retry_at IS NULL AND r.status = 'interrupted' AND coalesce(r.ended_at, r.started_at) >= ?1 - 86400000)
+         )
+         AND NOT EXISTS (SELECT 1 FROM runs l WHERE l.job_id = r.job_id AND l.scheduled_for = r.scheduled_for AND l.attempt > r.attempt)
+       ORDER BY coalesce(r.retry_at, r.ended_at, 0), r.job_id, r.scheduled_for, r.attempt`,
+      [now],
+    ).map(toRun);
   }
 
   runsExpired(): readonly RunRow[] {

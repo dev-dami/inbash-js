@@ -54,6 +54,12 @@ export const MIGRATIONS: readonly string[] = [
     data TEXT NOT NULL
   );
   `,
+  `
+  ALTER TABLE jobs ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE jobs ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE runs ADD COLUMN retry_at INTEGER;
+  CREATE INDEX runs_retry ON runs (status, job_id, scheduled_for, attempt) WHERE status IN ('failed', 'interrupted');
+  `,
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;

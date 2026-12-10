@@ -38,6 +38,11 @@ export interface RunOutcome {
   readonly exit_code?: number | null;
 }
 
+export interface JobCounters {
+  readonly missed?: number;
+  readonly skipped?: number;
+}
+
 export interface EventQuery {
   /** Exclusive lower bound on seq. Default 0. */
   readonly after?: number;
@@ -54,7 +59,8 @@ export interface DbApi {
   readonly kvGet: (ns: string, key: string) => Entry | undefined;
   /** Throws DbError "not-json" for values JSON cannot represent exactly. */
   readonly kvSet: (ns: string, key: string, value: Json, options?: SetOptions) => KvSetResult;
-  readonly kvDelete: (ns: string, key: string) => boolean;
+  /** `rev` is the revision of the deleted visible row, 0 when nothing was deleted. */
+  readonly kvDelete: (ns: string, key: string) => { readonly deleted: boolean; readonly rev: number };
   readonly kvList: (ns: string, options?: { readonly prefix?: string; readonly limit?: number }) => readonly Entry[];
   readonly kvClear: (ns: string) => number;
   /** Delete expired rows; returns what was deleted. */
@@ -66,11 +72,29 @@ export interface DbApi {
   readonly jobList: () => readonly JobRow[];
   /** Deletes the job and all its runs. */
   readonly jobDelete: (id: string) => boolean;
+  /** Adds to the job's missed/skipped counters (non-negative integers). False if no such job. */
+  readonly jobAddCounters: (id: string, counters: JobCounters) => boolean;
 
   /** Insert a running run; false if (job_id, scheduled_for, attempt) already exists. */
   readonly runClaim: (claim: RunClaim) => boolean;
-  /** Move a running run to a final status; false if it was not running. */
-  readonly runSettle: (key: RunKey, outcome: RunOutcome) => boolean;
+  /**
+   * Move a running run to a final status; false if it was not running.
+   * `retryAt` (ms) records when the retry this settle schedules is due.
+   */
+  readonly runSettle: (key: RunKey, outcome: RunOutcome, retryAt?: number | null) => boolean;
+  /** Heartbeat: set lease_until only if the run is running and `leaseTab` holds the lease. */
+  readonly runRenewLease: (key: RunKey, leaseTab: string, leaseUntil: number) => boolean;
+  /** Record the process of a running run; false if it is not running. */
+  readonly runSetProcess: (key: RunKey, processId: string) => boolean;
+  /**
+   * Durable retry queue: failed/interrupted runs of `active` jobs with `attempt < jobs.max_retries`,
+   * no later attempt row for the same fire, and `retry_at` not null and <= `now`.
+   * Contract: callers must pass `retryAt` on every settle that wants a retry; a null
+   * `retry_at` is never due (v1-upgrade rows stay out). Exception: an `interrupted` run with
+   * null `retry_at` is due at once if it ended (else started) within the last 24 h.
+   * Ordered by due time.
+   */
+  readonly runsPendingRetry: (now: number) => readonly RunRow[];
   /** Running runs whose lease_until < now, oldest first. */
   readonly runsExpired: () => readonly RunRow[];
   /** Newest first. */
