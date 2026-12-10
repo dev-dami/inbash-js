@@ -23,6 +23,7 @@ import type { ImageSource } from "../rootfs/image.ts";
 import { loadImage } from "./image-node.ts";
 import { createCron } from "./cron/controller.ts";
 import { createMemoryDb, type Db } from "./db/index.ts";
+import { openOpfsDb } from "./db/opfs.ts";
 import { createExecRuntime, type ExecRpcRouter } from "./exec/index.ts";
 import { MachineController } from "./machine/controller.ts";
 import { createGuestGate } from "./machine/gate.ts";
@@ -83,6 +84,25 @@ export interface Runtime {
 
 
 const DEFAULT_MEMORY = 128 * 1024 * 1024;
+/** Image download progress is committed at most once per this many bytes (and at the end). */
+const PROGRESS_STEP = 1024 * 1024;
+
+const isNode = (): boolean =>
+  typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
+
+/** The machine controller plus image download progress in `detail.image` while `fetching-image`. */
+class Machine extends MachineController {
+  #reported = -1;
+  readonly imageProgress = (fetched: number, total: number): void => {
+    const detail = this.inspect().detail;
+    if (detail.phase !== "fetching-image") return;
+    if (fetched !== total && fetched !== 0 && fetched - this.#reported < PROGRESS_STEP) return;
+    this.#reported = fetched;
+    this.update({ detail: { ...detail, image: { ...detail.image, bytesFetched: fetched, bytesTotal: total } } }, [
+      { type: "machine.phase", data: { phase: "fetching-image", detail: `${fetched}/${total} bytes` } },
+    ]);
+  };
+}
 /** Events kept in the SQLite `events` table when `events.persist` is unset. */
 const DEFAULT_PERSIST = 10_000;
 const METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
@@ -109,9 +129,12 @@ export function create(options: BootOptions = {}): Runtime {
   let rejectDb!: (error: unknown) => void;
   const dbReady = new Promise<Db>((resolve, reject) => ((resolveDb = resolve), (rejectDb = reject)));
   dbReady.catch(() => {});
+  // Node is always "memory" in v1; browsers default to "persistent" (SQLite on OPFS in a worker).
+  const storage = isNode() ? "memory" : (options.storage ?? "persistent");
+  const scope = options.scope ?? "default";
   const openDb = (): Promise<Db> => {
     if (opened === null) {
-      opened = createMemoryDb();
+      opened = storage === "persistent" ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }) : createMemoryDb();
       opened.then(resolveDb, rejectDb);
     }
     return opened;
@@ -150,14 +173,14 @@ export function create(options: BootOptions = {}): Runtime {
     close: () => cron.close(),
   };
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
-  const machine = new MachineController({
+  const machine: Machine = new Machine({
     state,
     memoryBytes: options.memory ?? DEFAULT_MEMORY,
     role,
     network: guestNetwork ?? { mode: "gateway" },
     gate,
     kernel: options.kernel ?? v86Driver(),
-    image: () => loadImage(options.image),
+    image: (signal) => loadImage(options.image, { signal, onProgress: machine.imageProgress }),
     prepare: async () => {
       await openDb();
     },
