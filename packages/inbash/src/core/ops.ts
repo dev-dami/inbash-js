@@ -17,20 +17,24 @@ import type { StateWriter } from "./state.ts";
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 
 /**
- * DESIGNED (ARCHITECTURE.md §11), not enforced yet. Who a guest process runs as.
- * `agent`: a uid from the pool, restricted policy, per-process grants (the planned default).
- * `app`: root, trusted app code (`apk add`, setup scripts). Today every process runs as root.
+ * Who a guest process runs as (ARCHITECTURE.md §11).
+ * `agent` (the exec and cron default): a uid from the pool, restricted policy, per-process grants.
+ * `app`: root, trusted app code (`apk add`, setup scripts), today's unrestricted policy.
  */
 export type Trust = "agent" | "app";
 
+/** The trust exec() and cron fires get when the spec names none. */
+export const DEFAULT_TRUST: Trust = "agent";
+
 /**
- * DESIGNED (§11). Per-process allowances for `agent` processes. Absent field = nothing granted.
- * net is intersected with the guest allowlist; store lists namespaces.
+ * Per-process allowances for `agent` processes (§11). Absent field = nothing granted.
+ * `store` lists namespaces (read and write). `net` lists origins (`https://host[:port]`),
+ * intersected with the guest allowlist. Ignored for `app` processes.
  */
 export interface Grants {
   readonly store?: readonly string[];
   readonly net?: readonly string[];
-  /** Requests per second across all guest RPCs of this process. Default set by policy. */
+  /** Requests per second across all guest RPCs of this process. Default set by the runtime's policy. */
   readonly rate?: number;
 }
 
@@ -47,9 +51,9 @@ export interface ExecSpec {
   readonly label?: string;
   /** Parent controller, e.g. the `job:<id>` whose fire this run is. Cancel cascades from it. */
   readonly parent?: ControllerId;
-  /** DESIGNED (§11): default will be "agent". Ignored today (runs as root). */
+  /** §11: default "agent" (pool uid, restricted). `{ trust: "app" }` runs as root. */
   readonly trust?: Trust;
-  /** DESIGNED (§11): only meaningful with trust "agent". Ignored today. */
+  /** §11: what an agent process may reach through the guest CLI. Default nothing. */
   readonly grants?: Grants;
 }
 
@@ -68,9 +72,9 @@ export interface JobSpec {
   readonly backoffMs?: number;
   /** Per-run timeout. Default 10 min. */
   readonly timeoutMs?: number;
-  /** DESIGNED (§11): trust for each fire's process, default "agent". Ignored today. */
+  /** §11: trust for each fire's process, default "agent". */
   readonly trust?: Trust;
-  /** DESIGNED (§11): grants for each fire's process. Ignored today. */
+  /** §11: grants for each fire's process. Default nothing. */
   readonly grants?: Grants;
 }
 
@@ -117,12 +121,12 @@ export interface OpEnvelope {
   readonly origin: Origin;
   readonly op: Op;
   /**
-   * DESIGNED (§11): trust of the caller, looked up by the host (spawn table for
-   * `guest:<id>`, never from the frame). Absent today; policy will treat absent as "app"
-   * for host origins and "agent" for guest origins.
+   * §11: trust of the caller, looked up by the host (spawn table for `guest:<id>`, never
+   * from the frame). Optional: guest RPC policy is enforced before dispatch
+   * (runtime/assemble/guest-rpc.ts), so handlers do not depend on it.
    */
   readonly trust?: Trust;
-  /** DESIGNED (§11): the calling process's grants, copied from its spawn entry. */
+  /** §11: the calling process's grants, copied from its spawn entry. */
   readonly grants?: Grants;
 }
 
@@ -245,10 +249,40 @@ const target: Check = (v) => str(v) && TARGET.test(v as string);
 const headers: Check = (v) => Array.isArray(v) && v.every((h) => Array.isArray(h) && h.length === 2 && str(h[0]) && str(h[1]));
 const catchUp: Check = (v) => bool(v) || fields(v, "catchUp", { max: int }) === null;
 const cache: Check = (v) => fields(v, "cache", { ttl: ms, "key?": str, "staleWhileRevalidate?": ms }) === null;
+const trust: Check = (v) => v === "agent" || v === "app";
+/** An http(s) origin exactly as `new URL(x).origin` prints it. */
+const isOrigin: Check = (v) => {
+  if (!str(v)) return false;
+  try {
+    const url = new URL(v as string);
+    return (url.protocol === "https:" || url.protocol === "http:") && url.origin === v;
+  } catch {
+    return false;
+  }
+};
+const listOf = (check: Check): Check => (v) => Array.isArray(v) && v.every(check);
+const nonEmpty: Check = (v) => str(v) && (v as string) !== "";
+const positive: Check = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/** Type guard for Grants: `store` namespaces, `net` origins, `rate` > 0; no other keys. */
+export function isGrants(value: unknown): value is Grants {
+  return fields(value, "grants", { "store?": listOf(nonEmpty), "net?": listOf(isOrigin), "rate?": positive }) === null;
+}
 
 const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
   exec: {
-    spec: (v) => fields(v, "exec spec", { command: isCommand, "timeoutMs?": ms, "reject?": bool, "maxBuffer?": int, "graceMs?": ms, "label?": str, "parent?": target }) === null,
+    spec: (v) =>
+      fields(v, "exec spec", {
+        command: isCommand,
+        "timeoutMs?": ms,
+        "reject?": bool,
+        "maxBuffer?": int,
+        "graceMs?": ms,
+        "label?": str,
+        "parent?": target,
+        "trust?": trust,
+        "grants?": isGrants,
+      }) === null,
   },
   "cron.register": {
     spec: (v) =>
@@ -261,6 +295,8 @@ const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
         "maxRetries?": int,
         "backoffMs?": ms,
         "timeoutMs?": ms,
+        "trust?": trust,
+        "grants?": isGrants,
       }) === null,
     "start?": bool,
   },
@@ -291,6 +327,14 @@ function opProblem(value: unknown): string | null {
 }
 
 function envelopeProblem(value: unknown): string | null {
-  const bad = fields(value, "envelope", { v: (v) => v === 1, id: str, at: ms, origin: (v) => str(v) && ORIGIN.test(v as string), op: isRec });
+  const bad = fields(value, "envelope", {
+    v: (v) => v === 1,
+    id: str,
+    at: ms,
+    origin: (v) => str(v) && ORIGIN.test(v as string),
+    op: isRec,
+    "trust?": trust,
+    "grants?": isGrants,
+  });
   return bad ?? opProblem((value as Rec)["op"]);
 }

@@ -26,6 +26,14 @@
  * `start: false` is local-only: it is not part of ExecSpec, so a replayed or
  * forwarded exec op always starts.
  *
+ * Trust (ARCHITECTURE.md §11): a spec without `trust` spawns as "agent" (pool uid).
+ * The spawn table maps each live process's guest id to {processId, trust, grants};
+ * an entry is added when the controller is built and removed when it settles. Every
+ * guest RPC reaches the router with a caller from that table: an RPCA call (stamped
+ * `run` id, from an agent run's root relay) takes the run's entry, and an unknown run
+ * is an agent with no grants; a root-queue call (no `run`) can only come from a root
+ * process, so it is "app". The frame's `from` never decides trust.
+ *
  * `reap()` settles every live process as failed (signal KILL, code
  * "machine-down") and REAPs the guest; exec() works again once the REAP is
  * acknowledged (exec() while it is in flight fails "machine-down"). `machineDown()` only settles them, for
@@ -35,18 +43,31 @@ import { toCommand } from "../../core/command.ts";
 import type { CommandInput } from "../../core/command.ts";
 import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
 import type { Caps, ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
-import { envelope } from "../../core/ops.ts";
-import type { Dispatch, ExecSpec, OpHandlers } from "../../core/ops.ts";
+import { DEFAULT_TRUST, envelope } from "../../core/ops.ts";
+import type { Dispatch, ExecSpec, Grants, OpHandlers, Trust } from "../../core/ops.ts";
 import type { StateWriter } from "../../core/state.ts";
-import type { Guest, GuestRpc, GuestRpcResult } from "../../kernel/guest.ts";
+import type { Guest, GuestRpc, GuestRpcCall, GuestRpcResult } from "../../kernel/guest.ts";
 import type { ExecController, ExecOptions, Process } from "../process.ts";
 import { ProcessController } from "./process.ts";
 
 export { ProcessController, PROCESS_CAPS, DEFAULT_GRACE_MS, DEFAULT_MAX_BUFFER } from "./process.ts";
 export type { ProcessInit, ProcessDeps } from "./process.ts";
 
+/**
+ * Who made a guest RPC, from the host spawn table (never from the frame). `grants` is
+ * `{}` for app callers and for agents granted nothing. The same object is passed for
+ * every call of one run, so per-run state (rate buckets) can key on it.
+ */
+export interface RpcCaller {
+  readonly processId: ControllerId<"process"> | null;
+  readonly trust: Trust;
+  readonly grants: Grants;
+}
+
 /** Handles one guest CLI call. `processId` is the calling process, or null. Throw to answer `ok: false`. */
-export type ExecRpcRouter = (processId: ControllerId<"process"> | null, request: GuestRpc) => Promise<GuestRpcResult>;
+export type ExecRpcRouter = (processId: ControllerId<"process"> | null, request: GuestRpc, caller: RpcCaller) => Promise<GuestRpcResult>;
+
+const NO_GRANTS: Grants = Object.freeze({});
 
 export interface ExecRuntimeOptions {
   readonly state: StateWriter;
@@ -93,6 +114,8 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   const now = options.now ?? Date.now;
   const nextId = options.id ?? guestId;
   const processes = new Map<ControllerId<"process">, ProcessController>();
+  /** The host spawn table: guest id -> caller, for every process not yet settled. */
+  const spawns = new Map<string, RpcCaller>();
   /** Controllers built by exec() whose envelope has not reached the handler yet. */
   const pending = new Map<string, { readonly proc: ProcessController; readonly start: boolean }>();
 
@@ -114,11 +137,13 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   };
 
   const build = (spec: ExecSpec): ProcessController => {
+    const trust = spec.trust ?? DEFAULT_TRUST;
     const proc = new ProcessController(
       { state, guest, now, ...(options.caps === undefined ? {} : { caps: options.caps() }) },
       {
         guestId: nextId(),
         command: spec.command,
+        trust,
         parent: spec.parent ?? null,
         ...(spec.label !== undefined && { label: spec.label }),
         ...(spec.reject !== undefined && { reject: spec.reject }),
@@ -129,7 +154,20 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     );
     prune();
     processes.set(proc.id, proc);
+    const entry: RpcCaller = { processId: proc.id, trust, grants: trust === "agent" ? (spec.grants ?? NO_GRANTS) : NO_GRANTS };
+    spawns.set(proc.guestId, entry);
+    const leave = (): void => {
+      if (spawns.get(proc.guestId) === entry) spawns.delete(proc.guestId);
+    };
+    proc.then(leave, leave);
     return proc;
+  };
+
+  /** The caller of one guest RPC: the run's spawn entry (RPCA), an ungranted agent (unknown run), or app (root queue). */
+  const callerOf = (call: GuestRpcCall): RpcCaller => {
+    const run = call.run ?? null;
+    if (run !== null) return spawns.get(run) ?? { processId: `process:${run}`, trust: "agent", grants: NO_GRANTS };
+    return { processId: call.from === null ? null : `process:${call.from}`, trust: "app", grants: NO_GRANTS };
   };
 
   const run = (command: CommandInput, opts: ExecOptions = {}): Process => {
@@ -184,7 +222,8 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   const offRpc = guest.onRpc(async (call): Promise<GuestRpcResult> => {
     if (options.rpc === undefined) return { ok: false, code: "no-handler", message: "no guest RPC router is attached" };
     try {
-      return await options.rpc(call.from === null ? null : `process:${call.from}`, call.rpc);
+      const caller = callerOf(call);
+      return await options.rpc(caller.processId, call.rpc, caller);
     } catch (error) {
       const { code, message } = serializeError(error);
       return { ok: false, code, message };
