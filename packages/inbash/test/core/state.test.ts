@@ -246,7 +246,7 @@ describe("RuntimeState", () => {
     ]);
   });
 
-  it("rebase jumps the next seq forward, never back", () => {
+  it("rebase jumps the next seq forward, never back; pre-open events are re-stamped above it and sunk again", () => {
     const sunk: number[] = [];
     const state = createState({ sink: (events) => sunk.push(...events.map((e) => e.seq)) });
     const s = new TestStore(state, "a");
@@ -254,8 +254,47 @@ describe("RuntimeState", () => {
     s.write("x");
     state.rebase(5);
     s.write("y");
-    expect(sunk).toEqual([1, 41, 42]);
-    expect(state.events.tail(10).map((e) => e.seq)).toEqual([41, 42]);
+    // 1 is the pre-open registration; rebase re-stamps it as 41 (and sinks it), so nothing is lost.
+    expect(sunk).toEqual([1, 41, 42, 43]);
+    expect(state.events.tail(10).map((e) => [e.type, e.seq])).toEqual([
+      ["controller.registered", 41],
+      ["store.written", 42],
+      ["store.written", 43],
+    ]);
+  });
+
+  it("R1: rebase keeps pre-open events in the ring, never redelivers to subscribers", async () => {
+    const sunk: RuntimeEvent[][] = [];
+    const state = createState({ sink: (events) => sunk.push([...events]) });
+    const seen: number[] = [];
+    state.events.subscribe((e) => seen.push(e.seq), { since: 0 });
+    const a = new TestStore(state, "a");
+    const b = new TestStore(state, "b");
+    a.write("k");
+    expect(seen).toEqual([1, 2, 3]);
+    state.rebase(3); // max < N: a previous session persisted 1..3
+    expect(sunk.at(-1)!.map((e) => e.seq)).toEqual([4, 5, 6]);
+    expect(sunk.at(-1)!.map((e) => e.type)).toEqual(["controller.registered", "controller.registered", "store.written"]);
+    expect(state.events.seq()).toBe(6);
+    expect(state.getSnapshot().seq).toBe(6);
+    b.write("j");
+    expect(b.inspect().seq).toBe(7);
+    expect(seen).toEqual([1, 2, 3, 7]);
+    expect((await state.events.history({ after: 3, limit: 10 })).map((e) => e.seq)).toEqual([4, 5, 6, 7]);
+    // A later subscriber replays the re-stamped copies, in order.
+    const late: number[] = [];
+    state.events.subscribe((e) => late.push(e.seq), { since: 3 });
+    expect(late).toEqual([4, 5, 6, 7]);
+  });
+
+  it("R3: a non-finite startSeq or rebase is ignored", () => {
+    for (const startSeq of [Number.NaN, Infinity, -Infinity]) {
+      const state = createState({ startSeq });
+      expect(state.events.seq()).toBe(0);
+      state.rebase(Number.NaN);
+      state.rebase(Infinity);
+      expect(new TestStore(state, "a").inspect().seq).toBe(1);
+    }
   });
   it("a terminal id may be re-registered: rev continues, one ordered stream", async () => {
     const state = createState();

@@ -42,6 +42,20 @@ export default defineConfig({
       },
       {
         test: {
+          // Snapshot store + the boot path (session -> golden -> cold) on real v86. Snapshots are
+          // 20-90 MB each: every file cleans its directory in afterAll.
+          name: "snapshot",
+          include: ["test/snapshot/**/*.test.ts"],
+          environment: "node",
+          fileParallelism: false,
+          sequence: { concurrent: false },
+          testTimeout: 180_000,
+          hookTimeout: 180_000,
+          env: { INBASH_IMAGE: fileURLToPath(new URL("../../images/alpine/dist", import.meta.url)) },
+        },
+      },
+      {
+        test: {
           // The built package (run `pnpm build` first) in headless Chromium via playwright-core.
           name: "browser",
           include: ["test/browser/**/*.test.ts"],

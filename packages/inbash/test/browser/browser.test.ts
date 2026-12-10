@@ -5,6 +5,7 @@ import { startServer, type TestServer } from "./server.ts";
 
 interface BootReport {
   readonly bootMs: number;
+  readonly restoreMs: number | null;
   readonly phases: readonly string[];
   readonly maxBytesFetched: number;
   readonly bytesTotal: number | null;
@@ -13,7 +14,8 @@ interface BootReport {
 }
 
 type Harness = {
-  boot(scope?: string): Promise<BootReport>;
+  boot(scope?: string, storage?: "persistent" | "memory"): Promise<BootReport>;
+  opfsRoot(): Promise<string[]>;
   historySeqs(): Promise<number[]>;
   exec(cmd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
   storeSet(name: string, key: string, value: unknown): Promise<void>;
@@ -98,8 +100,9 @@ describe("browser: built package in Chromium", () => {
     expect({ exitCode: r.exitCode, stderr: r.exitCode === 0 ? "" : r.stderr }).toEqual({ exitCode: 0, stderr: "" });
   });
 
-  it("store set, shutdown, reload, boot again from the OPFS image cache, get", async () => {
+  it("store set, shutdown, reload, boot again from the OPFS image cache and session snapshot, get", async () => {
     await h((x) => x.storeSet("flights", "k", { v: 1 }));
+    expect((await h((x) => x.exec("echo b2b-session > /root/session.txt && sync"))).exitCode).toBe(0);
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
     firstSeqs = await h((x) => x.historySeqs());
     expect(firstSeqs.length).toBeGreaterThan(0);
@@ -118,7 +121,13 @@ describe("browser: built package in Chromium", () => {
     expect(server.hits.get("/image/vmlinuz")).toBe(1);
     expect(server.hits.get("/image/initrd.gz")).toBe(1);
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
-    console.log(`bootMs: first=${bootMs[0]} second=${bootMs[1]}`);
+    // Restored from the OPFS session snapshot written at shutdown: the guest file is back.
+    expect(r.phases).toContain("restoring");
+    expect(r.phases).not.toContain("booting");
+    expect(r.restoreMs).not.toBeNull();
+    expect((await h((x) => x.exec("cat /root/session.txt"))).stdout.trim()).toBe("b2b-session");
+    // stdout, not console.log: the reporter drops console output of passing tests.
+    process.stdout.write(`[snapshot] bootMs: first=${bootMs[0]} second=${bootMs[1]}; browser restoreMs=${r.restoreMs}\n`);
   });
 
   it("reload: event seq continues above the previous session, history spans both", async () => {
@@ -144,6 +153,30 @@ describe("browser: built package in Chromium", () => {
     const r = await h((x) => x.exec("echo still"));
     expect(r.stdout.trim()).toBe("still");
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
+  });
+
+  it('storage "memory": exec and store work, no OPFS scope directory is created', async () => {
+    // A fresh context has its own, empty OPFS.
+    const ctx = await browser.newContext();
+    const mem = await ctx.newPage();
+    mem.on("pageerror", (e) => errors.push(`[pageerror] ${e.message}`));
+    try {
+      await mem.goto(server.url);
+      await openPage(mem);
+      expect(await h((x) => x.opfsRoot(), undefined, mem)).toEqual([]);
+      const r = await h((x) => x.boot("mem", "memory"), undefined, mem);
+      expect(r.phase).toBe("ready");
+      const echo = await h((x) => x.exec("echo hi"), undefined, mem);
+      expect(echo.exitCode).toBe(0);
+      expect(echo.stdout.trim()).toBe("hi");
+      await h((x) => x.storeSet("flights", "k", { v: 2 }), undefined, mem);
+      expect(await h((x) => x.storeGet("flights", "k"), undefined, mem)).toEqual({ v: 2 });
+      const root = await h((x) => x.opfsRoot(), undefined, mem);
+      expect(root.filter((n) => n.startsWith(".inbash"))).toEqual([]);
+      await h((x) => x.shutdown(), undefined, mem);
+    } finally {
+      await ctx.close();
+    }
   });
 
   it("no console errors in the page or its workers", () => {

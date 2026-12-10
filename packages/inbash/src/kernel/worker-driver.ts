@@ -14,7 +14,8 @@
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ImageManifest } from "../rootfs/image.ts";
-import { KernelError, V86_DRIVER_NAME, type GuestNetwork, type KernelBootOptions, type KernelDriver, type KernelErrorCode } from "./driver.ts";
+import type { GuestNetwork, KernelBootOptions, KernelDriver } from "./driver.ts";
+import { KernelError, V86_DRIVER_NAME, type KernelErrorCode } from "./errors.ts";
 
 /** Main thread -> worker. */
 export type ToWorker =

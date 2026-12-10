@@ -68,6 +68,7 @@ watch() {
     INBASH_PROC=$id setsid sh -c 'echo $$ > "$0/pid"; cd /root 2>/dev/null; exec sh "$0/cmd.sh"' "$d" \
       <"$d/in" >"$d/out" 2>"$d/err"
     echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
+  echo $! > "$d/sub"
   i=0; while [ ! -s "$d/pid" ]; do sleep 0.01; i=$((i+1)); [ $i -gt 500 ] && break; done
   echo "$PFX PID $id $(cat "$d/pid" 2>/dev/null || echo 0)" >&4
   while [ -d "$d" ] && [ ! -e "$d/code" ]; do flush; sleep 0.05; done
@@ -140,16 +141,30 @@ do_reap() {
   # flock(2) locks the open file description, so the lock taken by the child
   # `flock` stays held through fd 7 until `exec 7>&-`. The timeout bounds a
   # guest process squatting on the lock; the host resyncs on `ACK reap` anyway.
+  #
+  # One pass, fork-free except timeout/flock/rm: right after a snapshot restore v86
+  # has no compiled code, so every fork+exec costs ~100+ ms (the old per-process
+  # cat/pkill loop took ~3.9 s). `read` and `kill` are ash builtins. Per process:
+  # the watcher (STOPped first so it forks nothing new), its subshell (it would
+  # otherwise write code into a dir being removed) and the process group (the
+  # setsid'd command and everything it started).
   exec 7>"$D/bulk.lock"
   timeout 5 flock 7 2>/dev/null
+  ws= ks= late=
   for x in "$P"/*; do
     [ -d "$x" ] || continue
-    # Freeze the watcher, kill its children (its `sleep`), then the watcher itself.
-    if [ -s "$x/watcher" ]; then
-      w=$(cat "$x/watcher"); kill -STOP "$w" 2>/dev/null; pkill -KILL -P "$w" 2>/dev/null; kill -KILL "$w" 2>/dev/null
-    fi
-    [ -s "$x/pid" ] && kill -KILL -"$(cat "$x/pid")" 2>/dev/null
+    w=; s=; g=
+    read -r w 2>/dev/null < "$x/watcher"; read -r s 2>/dev/null < "$x/sub"; read -r g 2>/dev/null < "$x/pid"
+    ws="$ws $w"; ks="$ks $s${g:+ -$g}"
+    [ -n "$g" ] || late="$late $x"
   done
+  [ -n "${ws# }" ] && kill -STOP $ws 2>/dev/null
+  # A command that started but has not written its pid yet does so first thing.
+  if [ -n "$late" ]; then
+    sleep 0.2
+    for x in $late; do g=; read -r g 2>/dev/null < "$x/pid"; [ -n "$g" ] && ks="$ks -$g"; done
+  fi
+  [ -n "${ks# }$ws" ] && kill -KILL $ks $ws 2>/dev/null
   rm -rf "$P"/* "$R"/* "$D"/put/*
   emit ACK reap
   exec 7>&-

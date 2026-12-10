@@ -3,6 +3,7 @@ import { create, v86Driver, type Json, type Runtime } from "../../dist/index.js"
 
 interface BootReport {
   readonly bootMs: number;
+  readonly restoreMs: number | null;
   readonly phases: readonly string[];
   readonly maxBytesFetched: number;
   readonly bytesTotal: number | null;
@@ -12,11 +13,11 @@ interface BootReport {
 
 let runtime: Runtime | null = null;
 
-async function boot(scope?: string): Promise<BootReport> {
+async function boot(scope?: string, storage: "persistent" | "memory" = "persistent"): Promise<BootReport> {
   if (runtime !== null) throw new Error("harness: already booted");
   const t0 = performance.now();
   const rt = create({
-    storage: "persistent",
+    storage,
     ...(scope === undefined ? {} : { scope }),
     image: { url: "/image/manifest.json" },
     kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
@@ -41,7 +42,7 @@ async function boot(scope?: string): Promise<BootReport> {
     stop();
   }
   const m = rt.machine.inspect();
-  return { bootMs: Math.round(performance.now() - t0), phases, maxBytesFetched, bytesTotal, phase: m.detail.phase, status: m.status };
+  return { bootMs: Math.round(performance.now() - t0), restoreMs: m.detail.restoreMs, phases, maxBytesFetched, bytesTotal, phase: m.detail.phase, status: m.status };
 }
 
 const live = (): Runtime => {
@@ -89,4 +90,12 @@ async function imageCache(): Promise<string[]> {
   return names;
 }
 
-(globalThis as unknown as { harness: unknown }).harness = { boot, exec, storeSet, storeGet, shutdown, detail, imageCache, historySeqs };
+/** Names of the OPFS root's entries. */
+async function opfsRoot(): Promise<string[]> {
+  const root = await navigator.storage.getDirectory();
+  const names: string[] = [];
+  for await (const [name] of (root as unknown as AsyncIterable<[string, FileSystemHandle]>)) names.push(name);
+  return names;
+}
+
+(globalThis as unknown as { harness: unknown }).harness = { opfsRoot, boot, exec, storeSet, storeGet, shutdown, detail, imageCache, historySeqs };

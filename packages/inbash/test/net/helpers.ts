@@ -18,6 +18,7 @@ const DETAIL: MachineDetail = {
   memoryBytes: 0,
   image: { id: "test", bytesFetched: 0, bytesTotal: null },
   bootMs: null,
+  restoreMs: null,
   role: "leader",
 };
 

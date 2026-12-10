@@ -70,6 +70,8 @@ export interface StateWriter extends RuntimeState {
    * db is open, after the create-time registrations).
    */
   readonly rebase: (startSeq: number) => void;
+  /** @internal The current snapshot of `controller` (undefined once evicted or re-registered by another controller). */
+  readonly snapshotOf: <K extends Kind>(controller: Controller<K>) => Snapshot<K> | undefined;
 }
 
 export interface StateOptions {
@@ -109,8 +111,11 @@ export function createState(options: StateOptions = {}): StateWriter {
   const kids = new Map<ControllerId, Set<ControllerId>>();
   const listeners = new Set<Listener<RuntimeSnapshot>>();
   const queue: Delivery[] = [];
-  let seq = Math.max(0, Math.trunc(options.startSeq ?? 0));
+  const startSeq = options.startSeq;
+  let seq = startSeq !== undefined && Number.isFinite(startSeq) ? Math.max(0, Math.trunc(startSeq)) : 0;
   if (seq > 0) log.rebase(seq);
+  /** The seq space below this belongs to a previous session; events above it were committed here. */
+  let base = seq;
   let view: RuntimeSnapshot | null = null;
   let draining = false;
 
@@ -202,11 +207,36 @@ export function createState(options: StateOptions = {}): StateWriter {
       observers.add(observer);
       return () => observers.delete(observer);
     },
+    snapshotOf<K extends Kind>(controller: Controller<K>) {
+      const entry = entries.get(controller.id);
+      return entry !== undefined && entry.controller === (controller as unknown as AnyController) ? (entry.snapshot as unknown as Snapshot<K>) : undefined;
+    },
     rebase(startSeq) {
-      if (!(startSeq > seq)) return;
-      seq = Math.trunc(startSeq);
-      log.rebase(seq);
+      if (!Number.isFinite(startSeq) || !(Math.trunc(startSeq) > base)) return;
+      const delta = Math.trunc(startSeq) - base;
+      const from = base;
+      base = Math.trunc(startSeq);
+      if (seq === from) {
+        seq = base;
+        log.rebase(seq);
+        view = null;
+        return;
+      }
+      // Pre-open events (create-time registrations) move above the persisted max and go to
+      // the sink again under the new seqs; so do the snapshots committed with them.
+      const moved = log.restamp(from, delta);
+      seq += delta;
+      for (const entry of entries.values()) {
+        if (entry.snapshot.seq > from) entry.snapshot = Object.freeze({ ...entry.snapshot, seq: entry.snapshot.seq + delta });
+      }
       view = null;
+      if (options.sink && moved.length > 0) {
+        try {
+          options.sink(moved);
+        } catch (error) {
+          onError(error);
+        }
+      }
     },
     register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
       const old = entries.get(controller.id);
