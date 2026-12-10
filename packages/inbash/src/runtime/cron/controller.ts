@@ -7,8 +7,14 @@
  * `job.run()` -> Op cron.run, `job.start/pause/resume/cancel` -> Op control.
  * The runtime wires `handlers` and `control` into its OpHandlers; the handlers
  * call the controllers' own verbs (ControllerMachine), which commit through
- * RuntimeState. Scheduled fires call the injected ExecController directly so
- * the run is a child of the job (cancel cascades); `job.fired` records them.
+ * RuntimeState. Every fire (scheduled or manual) dispatches an `exec` Op with
+ * `parent: job id`, so the run is a child of the job (cancel cascades); the
+ * process id is written to the run row and `job.fired` records it.
+ *
+ * Leases: a live run's lease is renewed every leaseMs/3 (heartbeat); a run whose
+ * tab died expires after leaseMs and the next leader recovers it. Retries are
+ * durable: a failed run is settled with `retry_at`, and `runsPendingRetry` on open
+ * and on every tick re-enqueues the ones that are due. No in-memory backoff timers.
  */
 import { toCommand } from "../../core/command.ts";
 import type { Command } from "../../core/command.ts";
@@ -17,6 +23,7 @@ import type { Caps, CatchUp, ControllerId, JobDetail, Snapshot, Verb } from "../
 import { ControllerMachine } from "../../core/machine.ts";
 import { envelope } from "../../core/ops.ts";
 import type { Dispatch, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../../core/ops.ts";
+import type { EventMap } from "../../core/events.ts";
 import type { PendingEvent, StateWriter } from "../../core/state.ts";
 import type { Db } from "../db/types.ts";
 import type { ExecController, ExecResult, Process } from "../process.ts";
@@ -27,8 +34,8 @@ import type { Schedule } from "./schedule.ts";
 export interface CronDeps {
   readonly state: StateWriter;
   readonly db: Db;
-  /** Starts runs. The real one is runtime.exec; tests build one on TestGuest. */
-  readonly exec: ExecController;
+  /** Looks up the Process an `exec` Op created (its `.get`). The real one is runtime.exec. */
+  readonly exec: Pick<ExecController, "get">;
   /** This tab; written as `runs.lease_tab`. */
   readonly tabId: string;
   /** The runtime's dispatch; public calls go through it. */
@@ -36,8 +43,8 @@ export interface CronDeps {
   /** Origin stamped on public calls. Default "local". */
   readonly origin?: Origin;
   readonly now?: () => number;
-  /** A run's lease is its timeout plus this margin. Default 30_000. */
-  readonly leaseMarginMs?: number;
+  /** A run's lease; the live run renews it every leaseMs/3. Default 30_000. */
+  readonly leaseMs?: number;
 }
 
 export interface CronRuntime {
@@ -55,9 +62,11 @@ export interface CronRuntime {
   readonly close: () => void;
 }
 
+/** Spec fields compared on re-register; a difference emits job.updated. */
+const SPEC_FIELDS = ["schedule", "tz", "command", "catchUp", "maxRetries", "backoffMs", "timeoutMs"] as const;
 const JOB_CAPS: Caps<"job"> = { start: "arm", pause: "disarm", resume: "rearm", cancel: "retire" };
 const DEFAULTS = { catchUp: false as CatchUp, maxRetries: 2, backoffMs: 30_000, timeoutMs: 600_000 };
-/** Skipped fires recorded as `runs` rows per resume; the count in detail stays exact. */
+/** Skipped fires recorded as `runs` rows (and `job.skipped` events) per resume; the counter stays exact. */
 const SKIPPED_ROWS = 50;
 const MAX_DELAY = 2 ** 31 - 1;
 /** A timer tick is "on time" when the latest due slot is at most this late (or one period, if shorter). */
@@ -75,7 +84,12 @@ interface Scheduler {
   readonly now: () => number;
   readonly closed: () => boolean;
   readonly arm: () => void;
+  readonly leaseMs: number;
+  /** A durable retry is due at `at`: wake the timer for it. */
+  readonly retryAt: (at: number) => void;
 }
+
+type Key = { readonly job_id: string; readonly scheduled_for: number; readonly attempt: number };
 
 function rowFromSpec(spec: JobSpec, prev: JobRow | undefined, now: number): JobRow {
   return {
@@ -89,8 +103,10 @@ function rowFromSpec(spec: JobSpec, prev: JobRow | undefined, now: number): JobR
     timeout_ms: spec.timeoutMs ?? DEFAULTS.timeoutMs,
     next_run: prev?.next_run ?? null,
     last_run: prev?.last_run ?? null,
-    status: prev?.status ?? "paused",
+    status: prev?.status ?? "idle",
     retries: prev?.retries ?? 0,
+    missed: prev?.missed ?? 0,
+    skipped: prev?.skipped ?? 0,
     updated_at: now,
   };
 }
@@ -115,13 +131,11 @@ class JobMachine extends ControllerMachine<"job"> {
   silent = false;
   readonly #cron: Scheduler;
   readonly #queue: Fire[] = [];
-  readonly #retryTimers = new Set<ReturnType<typeof setTimeout>>();
   #busy = false;
   #activeRun: ControllerId<"process"> | null = null;
   /** The run row this job's live process holds, so recovery never interrupts it. */
   #activeKey: { readonly scheduled_for: number; readonly attempt: number } | null = null;
-  #missed = 0;
-  #skipped = 0;
+  #heartbeat: ReturnType<typeof setInterval> | null = null;
 
   constructor(cron: Scheduler, row: JobRow, controllerId: ControllerId<"job">) {
     const schedule = parseSchedule(row.schedule, row.tz);
@@ -131,14 +145,14 @@ class JobMachine extends ControllerMachine<"job"> {
       caps: JOB_CAPS,
       label: row.id,
       command: JSON.parse(row.command) as Command,
-      detail: JobMachine.detailOf(row, null, 0, 0),
+      detail: JobMachine.detailOf(row, null),
     });
     this.#cron = cron;
     this.row = row;
     this.schedule = schedule;
   }
 
-  static detailOf(row: JobRow, activeRun: ControllerId<"process"> | null, missed: number, skipped: number): JobDetail {
+  static detailOf(row: JobRow, activeRun: ControllerId<"process"> | null): JobDetail {
     return {
       schedule: row.schedule,
       nextRun: row.next_run,
@@ -146,8 +160,8 @@ class JobMachine extends ControllerMachine<"job"> {
       retries: row.retries,
       catchUp: JSON.parse(row.catch_up) as CatchUp,
       activeRun,
-      missed,
-      skipped,
+      missed: row.missed,
+      skipped: row.skipped,
     };
   }
 
@@ -156,18 +170,21 @@ class JobMachine extends ControllerMachine<"job"> {
   }
 
   #detail(): JobDetail {
-    return JobMachine.detailOf(this.row, this.#activeRun, this.#missed, this.#skipped);
+    return JobMachine.detailOf(this.row, this.#activeRun);
   }
 
-  /** Commit the current detail with `events`, or with a same-status note when no event explains it. */
-  sync(events: readonly PendingEvent[], note: string): void {
-    const detail = this.#detail();
-    if (events.length === 0) {
-      if (JSON.stringify(detail) === JSON.stringify(this.inspect().detail)) return;
-      const status = this.inspect().status;
-      events = [{ type: "controller.transition", data: { verb: null, from: status, to: status, reason: note, error: null } }];
-    }
-    this.update({ detail, command: JSON.parse(this.row.command) as Command }, events);
+  /** Commit the current detail with the events that explain the change. */
+  sync(events: readonly PendingEvent[]): void {
+    this.update({ detail: this.#detail(), command: JSON.parse(this.row.command) as Command }, events);
+  }
+
+  /** Persist missed/skipped increments (the db owns the counters) and mirror them in the row. */
+  async count(counters: { readonly missed?: number; readonly skipped?: number }): Promise<void> {
+    const missed = counters.missed ?? 0;
+    const skipped = counters.skipped ?? 0;
+    if (missed === 0 && skipped === 0) return;
+    this.row = { ...this.row, missed: this.row.missed + missed, skipped: this.row.skipped + skipped };
+    await this.#cron.deps.db.jobAddCounters(this.row.id, { missed, skipped });
   }
 
   async persist(patch: Partial<JobRow>): Promise<void> {
@@ -181,6 +198,7 @@ class JobMachine extends ControllerMachine<"job"> {
     if (this.silent) {
       // Restoring: the row already says what is true; keep next_run for catch-up.
     } else if (verb === "start") {
+      if (this.row.status === "idle") await this.#skipWhilePaused(now);
       await this.persist({ status: "active", next_run: this.schedule.next(now) });
     } else if (verb === "pause") {
       this.#drop();
@@ -195,25 +213,25 @@ class JobMachine extends ControllerMachine<"job"> {
     this.#cron.arm();
   }
 
-  /** Fires that came due while paused: recorded `skipped`, never caught up. */
+  /** Fires that came due while paused or idle: recorded `skipped` (row + job.skipped), never caught up. */
   async #skipWhilePaused(now: number): Promise<void> {
     const from = this.row.next_run;
     if (from === null || from > now) return;
-    const { count, first, last } = firesIn(this.schedule, from, now, SKIPPED_ROWS);
+    const { count, last } = firesIn(this.schedule, from, now, SKIPPED_ROWS);
     if (count === 0) return;
     const { db, tabId } = this.#cron.deps;
+    const events: PendingEvent[] = [];
     for (const at of last) {
       const key = { job_id: this.row.id, scheduled_for: at, attempt: 0 };
       if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await db.runSettle(key, { status: "skipped" });
+      events.push({ type: "job.skipped", data: { job: this.row.id, scheduledFor: at } });
     }
-    this.#skipped += count;
+    await this.count({ skipped: count });
     this.row = { ...this.row, next_run: this.schedule.next(now) };
-    this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[last.length - 1]!, ran: 0 } }], "skipped");
+    this.sync(events);
   }
 
   #drop(): void {
-    for (const timer of this.#retryTimers) clearTimeout(timer);
-    this.#retryTimers.clear();
     for (const fire of this.#queue.splice(0)) {
       fire.started?.reject(new ControllerError("cancelled", this.id, `${this.id} stopped before the run started`));
     }
@@ -221,6 +239,18 @@ class JobMachine extends ControllerMachine<"job"> {
 
   close(): void {
     this.#drop();
+  }
+
+  /** True when `retry` of this fire is already queued or running here. */
+  #holds(scheduledFor: number, attempt: number): boolean {
+    if (this.#activeKey?.scheduled_for === scheduledFor && this.#activeKey.attempt === attempt) return true;
+    return this.#queue.some((f) => f.scheduledFor === scheduledFor && f.attempt === attempt);
+  }
+
+  /** A durable retry row came due: enqueue its next attempt once. */
+  retry(run: RunRow): void {
+    if (!this.active || this.#holds(run.scheduled_for, run.attempt + 1)) return;
+    this.enqueue({ scheduledFor: run.scheduled_for, attempt: run.attempt + 1, reason: "retry" });
   }
 
   /** Reopen step 2: count missed fires and enqueue them per catchUp (`false` runs none). */
@@ -251,8 +281,8 @@ class JobMachine extends ControllerMachine<"job"> {
     const onTime = timer && now - latest <= Math.min(LATE_MS, after === null ? LATE_MS : after - latest);
     const ran = Math.max(catchUpCount(policy, count), onTime ? 1 : 0);
     const runs = ran === 0 ? [] : last.slice(Math.max(0, last.length - ran));
-    this.#missed += count - runs.length;
-    if (!onTime || count > 1) this.sync([{ type: "job.missed", data: { count, firstAt: first, lastAt: latest, ran: runs.length } }], "missed");
+    await this.count({ missed: count - runs.length });
+    if (!onTime || count > 1) this.sync([{ type: "job.missed", data: { count, firstAt: first, lastAt: latest, ran: runs.length } }]);
     for (const at of runs) this.enqueue({ scheduledFor: at, attempt: 0, reason: onTime && at === latest ? "schedule" : "catch-up" });
   }
 
@@ -265,16 +295,18 @@ class JobMachine extends ControllerMachine<"job"> {
   async recover(run: RunRow): Promise<void> {
     const retry = this.active && run.attempt < this.row.max_retries;
     const key = { job_id: run.job_id, scheduled_for: run.scheduled_for, attempt: run.attempt };
-    if (!(await this.#cron.deps.db.runSettle(key, { status: retry ? "interrupted" : "failed" }))) return;
+    if (!(await this.#cron.deps.db.runSettle(key, { status: retry ? "interrupted" : "failed" }, retry ? this.#cron.now() : null))) return;
     if (retry) await this.persist({ retries: this.row.retries + 1 });
-    this.sync([{ type: "job.recovered", data: { scheduledFor: run.scheduled_for, outcome: retry ? "retry" : "failed" } }], "recovered");
+    this.sync([{ type: "job.recovered", data: { scheduledFor: run.scheduled_for, outcome: retry ? "retry" : "failed" } }]);
     if (retry) this.enqueue({ scheduledFor: run.scheduled_for, attempt: run.attempt + 1, reason: "retry" }, true);
   }
 
   enqueue(fire: Fire, front = false): void {
     if (fire.reason === "schedule" && this.#queue.some((f) => f.reason === "schedule")) {
       // One scheduled fire waits behind a long run; later ones are missed, not stacked.
-      this.#missed++;
+      void this.count({ missed: 1 })
+        .then(() => this.sync([{ type: "job.missed", data: { count: 1, firstAt: fire.scheduledFor, lastAt: fire.scheduledFor, ran: 0 } }]))
+        .catch(() => {});
       return;
     }
     if (front) this.#queue.unshift(fire);
@@ -288,14 +320,15 @@ class JobMachine extends ControllerMachine<"job"> {
     if (fire === undefined) return;
     if (fire.reason !== "manual" && !this.active) return this.#pump();
     this.#busy = true;
-    const { db, tabId, exec } = this.#cron.deps;
-    const now = this.#cron.now();
-    const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    const { db, tabId, dispatch, exec } = this.#cron.deps;
+    const origin = this.#cron.deps.origin ?? "local";
+    const leaseMs = this.#cron.leaseMs;
+    const key: Key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
     let claimed = false;
     let proc: Process;
     try {
       // The PK (job_id, scheduled_for, attempt) makes this idempotent across tabs and reloads.
-      claimed = await db.runClaim({ ...key, lease_tab: tabId, lease_until: now + this.row.timeout_ms + (this.#cron.deps.leaseMarginMs ?? 30_000) });
+      claimed = await db.runClaim({ ...key, lease_tab: tabId, lease_until: this.#cron.now() + leaseMs });
       if (!claimed) {
         this.#busy = false;
         fire.started?.reject(new ControllerError("invalid-transition", this.id, `run ${fire.scheduledFor}#${fire.attempt} of ${this.id} was already claimed`));
@@ -303,16 +336,26 @@ class JobMachine extends ControllerMachine<"job"> {
       }
       if (this.#cron.closed()) {
         // Leadership went while claiming: never leave a running row nobody will run.
+        // Interrupted with no retry_at: the next leader's runsPendingRetry retries it.
         this.#busy = false;
         fire.started?.reject(new ControllerError("cancelled", this.id, `scheduler closed before run ${fire.scheduledFor}#${fire.attempt} of ${this.id} started`));
         await db.runSettle(key, { status: "interrupted" });
         return;
       }
-      proc = exec(JSON.parse(this.row.command) as Command, { parent: this.id, timeoutMs: this.row.timeout_ms, reject: false, label: `job ${this.row.id}` });
+      this.#beat(key);
+      const op: Op = {
+        op: "exec",
+        spec: { command: JSON.parse(this.row.command) as Command, parent: this.id, timeoutMs: this.row.timeout_ms, reject: false, label: `job ${this.row.id}` },
+      };
+      const { target } = await dispatch(envelope(op, origin, this.#cron.now()));
+      const made = target === null ? undefined : exec.get(target as ControllerId<"process">);
+      if (!made) throw new ControllerError("not-found", this.id, `exec for ${this.id} returned no process`);
+      proc = made;
     } catch (error) {
+      this.#stopBeat();
       fire.started?.reject(error);
       try {
-        // exec threw after the claim: the run failed before it started.
+        // exec failed after the claim: the run failed before it started.
         if (claimed && !this.#cron.closed()) await this.#finish(fire, key, false, null);
         else if (claimed) await db.runSettle(key, { status: "failed" });
       } finally {
@@ -323,13 +366,29 @@ class JobMachine extends ControllerMachine<"job"> {
     }
     this.#activeRun = proc.id;
     this.#activeKey = { scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    void Promise.resolve(db.runSetProcess(key, proc.id)).catch(() => {});
     this.row = { ...this.row, last_run: Math.max(this.row.last_run ?? fire.scheduledFor, fire.scheduledFor) };
-    this.sync([{ type: "job.fired", data: { scheduledFor: fire.scheduledFor, run: proc.id, attempt: fire.attempt, reason: fire.reason } }], "fired");
+    this.sync([{ type: "job.fired", data: { scheduledFor: fire.scheduledFor, run: proc.id, attempt: fire.attempt, reason: fire.reason } }]);
     fire.started?.resolve(proc.id);
     proc.then(
       (result) => void this.#settle(fire, proc, result),
       () => void this.#settle(fire, proc, null),
     );
+  }
+
+  /** Heartbeat: renew the live run's lease every leaseMs/3 until it settles. */
+  #beat(key: Key): void {
+    this.#stopBeat();
+    const { db, tabId } = this.#cron.deps;
+    const leaseMs = this.#cron.leaseMs;
+    this.#heartbeat = setInterval(() => {
+      void Promise.resolve(db.runRenewLease(key, tabId, this.#cron.now() + leaseMs)).catch(() => {});
+    }, Math.max(1, Math.floor(leaseMs / 3)));
+  }
+
+  #stopBeat(): void {
+    if (this.#heartbeat !== null) clearInterval(this.#heartbeat);
+    this.#heartbeat = null;
   }
 
   /**
@@ -338,13 +397,14 @@ class JobMachine extends ControllerMachine<"job"> {
    * retries and the queue belong to the leader and are skipped once closed.
    */
   async #settle(fire: Fire, proc: Process, result: ExecResult | null): Promise<void> {
-    const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    this.#stopBeat();
+    const key: Key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
     const exitCode = result?.exitCode ?? null;
     const ok = exitCode === 0 && proc.inspect().status !== "cancelled";
     const closed = this.#cron.closed();
     try {
       if (closed) {
-        await this.#cron.deps.db.runSettle(key, { status: ok ? "succeeded" : "failed", exit_code: exitCode });
+        await this.#cron.deps.db.runSettle(key, { status: ok ? "succeeded" : "failed", exit_code: exitCode }, ok ? null : this.#retryAt(fire));
         this.#activeRun = null;
         this.#activeKey = null;
       } else await this.#finish(fire, key, ok, exitCode);
@@ -354,36 +414,36 @@ class JobMachine extends ControllerMachine<"job"> {
     }
   }
 
-  /** Settle a run row, emit job.settled and schedule a retry when it failed. */
-  async #finish(fire: Fire, key: { readonly job_id: string; readonly scheduled_for: number; readonly attempt: number }, ok: boolean, exitCode: number | null): Promise<void> {
+  /** When the retry of a failed `fire` is due (exponential backoff), or null when none is left. */
+  #retryAt(fire: Fire): number | null {
+    if (!this.active || fire.attempt >= this.row.max_retries) return null;
+    return this.#cron.now() + this.row.backoff_ms * 2 ** fire.attempt;
+  }
+
+  /** Settle a run row (with retry_at when a retry is due later), emit job.settled. */
+  async #finish(fire: Fire, key: Key, ok: boolean, exitCode: number | null): Promise<void> {
     const retired = isTerminal(this.inspect().status);
-    const status = ok ? "succeeded" : retired ? "interrupted" : "failed";
-    await this.#cron.deps.db.runSettle(key, { status, exit_code: exitCode });
-    const retry = !ok && !retired && this.active && fire.attempt < this.row.max_retries;
+    // A run cut short by cancel is final: `failed` with no retry_at never re-enters the retry queue.
+    const status = ok ? "succeeded" : "failed";
+    const retryAt = ok || retired ? null : this.#retryAt(fire);
+    await this.#cron.deps.db.runSettle(key, { status, exit_code: exitCode }, retryAt);
     if (ok && this.row.retries !== 0) await this.persist({ retries: 0 });
-    if (retry) await this.persist({ retries: this.row.retries + 1 });
+    if (retryAt !== null) await this.persist({ retries: this.row.retries + 1 });
     this.#activeRun = null;
     this.#activeKey = null;
-    this.sync([{ type: "job.settled", data: { scheduledFor: fire.scheduledFor, outcome: ok ? "succeeded" : "failed", exitCode } }], "settled");
-    if (retry) {
-      const timer = setTimeout(() => {
-        this.#retryTimers.delete(timer);
-        this.enqueue({ scheduledFor: fire.scheduledFor, attempt: fire.attempt + 1, reason: "retry" });
-      }, this.row.backoff_ms * 2 ** fire.attempt);
-      this.#retryTimers.add(timer);
-    }
+    this.sync([{ type: "job.settled", data: { scheduledFor: fire.scheduledFor, outcome: ok ? "succeeded" : "failed", exitCode } }]);
+    if (retryAt !== null) this.#cron.retryAt(retryAt);
   }
 }
 
 export function createCron(deps: CronDeps): CronRuntime {
   const now = deps.now ?? Date.now;
   const origin: Origin = deps.origin ?? "local";
-  /** Current incarnation per job id. A retired job revived by register gets a fresh controller id. */
+  /** Current incarnation per job id. A retired job revived by register keeps its id `job:<id>` (a new lifetime). */
   const jobs = new Map<string, JobMachine>();
-  const byController = new Map<ControllerId, JobMachine>();
   const facades = new WeakMap<JobMachine, Job>();
-  const noStart = new Set<string>();
-  const generations = new Map<string, number>();
+  /** Earliest known future retry_at; the timer wakes for it. */
+  let retryWake: number | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let opened = false;
@@ -403,17 +463,41 @@ export function createCron(deps: CronDeps): CronRuntime {
     if (closed || !opened) return;
     let due = Infinity;
     for (const job of jobs.values()) if (job.active && job.row.next_run !== null) due = Math.min(due, job.row.next_run);
+    if (retryWake !== null) due = Math.min(due, retryWake);
     if (due === Infinity) return;
     timer = setTimeout(() => void tick(), Math.min(MAX_DELAY, Math.max(0, due - now())));
   };
 
-  const scheduler: Scheduler = { deps, now, closed: () => closed, arm };
+  const scheduler: Scheduler = {
+    deps,
+    now,
+    closed: () => closed,
+    arm,
+    leaseMs: deps.leaseMs ?? 30_000,
+    retryAt: (at) => {
+      retryWake = retryWake === null ? at : Math.min(retryWake, at);
+      arm();
+    },
+  };
+
+  /** Durable retries: enqueue every due retry row, and arm for the next future one. */
+  const pendingRetries = async (): Promise<void> => {
+    const t = now();
+    for (const run of await deps.db.runsPendingRetry(t)) jobs.get(run.job_id)?.retry(run);
+    retryWake = null;
+    for (const run of await deps.db.runsPendingRetry(Number.MAX_SAFE_INTEGER)) {
+      if (run.retry_at !== null && run.retry_at > t) {
+        retryWake = run.retry_at;
+        break;
+      }
+    }
+  };
 
   const recoverExpired = async (): Promise<void> => {
     for (const run of await deps.db.runsExpired()) {
       const job = jobs.get(run.job_id);
-      // A clock jump or stalled timer can make this tab's own live run look expired.
-      // There is no lease-renew call in Db, so this guard is what keeps it running.
+      // A clock jump or stalled timer can make this tab's own live run look expired
+      // before its heartbeat renews the lease; this guard keeps it running.
       if (job && run.lease_tab === deps.tabId && job.owns(run)) continue;
       if (job) await job.recover(run);
       else await deps.db.runSettle(run, { status: "failed" });
@@ -424,20 +508,15 @@ export function createCron(deps: CronDeps): CronRuntime {
     serial(async () => {
       if (closed) return;
       await recoverExpired();
+      await pendingRetries();
       const t = now();
       for (const job of [...jobs.values()]) await job.tick(t);
       arm();
     });
 
   const adopt = (row: JobRow): JobMachine => {
-    const generation = (generations.get(row.id) ?? 0) + 1;
-    generations.set(row.id, generation);
-    const id: ControllerId<"job"> = generation === 1 ? `job:${row.id}` : `job:${row.id}~${generation}`;
-    const job = new JobMachine(scheduler, row, id);
-    const prev = jobs.get(row.id);
-    if (prev) byController.delete(prev.id);
+    const job = new JobMachine(scheduler, row, `job:${row.id}`);
     jobs.set(row.id, job);
-    byController.set(id, job);
     return job;
   };
 
@@ -447,7 +526,7 @@ export function createCron(deps: CronDeps): CronRuntime {
     job.silent = true;
     try {
       if (row.status === "cancelled") await job.cancel("restore");
-      else {
+      else if (row.status !== "idle") {
         await job.start("restore");
         if (row.status === "paused") await job.pause("restore");
       }
@@ -495,19 +574,27 @@ export function createCron(deps: CronDeps): CronRuntime {
   const handleRegister = async (op: Extract<Op, { readonly op: "cron.register" }>, env: OpEnvelope): Promise<ControllerId> => {
     const spec = op.spec;
     parseSchedule(spec.schedule, spec.tz); // reject a bad schedule before touching anything
-    const start = !noStart.delete(env.id);
+    const start = op.start !== false;
     const live = jobs.get(spec.id);
     if (live && !isTerminal(live.inspect().status)) {
-      const row = rowFromSpec(spec, live.row, now());
-      await live.persist({ ...row, next_run: live.active ? parseSchedule(row.schedule, row.tz).next(now()) : live.row.next_run });
-      live.sync([], "cron.register");
+      const before = specFromRow(live.row);
+      const after = specFromRow(rowFromSpec(spec, live.row, now()));
+      const changed = SPEC_FIELDS.filter((f) => JSON.stringify(before[f]) !== JSON.stringify(after[f]));
+      if (changed.length > 0) {
+        const row = rowFromSpec(spec, live.row, now());
+        const moved = changed.includes("schedule") || changed.includes("tz");
+        await live.persist({ ...row, next_run: live.active && moved ? parseSchedule(row.schedule, row.tz).next(now()) : live.row.next_run });
+        const data: Record<string, unknown> = { job: spec.id, schedule: after.schedule, catchUp: after.catchUp };
+        for (const f of changed) if (f !== "schedule" && f !== "catchUp") data[f] = after[f];
+        live.sync([{ type: "job.updated", data: data as EventMap["job.updated"] }]);
+      }
       if (start && live.inspect().status === "idle") await live.start("cron.register");
       arm();
       return live.id;
     }
     const stored = live?.row ?? (await deps.db.jobGet(spec.id));
     const row = rowFromSpec(spec, stored, now());
-    const fresh: JobRow = { ...row, status: "paused", next_run: parseSchedule(row.schedule, row.tz).next(now()), retries: 0 };
+    const fresh: JobRow = { ...row, status: "idle", next_run: parseSchedule(row.schedule, row.tz).next(now()), retries: 0 };
     await deps.db.jobUpsert(fresh);
     const job = adopt(fresh);
     if (start) await job.start("cron.register");
@@ -523,7 +610,7 @@ export function createCron(deps: CronDeps): CronRuntime {
   };
 
   const control = async (op: Extract<Op, { readonly op: "control" }>): Promise<ControllerId> => {
-    const job = byController.get(op.target) ?? jobs.get(op.target.slice("job:".length));
+    const job = jobs.get(op.target.slice("job:".length));
     if (!job) throw new ControllerError("not-found", op.target, `${op.target} is not a job`);
     await job[op.verb](op.reason);
     arm();
@@ -533,13 +620,8 @@ export function createCron(deps: CronDeps): CronRuntime {
   const controller: CronController = {
     register: async (input: JobInput, options?: { readonly start?: boolean }): Promise<Job> => {
       const spec: JobSpec = { ...input, command: toCommand(input.command) };
-      const env = envelope({ op: "cron.register", spec }, origin, now());
-      if (options?.start === false) noStart.add(env.id);
-      try {
-        await deps.dispatch(env);
-      } finally {
-        noStart.delete(env.id);
-      }
+      const op: Op = options?.start === false ? { op: "cron.register", spec, start: false } : { op: "cron.register", spec };
+      await deps.dispatch(envelope(op, origin, now()));
       return facade(lookup(spec.id));
     },
     get: (id) => {
@@ -552,7 +634,6 @@ export function createCron(deps: CronDeps): CronRuntime {
       if (job && !isTerminal(job.inspect().status)) await facade(job).cancel("remove");
       job?.close();
       jobs.delete(id);
-      if (job) byController.delete(job.id);
       await deps.db.jobDelete(id);
     },
     export: async () => (await deps.db.jobList()).map(specFromRow),
@@ -584,6 +665,7 @@ export function createCron(deps: CronDeps): CronRuntime {
         }
         opened = true;
         await recoverExpired(); // 1
+        await pendingRetries(); // 1b: durable retries that came due while closed
         const t = now();
         for (const job of [...jobs.values()]) await job.catchUp(t); // 2
         arm(); // 3

@@ -82,6 +82,12 @@ describe("runtime.cron", () => {
     expect(t.events("job.settled")).toHaveLength(2);
     expect(job.inspect().detail.lastRun).toBe(at("2026-01-01T00:10:00Z"));
     expect(job.inspect().detail.activeRun).toBeNull();
+    const execs = t.events("op.dispatched").map((e) => (e.data as { envelope: { op: { op: string; spec?: { parent?: string } } } }).envelope.op).filter((o) => o.op === "exec");
+    expect(execs).toHaveLength(2);
+    expect(execs.every((o) => o.spec?.parent === "job:flight-search")).toBe(true);
+    const runs = t.events("job.fired").map((e) => (e.data as { run: string }).run);
+    expect(history.map((r) => r.process_id).sort()).toEqual([...runs].sort());
+    expect(runs.every((id) => t.state.get(id as never)!.inspect().parent === "job:flight-search")).toBe(true);
   });
 
   it("two schedulers on one db never double-fire a slot", async () => {
@@ -152,6 +158,10 @@ describe("runtime.cron", () => {
         expect(job.inspect().detail.nextRun).toBe(at("2026-01-01T01:05:00Z"));
         if (runs === 3) expect(rows.map((r) => r.scheduled_for).sort()).toEqual([at("2026-01-01T00:50:00Z"), at("2026-01-01T00:55:00Z"), at("2026-01-01T01:00:00Z")]);
         if (runs > 0) expect(b.events("job.fired").every((e) => (e.data as { reason: string }).reason === "catch-up")).toBe(true);
+        expect((await db.jobGet("flight-search"))!.missed).toBe(12 - runs);
+        reload(b);
+        const c = await tab("c");
+        expect(c.cron.controller.get("flight-search")!.inspect().detail.missed).toBe(12 - runs);
       });
     }
   });
@@ -174,10 +184,18 @@ describe("runtime.cron", () => {
     const rows = await db.runHistory("flight-search", 50);
     expect(rows).toHaveLength(6);
     expect(rows.every((r) => r.status === "skipped")).toBe(true);
+    expect(t.events("job.missed")).toEqual([]);
+    expect(t.events("job.skipped").map((e) => e.data)).toEqual(
+      [5, 10, 15, 20, 25, 30].map((m) => ({ job: "flight-search", scheduledFor: at(`2026-01-01T00:${String(m).padStart(2, "0")}:00Z`) })),
+    );
+    expect((await db.jobGet("flight-search"))!.skipped).toBe(6);
     await advance(2 * MIN); // 00:35
     expect(fired(t)).toEqual([at("2026-01-01T00:35:00Z")]);
     const controls = t.events("op.dispatched").map((e) => (e.data as { envelope: { op: { op: string; verb?: string } } }).envelope.op);
     expect(controls).toContainEqual({ op: "control", verb: "pause", target: "job:flight-search" });
+    reload(t);
+    const b = await tab("b");
+    expect(b.cron.controller.get("flight-search")!.inspect().detail.skipped).toBe(6);
   });
 
   it("cancel retires the job (row kept) and cascades to the active run", async () => {
@@ -206,12 +224,17 @@ describe("runtime.cron", () => {
     expect(second.inspect().detail.schedule).toBe("0 * * * *");
     expect(second.inspect().detail.nextRun).toBe(at("2026-01-01T01:00:00Z"));
     expect((await db.jobGet("flight-search"))!.schedule).toBe("0 * * * *");
+    expect(t.events("job.updated").map((e) => e.data)).toEqual([{ job: "flight-search", schedule: "0 * * * *", catchUp: { max: 2 } }]);
+    expect(t.events("controller.transition").filter((e) => (e.data as { verb: string | null }).verb === null)).toEqual([]);
+    await t.cron.controller.register({ id: "flight-search", schedule: "0 * * * *", command: SEARCH, catchUp: { max: 2 } });
+    expect(t.events("job.updated")).toHaveLength(1); // same spec: no event
     await advance(30 * MIN);
     expect(fired(t)).toEqual([]);
 
     await second.cancel();
     const revived = await t.cron.controller.register({ id: "flight-search", schedule: "*/5 * * * *", command: SEARCH });
     expect(revived.inspect().status).toBe("running");
+    expect(revived.id).toBe("job:flight-search");
     expect(t.cron.controller.get("flight-search")).toBe(revived);
     expect((await db.jobGet("flight-search"))!.status).toBe("active");
     expect(await t.cron.controller.export()).toEqual([
@@ -237,6 +260,16 @@ describe("runtime.cron", () => {
     expect(proc.parent).toBe("job:flight-search");
     expect(t.events("job.fired").map((e) => (e.data as { reason: string }).reason)).toEqual(["manual"]);
     expect(t.events("op.dispatched").map((e) => (e.data as { envelope: { op: { op: string } } }).envelope.op.op)).toContain("cron.run");
+    const reg = t.events("op.dispatched").map((e) => (e.data as { envelope: { op: { op: string; start?: boolean } } }).envelope.op).find((o) => o.op === "cron.register");
+    expect(reg?.start).toBe(false);
+    expect((await db.jobGet("flight-search"))!.status).toBe("idle");
+    await advance(10 * MIN);
+    expect(t.events("job.fired")).toHaveLength(1);
+    reload(t);
+    const b = await tab("b");
+    expect(b.cron.controller.get("flight-search")!.inspect().status).toBe("idle");
+    await advance(10 * MIN);
+    expect(b.events("job.fired")).toEqual([]);
   });
 
   describe("checker fixes", () => {
@@ -272,6 +305,55 @@ describe("runtime.cron", () => {
       await advance(4 * MIN);
       expect(fired(t)).toEqual([]);
       expect((await db.runHistory("flight-search", 5)).map((r) => r.status)).toEqual(["interrupted"]);
+      tabs.splice(tabs.indexOf(t), 1);
+      const b = await tab("b");
+      await advance(1_000);
+      const slot = at("2026-01-01T00:05:00Z");
+      expect(b.events("job.fired").map((e) => e.data)).toEqual([expect.objectContaining({ scheduledFor: slot, attempt: 1, reason: "retry" })]);
+      expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status])).toEqual([
+        [1, "succeeded"],
+        [0, "interrupted"],
+      ]);
+    });
+
+    it("heartbeat: a live run past its original lease is never recovered by another tab", async () => {
+      const a = await tab("a");
+      await a.cron.controller.register({ id: "crawl", schedule: "0 * * * *", command: HANG, timeoutMs: 120 * MIN });
+      await advance(59 * MIN); // 01:00 fires
+      const slot = at("2026-01-01T01:00:00Z");
+      expect(fired(a)).toEqual([slot]);
+      const first = (await db.runHistory("crawl", 5))[0]!.lease_until!;
+      await advance(10 * MIN); // far past the first lease (30 s)
+      expect(Date.now()).toBeGreaterThan(first);
+      const b = await tab("b");
+      await advance(5 * MIN);
+      expect(b.events("job.recovered")).toEqual([]);
+      const row = (await db.runHistory("crawl", 5))[0]!;
+      expect([row.scheduled_for, row.attempt, row.status]).toEqual([slot, 0, "running"]);
+      expect(row.lease_until!).toBeGreaterThan(Date.now());
+    });
+
+    it("durable retry: fail -> reload before retry_at -> the retry runs exactly once after retry_at", async () => {
+      const a = await tab("a");
+      await a.cron.controller.register({ id: "flaky", schedule: "0 * * * *", command: "false", maxRetries: 1, backoffMs: 5 * MIN });
+      await advance(59 * MIN + 1_000); // 01:00 fires and fails (exit 127)
+      const slot = at("2026-01-01T01:00:00Z");
+      const failed = (await db.runHistory("flaky", 5))[0]!;
+      expect([failed.attempt, failed.status]).toEqual([0, "failed"]);
+      expect(failed.retry_at! - failed.ended_at!).toBe(5 * MIN); // backoff from when it failed
+      reload(a);
+      await advance(MIN);
+      const b = await tab("b");
+      await advance(MIN); // 01:03: not yet due
+      expect(b.events("job.fired")).toEqual([]);
+      await advance(3 * MIN); // 01:06
+      expect(b.events("job.fired").map((e) => e.data)).toEqual([expect.objectContaining({ scheduledFor: slot, attempt: 1, reason: "retry" })]);
+      await advance(20 * MIN);
+      expect(b.events("job.fired").filter((e) => (e.data as { reason: string }).reason === "retry")).toHaveLength(1);
+      expect((await db.runHistory("flaky", 5)).map((r) => [r.attempt, r.status])).toEqual([
+        [1, "failed"],
+        [0, "failed"],
+      ]);
     });
 
     it("a forward clock jump past the lease never interrupts this tab's live run", async () => {
@@ -304,7 +386,7 @@ describe("runtime.cron", () => {
       await advance(4 * MIN);
       const slot = at("2026-01-01T00:05:00Z");
       expect(t.events("job.settled").map((e) => e.data)).toEqual([{ scheduledFor: slot, outcome: "failed", exitCode: null }]);
-      expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status])).toEqual([[0, "failed"]]);
+      expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status, r.retry_at])).toEqual([[0, "failed", slot + 1_000]]);
       await advance(1_500);
       expect(t.events("job.fired").map((e) => e.data)).toEqual([expect.objectContaining({ scheduledFor: slot, attempt: 1, reason: "retry" })]);
       expect((await db.runHistory("flight-search", 5)).map((r) => [r.attempt, r.status])).toEqual([

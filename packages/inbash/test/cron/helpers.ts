@@ -177,7 +177,10 @@ export function createTab(shared: Db, tabId: string, guest: TestGuest = createTe
     throw new Error("not wired in cron tests");
   };
   const handlers: OpHandlers = {
-    exec: fail,
+    exec: (op) => {
+      const { command, ...options } = op.spec;
+      return exec(command, options).id;
+    },
     "cron.register": cron.handlers["cron.register"],
     "cron.run": cron.handlers["cron.run"],
     "store.set": fail,

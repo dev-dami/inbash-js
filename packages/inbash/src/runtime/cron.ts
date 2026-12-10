@@ -14,11 +14,14 @@
  *   (schema v2 adds jobs.missed, jobs.skipped and runs.retry_at)
  *
  * Reopen (when this tab becomes leader):
- *  1. runs with status=running and lease_until < now -> interrupted. retries < max_retries
- *     -> new attempt due now (reason "retry"), else failed. Emits job.recovered.
+ *  1. runs with status=running and lease_until < now (live runs renew their lease every
+ *     leaseMs/3) -> interrupted. retries < max_retries -> new attempt due now (reason
+ *     "retry"), else failed. Emits job.recovered. Then runsPendingRetry(now): failed or
+ *     interrupted runs whose retry_at is due get their next attempt (also on every tick).
  *  2. jobs with status=active and next_run <= now: count fires in [next_run, now].
  *     catchUp false -> skip all; true -> one coalesced run; { max } -> run the last `max`.
- *     Emits job.missed { count, ran }. next_run = first fire after now.
+ *     Emits job.missed { count, ran }; jobs.missed persists the count. next_run = first fire after now.
+ *     Fires due while paused or idle emit job.skipped and add to jobs.skipped.
  *  3. Arm one timer for min(next_run). Re-evaluate on visibilitychange:visible and
  *     machine resume (background timers are throttled; a late fire is a normal fire).
  *  The PK on runs makes a fire idempotent across tabs and reloads.
