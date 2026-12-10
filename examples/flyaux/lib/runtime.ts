@@ -35,6 +35,13 @@ export const FLIGHT_SEARCH_JOB = {
   catchUp: true,
 } as const satisfies JobInput;
 
+/**
+ * What the search script may reach as an agent process (§11): the `flights` namespace and
+ * this page's origin (the guest allowlist is `self` too). Used for each search exec and
+ * each cron fire.
+ */
+export const searchGrants = (): NonNullable<JobInput["grants"]> => ({ store: [STORE_NS], net: [location.origin] });
+
 const BOOT: BootOptions = {
   storage: "persistent",
   scope: "flyaux",
@@ -144,9 +151,10 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     setupFor.current = runtime;
     setSetup("running");
     (async () => {
-      await runtime.exec(installCommand(), { label: "install /app guest scripts" });
+      // Writes /app as root: trusted setup code.
+      await runtime.exec(installCommand(), { label: "install /app guest scripts", trust: "app" });
       await runtime.store(STORE_NS).set("origin", location.origin);
-      const registered = await runtime.cron.register(FLIGHT_SEARCH_JOB);
+      const registered = await runtime.cron.register({ ...FLIGHT_SEARCH_JOB, grants: searchGrants() });
       setJob(registered);
       setSetup("done");
     })().catch((error: unknown) => {
@@ -179,7 +187,7 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
       const cmd = withOptions(sh`sh /app/search.sh ${wanted.from} ${wanted.to} ${wanted.date} ${wanted.currency}`, {
         env: { FLYAUX_ORIGIN: location.origin },
       });
-      const result = await runtime.exec(cmd, { label: `search ${wanted.from}-${wanted.to}`, timeoutMs: 120_000 });
+      const result = await runtime.exec(cmd, { label: `search ${wanted.from}-${wanted.to}`, timeoutMs: 120_000, grants: searchGrants() });
       const fresh = await store.entry(key);
       if (runFor.current === key) setEntry(asGuest(fresh));
       setRun({ key, phase: "done", via: "guest", ms: Math.round(performance.now() - t0), summary: result.stdout.trim(), error: null });
