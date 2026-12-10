@@ -14,6 +14,17 @@ export default defineConfig({
           hookTimeout: 180_000,
         },
       },
+      {
+        test: {
+          name: "exec-real",
+          include: ["test/exec/**/*.real.test.ts"],
+          environment: "node",
+          // One real v86 boot per file; serial.
+          fileParallelism: false,
+          testTimeout: 120_000,
+          hookTimeout: 180_000,
+        },
+      },
     ],
   },
 });
