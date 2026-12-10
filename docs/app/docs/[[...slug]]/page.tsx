@@ -23,9 +23,11 @@ const SECTION: Record<string, { n: string; from: string }> = {
   cron: { n: "2", from: "primitive" },
   store: { n: "3", from: "primitive" },
   net: { n: "4", from: "primitive" },
-  controllers: { n: "5", from: "contract · from ARCHITECTURE.md §3 and core/controller.ts" },
-  "durable-cron": { n: "6", from: "guarantees" },
-  "browser-limits": { n: "7", from: "limits" },
+  security: { n: "5", from: "trust · from ARCHITECTURE.md §11 and core/ops.ts" },
+  controllers: { n: "6", from: "contract · from ARCHITECTURE.md §3 and core/controller.ts" },
+  kernels: { n: "7", from: "contract · from ARCHITECTURE.md §4a and kernel/adapter.ts" },
+  "durable-cron": { n: "8", from: "guarantees" },
+  "browser-limits": { n: "9", from: "limits" },
 };
 
 

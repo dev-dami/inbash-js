@@ -7,8 +7,10 @@
     "cron",
     "store",
     "net",
+    "security",
     "---Contract---",
     "controllers",
+    "kernels",
     "---Guarantees and limits---",
     "durable-cron",
     "browser-limits"

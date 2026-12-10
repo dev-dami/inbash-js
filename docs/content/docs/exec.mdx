@@ -99,6 +99,16 @@ if (r.exitCode !== 0) console.log("not found");
 | `label` | `describe(command)` | the snapshot's `label` |
 | `parent` | none | a controller id this process cascades from; cron sets it to `job:<id>` |
 | `start` | `true` | `false` creates the controller `idle`; call `start()` |
+| `trust` | `"agent"` | `"agent"` runs as an unprivileged pool uid; `"app"` runs as root. See [security](/docs/security) |
+| `grants` | nothing | what an agent process may reach through the guest CLI: `{ store: [namespaces], net: [origins], rate }` |
+
+A process runs as an unprivileged user unless you ask for root. Commands that need it, such as installing packages, opt in:
+
+```ts
+await runtime.exec("apk add curl jq sqlite", { trust: "app" });
+```
+
+The default image already ships `jq`, `sqlite` and `curl`, and the guest has no network card by default, so `apk add` also needs a guest network that reaches a package mirror. Use `trust: "app"` only for commands you wrote. Never build an app-trust command from guest, model or file data; see [rules for app code](/docs/security#rules-for-app-code).
 
 `maxBuffer` caps only what the `ExecResult` keeps. Past it, the result's stream is cut at a UTF-8 character boundary and `truncated` is `true`. The `process.output` events are never capped: a listener sees every byte.
 
@@ -163,6 +173,8 @@ inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
 ```
 
 Each call becomes an RPC frame to the host, then an Op with origin `guest:<processId>`: the agent sets `INBASH_PROC` on every `RUN`, so the ledger records which process asked. Writes go through the same policy and event stream as your own calls.
+
+An agent-trust process reaches only what its `grants` name, and its calls are rate limited; with no grants, every call is denied with `inbash: denied: …`. An app-trust process reaches any namespace and the policy's `guest` hosts. See [security](/docs/security#grants).
 
 Requests and replies are limited to 8 MiB of JSON each. Values travel in files, not argv. A failed call prints `inbash: <code>: <message>` to stderr and exits 1; a usage error exits 2.
 
