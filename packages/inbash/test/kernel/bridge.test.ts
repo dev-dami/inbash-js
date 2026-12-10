@@ -32,17 +32,29 @@ afterAll(async () => {
 const frame = (tag: number, payload: Uint8Array): Uint8Array =>
   new Uint8Array(Buffer.concat([Buffer.from(`INB2 RAWX ${String(tag).padStart(10)} ${String(payload.length).padStart(10)}\n`), payload]));
 
-/** Guest process that waits for each tag's .res and prints `<md5> <size>` per tag. */
+/**
+ * Guest process that waits for each tag's .res and prints `<md5> <size>` per tag. The
+ * reader writes .res in place and then wakes `$R/<tag>.w`, so every tag's wake FIFO is
+ * a symlink to one FIFO held open before "ready" (a wake with no holder is dropped).
+ */
 const awaitRes = async (tags: number[]): Promise<{ out: () => string; exit: Promise<unknown> }> => {
-  const files = tags.map((t) => `${R}/${t}.res`).join(" ");
+  const fifo = `${R}/aw${tags[0]}`;
+  const links = tags.map((t) => `ln -sf ${fifo} ${R}/${t}.w`).join("; ");
+  const sums = tags.map((t) => `f=${R}/${t}.res; echo $(md5sum < $f | cut -d' ' -f1) $(stat -c %s $f); rm $f ${R}/${t}.w`).join("; ");
   const h = m.guest.spawn({
     id: `res${tags.join("x")}`,
-    command: script(`for f in ${files}; do while [ ! -e $f ]; do usleep 2000; done; echo $(md5sum < $f | cut -d' ' -f1) $(stat -c %s $f); rm $f; done`),
+    command: script(`mkfifo ${fifo}; exec 9<>${fifo}; ${links}; echo ready; for t in ${tags.join(" ")}; do read -r _ <&9; done; ${sums}; rm ${fifo}`),
   });
   await h.pid;
   let s = "";
-  h.onOutput((_st, b) => (s += Buffer.from(b).toString()));
-  return { out: () => s, exit: h.exit };
+  let ready = (): void => {};
+  const isReady = new Promise<void>((r) => (ready = r));
+  h.onOutput((_st, b) => {
+    s += Buffer.from(b).toString();
+    if (s.startsWith("ready\n")) ready();
+  });
+  await isReady;
+  return { out: () => s.slice("ready\n".length), exit: h.exit };
 };
 
 /** `time <cmd>` in the guest: busybox prints "real\t0m 0.77s" on stderr. */
@@ -151,7 +163,7 @@ describe("BR: guest bridge on port 1", () => {
     const n = 1024 * 1024;
     const prep = await run(m.guest, `head -c ${n} /dev/urandom > ${R}/4102.q; md5sum < ${R}/4102.q`);
     const c = collect(32 + n);
-    const go = await run(m.guest, "echo 4102 1<>/tmp/inbash/rpcq.fifo");
+    const go = await run(m.guest, `echo 4102 ${n} 1<>/tmp/inbash/rpcq.fifo`);
     expect(go.exitCode).toBe(0);
     const { bytes, ms } = await c.done;
     const [f] = splitFrames(bytes);
@@ -180,7 +192,7 @@ describe("BR: guest bridge on port 1", () => {
     const prep = await run(m.guest, `head -c ${n} /dev/urandom > ${R}/4301.q; head -c ${n} /dev/urandom > ${R}/4302.q; md5sum ${R}/4301.q ${R}/4302.q`);
     const sums = prep.stdout.split("\n").map((l) => l.split(" ")[0]);
     const col = collect(2 * (32 + n));
-    await run(m.guest, "echo 4301 1<>/tmp/inbash/rpcq.fifo; echo 4302 1<>/tmp/inbash/rpcq.fifo");
+    await run(m.guest, `echo 4301 ${n} 1<>/tmp/inbash/rpcq.fifo; echo 4302 ${n} 1<>/tmp/inbash/rpcq.fifo`);
     const { bytes, ms } = await col.done;
     report.burst16MiBGuestToHostMs = Math.round(ms);
     const frames = splitFrames(bytes);

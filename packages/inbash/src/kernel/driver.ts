@@ -15,7 +15,8 @@
  *  - K1: v86's UART has no baud throttle, but serial carries only ~136 KiB/s of payload
  *    (guest 8250 driver cost; host per-byte events ~1% of host CPU). virtio-console port 0
  *    (guest /dev/hvc0, `virtio_console.ko`) carries ~1.2 MiB/s with 64 KiB writes: `onBulk`.
- *  - BR: port 1 (guest /dev/hvc1) carries RPC frames both ways: `onBulk(l, 1)` / `bulkWrite(1, ...)`.
+ *  - BR: port 1 (guest /dev/vport0p1, a plain virtio port, not hvc1) carries RPC frames both
+ *    ways: `onBulk(l, 1)` / `bulkWrite(1, ...)`.
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
@@ -60,7 +61,7 @@ export interface KernelDriver {
   readonly onSerial: (listener: (chunk: string) => void) => Unsubscribe;
   /**
    * Bytes the guest wrote to virtio-console port `port` (default 0: guest /dev/hvc0,
-   * process output; 1: /dev/hvc1, INB2 RPC frames), in order. Delivery of every port is
+   * process output; 1: /dev/vport0p1, INB2 RPC frames), in order. Delivery of every port is
    * ordered with `onSerial` by arrival: bytes the guest wrote to hvc0 before a serial
    * line are delivered before that line.
    */

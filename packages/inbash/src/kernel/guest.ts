@@ -78,7 +78,7 @@
  * (on `REAP` or 60 s after EXIT is acknowledged).
  *
  * Protocol v2 (agent VERSION 2, card BR): RPCs move to virtio-console port 1
- * (guest /dev/hvc1, host `onBulk(l, 1)` / `bulkWrite(1, ...)`), raw bytes both ways,
+ * (guest /dev/vport0p1, a plain virtio port; host `onBulk(l, 1)` / `bulkWrite(1, ...)`), raw bytes both ways,
  * no base64 and no jq in the guest. A frame is a fixed 32-byte header
  *   "INB2 <type 4> <tag %10s> <len %10s>\n"  then <len> payload bytes
  * (space-padded so ash never reads a zero-padded number as octal).

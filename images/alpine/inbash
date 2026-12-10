@@ -1,9 +1,10 @@
 #!/bin/sh
 # inbash: in-guest CLI. Each call is one INB2 RPCQ frame to the host on virtio-console
 # port 1 (/dev/vport0p1, held by inbashd): the CLI writes the payload to $R/<pid>.q and
-# its pid to inbashd's $Q, inbashd's writer frames it, the host maps argv to an Op
-# (policy, event stream) and answers with an RPCR frame that inbashd's port-1 reader
-# drops into $R/<pid>.res.
+# "<pid> <size>" to inbashd's $Q, inbashd's writer frames it, the host maps argv to
+# an Op (policy, event stream) and answers with an RPCR frame: inbashd's port-1 reader
+# writes "<exit code> <body bytes>" to $R/<pid>.n and the body to $R/<pid>.res, then
+# wakes the CLI with SIGUSR1.
 #   inbash store get <ns> <key>
 #   inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string
 #   inbash store delete <ns> <key>
@@ -12,6 +13,13 @@
 # Requests and replies are limited to 8 MiB. Raw bytes, no base64, no jq: the host
 # validates argv and formats the output (exit 0 stdout, 1 op error, 2 usage).
 # Request payload: NUL-terminated INBASH_PROC, argc, argv..., then the store set value.
+# Forks per call (each ~20-80 ms on v86): cat (only for a non-empty reply) and dd
+# (only for a stdin value). Sizes are counted with ${#v} (bytes under LC_ALL=C) and
+# dd's byte count, so there is no stat; the wait is a `read -t` on a FIFO nobody
+# writes, cut short by the wake signal, so there is no mkfifo. On success the files
+# are truncated with the `:` builtin and kept; inbashd's writer prunes the files of
+# dead pids. Only error exits pay for rm.
+LC_ALL=C # ${#v} counts bytes, not characters (busybox ash re-reads the locale)
 D=/tmp/inbash
 R=$D/rpc
 Q=$D/rpcq.fifo
@@ -21,7 +29,14 @@ die() { echo "inbash: $*" >&2; exit 2; }
 [ -p "$D/out.fifo" ] && [ -p "$Q" ] || die "agent not running"
 q=$R/$$.q
 w=$R/$$.w
-trap 'rm -f "$q" "$w" "$R/$$.res" "$R/$$.part"' EXIT
+res=$R/$$.res
+nf=$R/$$.n
+trap 'rm -f "$q" "$res" "$nf" "$q.dd"' EXIT
+
+# NUL-terminated fields to stdout; n counts their bytes (a function call with a
+# redirect runs in this shell, so n survives).
+n=0
+fields() { for f; do n=$((n + ${#f} + 1)); done; printf '%s\0' "$@"; }
 
 # store set: the value (arg, else stdin) leaves argv and becomes the body.
 if [ "$1" = store ] && [ "$2" = set ] && [ $# -ge 4 ]; then
@@ -31,24 +46,44 @@ if [ "$1" = store ] && [ "$2" = set ] && [ $# -ge 4 ]; then
     v=$1
     shift
     set -- store set "$ns" "$key" "$@"
-    { printf '%s\0' "${INBASH_PROC:-}" $# "$@"; printf '%s' "$v"; } > "$q"
+    { fields "${INBASH_PROC:-}" $# "$@"; printf '%s' "$v"; } > "$q" || die "cannot write $q"
+    n=$((n + ${#v}))
   else
     set -- store set "$ns" "$key" "$@"
-    { printf '%s\0' "${INBASH_PROC:-}" $# "$@"; cat; } > "$q"
+    fields "${INBASH_PROC:-}" $# "$@" > "$q" || die "cannot write $q"
+    # dd's third stderr line is "<bytes> bytes (...) copied".
+    dd bs=65536 2> "$q.dd" >> "$q" || die "cannot write $q"
+    { read -r _; read -r _; read -r b _; } < "$q.dd"
+    n=$((n + b))
   fi
 else
-  printf '%s\0' "${INBASH_PROC:-}" $# "$@" > "$q"
-fi || die "cannot write $q"
-size=$(stat -c %s "$q")
-[ "$size" -gt $MAX ] && die "request too large ($size > $MAX bytes)"
+  fields "${INBASH_PROC:-}" $# "$@" > "$q" || die "cannot write $q"
+fi
+[ "$n" -gt $MAX ] && die "request too large ($n > $MAX bytes)"
 
-rm -f "$R/$$.res" "$w"
-mkfifo "$w" || die "cannot create $w"
-exec 9<>"$w"
+# Wake: the reader sends SIGUSR1 once $nf and $res are complete. busybox `read`
+# polls, so the signal ends the wait; a signal that lands between the check and
+# the read costs at most one 1 s round.
+woke=
+trap 'woke=1' USR1
+exec 9<>"$D/sleep.fifo" || die "agent not running"
 # One short line: an atomic FIFO write; 1<> never blocks on a missing reader.
-echo $$ 1<>"$Q" || die "cannot write $Q"
-read -t 120 -r _ <&9 || die "timeout waiting for host"
-exec 3<"$R/$$.res" || die "no reply"
-read -r st <&3
-case $st in 0) cat <&3 ;; [12]) cat <&3 >&2 ;; *) die "bad reply" ;; esac
+echo "$$ $n" 1<>"$Q" || die "cannot write $Q"
+t=0
+until [ -n "$woke" ]; do
+  [ $t -ge 120 ] && die "timeout waiting for host"
+  read -t 1 -r _ <&9
+  t=$((t + 1))
+done
+read -r st left < "$nf" || die "no reply"
+case $st in
+  0) [ "$left" -gt 0 ] && cat "$res" ;;
+  [12]) [ "$left" -gt 0 ] && cat "$res" >&2 ;;
+  *) die "bad reply" ;;
+esac
+# The host has the whole request, so the writer is done with $q.
+trap - EXIT
+: > "$q"
+[ "$left" -gt 0 ] && : > "$res"
+[ -e "$q.dd" ] && : > "$q.dd"
 exit "$st"
