@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { argv } from "../../src/core/command.ts";
-import { createDispatch, envelope, isOp } from "../../src/core/ops.ts";
+import { createDispatch, envelope, isGrants, isOp } from "../../src/core/ops.ts";
 import type { Op, OpHandlers } from "../../src/core/ops.ts";
 import { createState } from "../../src/core/state.ts";
 import { TestStore } from "./helpers.ts";
@@ -118,5 +118,15 @@ describe("ops: trust and grants (SEC-b)", () => {
     const env = { ...envelope(exec, "guest:abc"), trust: "agent" as const, grants: { store: ["a"] } };
     await expect(dispatch(env)).resolves.toMatchObject({ envelope: { trust: "agent", grants: { store: ["a"] } } });
     await expect(dispatch({ ...envelope(exec), trust: "god" } as never)).rejects.toThrow(/trust/);
+  });
+});
+
+describe("isGrants: reserved store namespaces (SEC-b F4)", () => {
+  it("rejects namespaces starting with __ (internal: __net cache, outbox)", () => {
+    expect(isGrants({ store: ["__net"] })).toBe(false);
+    expect(isGrants({ store: ["ok", "__outbox"] })).toBe(false);
+    expect(isGrants({ store: ["__"] })).toBe(false);
+    expect(isGrants({ store: ["_one", "flights", "a__b"] })).toBe(true);
+    expect(isOp({ op: "exec", spec: { command: "true", grants: { store: ["__net"] } } })).toBe(false);
   });
 });

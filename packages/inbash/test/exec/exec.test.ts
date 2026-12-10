@@ -381,6 +381,28 @@ describe("exec: trust and the spawn table (SEC-b)", () => {
     await app.cancel();
   });
 
+  it("grants are copied and frozen at exec(): mutating the caller's object cannot widen a live run (SEC-b F3)", async () => {
+    const guest = createTestGuest();
+    const callers: { grants: { store?: readonly string[] } }[] = [];
+    const h = harness(guest, {
+      rpc: async (_p, _r, caller) => {
+        callers.push(caller as never);
+        return { ok: true, value: null };
+      },
+    });
+    const grants = { store: ["a"] as string[], net: [] as string[] };
+    const run = h.runtime.exec("sleep 9", { start: false, grants });
+    grants.store.push("secrets");
+    grants.net.push("https://evil.example");
+    (grants as { rate?: number }).rate = 1_000;
+    const gid = run.id.slice("process:".length);
+    await guest.rpc({ from: gid, run: gid, rpc: { call: "store.list", ns: "secrets" } });
+    expect(callers[0]!.grants).toEqual({ store: ["a"], net: [] });
+    expect(Object.isFrozen(callers[0]!.grants)).toBe(true);
+    expect(Object.isFrozen(callers[0]!.grants.store)).toBe(true);
+    await run.cancel();
+  });
+
   it("a settled run leaves the spawn table: its run id no longer carries its grants", async () => {
     const guest = createTestGuest();
     const callers: unknown[] = [];

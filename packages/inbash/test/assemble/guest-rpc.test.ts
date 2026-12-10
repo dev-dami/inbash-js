@@ -4,7 +4,7 @@
  * to reach); the store rejects it as an unknown call.
  */
 import { describe, expect, it, vi } from "vitest";
-import { createGuestRpc } from "../../src/runtime/assemble/guest-rpc.ts";
+import { createGuestRpc, DEFAULT_GUEST_RATE } from "../../src/runtime/assemble/guest-rpc.ts";
 import type { GuestRpc, GuestRpcResult } from "../../src/kernel/guest.ts";
 import { createMemoryDb } from "../../src/runtime/db/index.ts";
 import { createStoreRuntime } from "../../src/runtime/store/index.ts";
@@ -17,15 +17,25 @@ import type { Grants } from "../../src/core/ops.ts";
 const app = (processId: RpcCaller["processId"]): RpcCaller => ({ processId, trust: "app", grants: {} });
 const agent = (processId: RpcCaller["processId"], grants: Grants = {}): RpcCaller => ({ processId, trust: "agent", grants });
 
-const fakes = (rate?: { perSecond?: number; burst?: number }) => {
+const fakes = (rate?: { perSecond?: number; burst?: number; globalPerSecond?: number; globalBurst?: number }) => {
   const guestRpc = vi.fn(async (): Promise<GuestRpcResult> => ({ ok: true, value: "stored" }));
   const submit = vi.fn(() => Promise.resolve({ status: 200, headers: [["content-type", "text/plain"]], body: "hi" }));
   const commit = vi.fn();
   let t = 1_000;
   const clock = { advance: (ms: number) => void (t += ms) };
-  const router = createGuestRpc({ store: { guestRpc }, net: { submit } as never, state: { commit } as never, source: "machine:main", rate, now: () => t });
+  const timers: (() => void)[] = [];
+  const flush = () => timers.splice(0).forEach((f) => f());
+  const router = createGuestRpc({
+    store: { guestRpc },
+    net: { submit } as never,
+    state: { commit } as never,
+    source: "machine:main",
+    rate,
+    now: () => t,
+    schedule: (fn) => void timers.push(fn),
+  });
   const rejected = () => commit.mock.calls.map((c) => (c[2] as { type: string; data: unknown }[])[0]!) as { type: string; data: any }[];
-  return { router, guestRpc, submit, commit, rejected, clock };
+  return { router, guestRpc, submit, commit, rejected, clock, flush };
 };
 
 describe("createGuestRpc", () => {
@@ -104,7 +114,7 @@ describe("createGuestRpc: agent policy (SEC-b)", () => {
   });
 
   it("agent net.fetch: origin must be in grants.net (exact origin, path ignored)", async () => {
-    const { router, submit, rejected } = fakes();
+    const { router, submit, rejected, flush } = fakes();
     const caller = agent("process:c", { net: ["https://api.example.com"] });
     const ok = await router("process:c", { call: "net.fetch", url: "https://api.example.com/v1?q=1", method: "GET", headers: [] }, caller);
     expect(ok.ok).toBe(true);
@@ -116,13 +126,16 @@ describe("createGuestRpc: agent policy (SEC-b)", () => {
     const bad = await router("process:c", { call: "net.fetch", url: "not a url", method: "GET", headers: [] }, caller);
     expect(bad).toMatchObject({ ok: false, code: "denied" });
     expect(submit).toHaveBeenCalledTimes(1);
-    expect(rejected()).toHaveLength(3);
+    expect(rejected()).toHaveLength(1);
+    flush();
+    expect(rejected().map((e) => e.data.count)).toEqual([1, 2]);
     expect(rejected()[0]!.data.envelope.op).toEqual({ op: "net.fetch", spec: { url: "https://evil.example.com/" } });
   });
 
   it("any non-store/net call kind from an agent is denied with op.rejected (no control path)", async () => {
-    const { router, guestRpc, submit, rejected } = fakes();
+    const { router, guestRpc, submit, rejected, clock } = fakes();
     for (const call of ["control", "exec", "cron.register", "store.clear"]) {
+      clock.advance(1_000);
       const forged = { call, verb: "cancel", target: "machine:main", ns: "flights" } as unknown as GuestRpc;
       const r = await router("process:d", forged, agent("process:d", { store: ["flights"] }));
       expect(r).toEqual({ ok: false, code: "denied", message: `call "${call}" is not allowed for agent processes` });
@@ -157,5 +170,76 @@ describe("createGuestRpc: agent policy (SEC-b)", () => {
     let passed = 0;
     for (let i = 0; i < 60; i++) if ((await router("process:d1", { call: "store.get", ns: "n", key: "k" }, a)).ok) passed++;
     expect(passed).toBe(40);
+  });
+
+  it("agent net.fetch passes grants.net to the gateway as allowOrigins (checked on every redirect hop)", async () => {
+    const { router, submit } = fakes();
+    const caller = agent("process:g", { net: ["https://api.example.com"] });
+    await router("process:g", { call: "net.fetch", url: "https://api.example.com/", method: "GET", headers: [] }, caller);
+    expect(submit).toHaveBeenCalledWith({ url: "https://api.example.com/", method: "GET", headers: [] }, "guest:process:g", true, { allowOrigins: ["https://api.example.com"] });
+  });
+});
+
+describe("createGuestRpc: denials are rate-limited and coalesced (SEC-b F2)", () => {
+  it("denials spend the run's bucket: a looping denied agent is rate-limited too", async () => {
+    const { router, clock } = fakes({ perSecond: 2, burst: 3 });
+    const a = agent("process:l1", { store: ["n"] });
+    const bad = { call: "store.get", ns: "secret", key: "k" } as const;
+    const codes: unknown[] = [];
+    for (let i = 0; i < 5; i++) codes.push(((await router("process:l1", bad, a)) as { code?: string }).code);
+    expect(codes).toEqual(["denied", "denied", "denied", "rate-limited", "rate-limited"]);
+    // The bucket is empty: a granted call now waits for refill as well.
+    expect((await router("process:l1", { call: "store.get", ns: "n", key: "k" }, a)).ok).toBe(false);
+    clock.advance(500);
+    expect((await router("process:l1", { call: "store.get", ns: "n", key: "k" }, a)).ok).toBe(true);
+  });
+
+  it("op.rejected is coalesced per run per second, with a count", async () => {
+    const { router, rejected, clock, flush } = fakes({ perSecond: 1000, burst: 1000 });
+    const a = agent("process:c1");
+    const b = agent("process:c2");
+    const bad = { call: "store.get", ns: "x", key: "k" } as const;
+    for (let i = 0; i < 50; i++) await router("process:c1", bad, a);
+    await router("process:c2", bad, b);
+    expect(rejected()).toHaveLength(2);
+    expect(rejected().map((e) => e.data.count)).toEqual([1, 1]);
+    flush();
+    const summary = rejected().filter((e) => e.data.envelope.origin === "guest:process:c1");
+    expect(summary.map((e) => e.data.count)).toEqual([1, 49]);
+    expect(rejected()).toHaveLength(3);
+    clock.advance(1_000);
+    await router("process:c1", bad, a);
+    expect(rejected().at(-1)!.data.count).toBe(1);
+    expect(rejected()).toHaveLength(4);
+  });
+
+  it("a pending summary flushes when the next window opens even if the timer has not run", async () => {
+    const { router, rejected, clock } = fakes({ perSecond: 1000, burst: 1000 });
+    const a = agent("process:c3");
+    const bad = { call: "store.get", ns: "x", key: "k" } as const;
+    for (let i = 0; i < 4; i++) await router("process:c3", bad, a);
+    clock.advance(1_500);
+    await router("process:c3", bad, a);
+    expect(rejected().map((e) => e.data.count)).toEqual([1, 3, 1]);
+  });
+
+  it("a global ceiling caps agent RPCs across all runs", async () => {
+    const { router, rejected } = fakes({ perSecond: 100, burst: 100, globalPerSecond: 5, globalBurst: 5 });
+    let passed = 0;
+    for (let i = 0; i < 10; i++) {
+      const p = `process:gl${i}` as const;
+      if ((await router(p, { call: "store.get", ns: "n", key: "k" }, agent(p, { store: ["n"] }))).ok) passed++;
+    }
+    expect(passed).toBe(5);
+    expect(rejected().at(-1)!.data.error).toMatchObject({ code: "rate-limited", message: expect.stringMatching(/global/) });
+  });
+
+  it("app callers are not charged against the global ceiling", async () => {
+    const { router } = fakes({ globalPerSecond: 1, globalBurst: 1 });
+    for (let i = 0; i < 5; i++) expect((await router("process:ap", { call: "store.get", ns: "n", key: "k" }, app("process:ap"))).ok).toBe(true);
+  });
+
+  it("default global ceiling is 200/s with burst 400", async () => {
+    expect(DEFAULT_GUEST_RATE).toMatchObject({ globalPerSecond: 200, globalBurst: 400 });
   });
 });

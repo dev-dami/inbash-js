@@ -154,7 +154,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     );
     prune();
     processes.set(proc.id, proc);
-    const entry: RpcCaller = { processId: proc.id, trust, grants: trust === "agent" ? (spec.grants ?? NO_GRANTS) : NO_GRANTS };
+    const entry: RpcCaller = { processId: proc.id, trust, grants: trust === "agent" && spec.grants !== undefined ? freezeGrants(spec.grants) : NO_GRANTS };
     spawns.set(proc.guestId, entry);
     const leave = (): void => {
       if (spawns.get(proc.guestId) === entry) spawns.delete(proc.guestId);
@@ -261,4 +261,12 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
 
 function stripUndefined<T extends object>(value: T): T {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T;
+}
+
+/** A deep, frozen copy: the caller mutating its object after exec() cannot widen a live run. */
+function freezeGrants(grants: Grants): Grants {
+  const copy = structuredClone(grants) as { store?: readonly string[]; net?: readonly string[] };
+  if (copy.store !== undefined) Object.freeze(copy.store);
+  if (copy.net !== undefined) Object.freeze(copy.net);
+  return Object.freeze(copy) as Grants;
 }

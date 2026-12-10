@@ -51,7 +51,17 @@ export interface Net extends NetController {
   /** The `net.fetch` op handler to register with createDispatch. */
   readonly handle: OpHandlers["net.fetch"];
   /** A net.fetch op with this origin (`guest:<pid>` for guest RPC), dispatched on start (default now). */
-  readonly submit: (spec: RequestSpec, origin: Origin, start?: boolean) => Request;
+  readonly submit: (spec: RequestSpec, origin: Origin, start?: boolean, options?: SubmitOptions) => Request;
+}
+
+export interface SubmitOptions {
+  /**
+   * Exact origins (`scheme://host[:port]`) this request may reach, on top of the
+   * policy: an agent's `grants.net`. Checked on the first URL and on every redirect
+   * hop; a miss fails with `blockedBy: "grant"`. Such a request never shares a
+   * flight or cache entry with a request under a different grant.
+   */
+  readonly allowOrigins?: readonly string[];
 }
 
 /** Body progress commits at most this often (and always when a hold begins and at the end). */
@@ -91,6 +101,10 @@ export function createNet(options: NetOptions): Net {
   const refreshing = new Set<string>();
   const flights = new Map<string, Flight>();
   const flightOf = new WeakMap<RequestController, Flight>();
+  /** Per-request origin grants (SubmitOptions.allowOrigins). */
+  const grantOf = new WeakMap<RequestController, readonly string[]>();
+  /** Grants for background-refresh envelopes, keyed by envelope id until handled. */
+  const refreshGrant = new Map<string, readonly string[]>();
   const slots = semaphore(() => policy.maxConcurrent ?? Infinity);
 
   const hooks: RequestHooks = {
@@ -112,14 +126,24 @@ export function createNet(options: NetOptions): Net {
   const handle: Net["handle"] = (op, env) => {
     let req = pending.get(env.id);
     pending.delete(env.id);
+    const inherited = refreshGrant.get(env.id);
+    refreshGrant.delete(env.id);
     if (!req) {
       req = create(env, op.spec, true);
+      if (inherited !== undefined) grantOf.set(req, inherited);
       req.start().catch(() => {});
     }
     const verdict = checkPolicy(policy, op.spec.url, req.origin, self);
     if (!verdict.ok) {
       req.fail(new NetError("blocked", `${op.spec.url} blocked by ${verdict.rule}`), { blockedBy: verdict.rule }, [
         { type: "request.blocked", data: { url: op.spec.url, rule: verdict.rule } },
+      ]);
+      return req.id;
+    }
+    const grant = grantOf.get(req);
+    if (grant !== undefined && !grant.includes(verdict.url.origin)) {
+      req.fail(new NetError("blocked", `${op.spec.url} blocked by grant: origin ${verdict.url.origin} is not granted`), { blockedBy: "grant" }, [
+        { type: "request.blocked", data: { url: op.spec.url, rule: "grant" } },
       ]);
       return req.id;
     }
@@ -139,7 +163,9 @@ export function createNet(options: NetOptions): Net {
       if (req.closed) return;
       const method = spec.method ?? "GET";
       const cacheable = spec.cache !== undefined && options.kv !== undefined && method === "GET";
-      const write: CacheWrite | null = cacheable ? { key: cacheKey(spec, req.origin), ttl: spec.cache!.ttl, swr: spec.cache!.staleWhileRevalidate ?? 0 } : null;
+      const grant = grantOf.get(req);
+      const scope = grant === undefined ? "" : `|grant:${hash([...grant].sort().join(" "))}`;
+      const write: CacheWrite | null = cacheable ? { key: cacheKey(spec, req.origin) + scope, ttl: spec.cache!.ttl, swr: spec.cache!.staleWhileRevalidate ?? 0 } : null;
       if (write && !refresh) {
         const found = await cacheGet(options.kv!, write.key, write.ttl, now());
         if (req.closed) return;
@@ -153,13 +179,13 @@ export function createNet(options: NetOptions): Net {
       }
       const outcome = write ? "miss" : "bypass";
       const dedup = spec.dedup ?? (method === "GET" || method === "HEAD");
-      const key = `${req.origin}|${method} ${spec.url} ${hash(spec.body ?? "")} ${hash(JSON.stringify(spec.headers ?? []))}`;
+      const key = `${req.origin}${scope}|${method} ${spec.url} ${hash(spec.body ?? "")} ${hash(JSON.stringify(spec.headers ?? []))}`;
       const existing = dedup ? flights.get(key) : undefined;
       if (existing && !refresh && existing.joinable) {
         existing.join(req, "coalesced");
         return;
       }
-      const flight = new Flight(spec, write, req.origin, dedup ? key : null);
+      const flight = new Flight(spec, write, req.origin, dedup ? key : null, grant);
       if (dedup) flights.set(key, flight);
       flight.join(req, outcome);
       await flight.run();
@@ -172,6 +198,8 @@ export function createNet(options: NetOptions): Net {
   const backgroundRefresh = (from: RequestController): void => {
     const env = envelope({ op: "net.fetch", spec: from.spec }, from.envelope.origin, now());
     refreshing.add(env.id);
+    const grant = grantOf.get(from);
+    if (grant !== undefined) refreshGrant.set(env.id, grant);
     void options.dispatch(env).catch(onError);
   };
 
@@ -180,6 +208,7 @@ export function createNet(options: NetOptions): Net {
     readonly write: CacheWrite | null;
     readonly origin: "host" | "guest";
     readonly key: string | null;
+    readonly grant: readonly string[] | undefined;
     readonly abort = new AbortController();
     readonly waiters = new Map<RequestController, "miss" | "bypass" | "coalesced">();
     #wakeups: (() => void)[] = [];
@@ -195,8 +224,9 @@ export function createNet(options: NetOptions): Net {
     #armedAt = 0;
     #timing = false;
 
-    constructor(spec: RequestSpec, write: CacheWrite | null, origin: "host" | "guest", key: string | null) {
+    constructor(spec: RequestSpec, write: CacheWrite | null, origin: "host" | "guest", key: string | null, grant: readonly string[] | undefined) {
       this.spec = spec;
+      this.grant = grant;
       this.write = write;
       this.origin = origin;
       this.key = key;
@@ -397,6 +427,9 @@ export function createNet(options: NetOptions): Net {
         if (new URL(url).protocol === "https:" && next.protocol === "http:") {
           throw new BlockedError(url, "downgrade", `redirect ${url} -> ${next.href} blocked by downgrade: an https request may not be redirected to http`);
         }
+        if (this.grant !== undefined && !this.grant.includes(next.origin)) {
+          throw new BlockedError(url, "grant", `redirect ${url} -> ${next.href} blocked by grant: origin ${next.origin} is not granted`);
+        }
         if (this.origin === "guest") headers = stripHeaders(headers, guestStrip());
         if (next.origin !== new URL(url).origin) headers = stripHeaders(headers, DEFAULT_STRIP);
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
@@ -412,10 +445,11 @@ export function createNet(options: NetOptions): Net {
   const listRequests = (): readonly Request[] => state.list("request").filter((c): c is RequestController => c instanceof RequestController);
 
   /** Register the controller now (so the caller gets it synchronously); start dispatches its envelope. */
-  const submit: Net["submit"] = (spec, origin, start = true) => {
+  const submit: Net["submit"] = (spec, origin, start = true, options) => {
     const data = clean(spec);
     const env = envelope({ op: "net.fetch", spec: data }, origin, now());
     const req = create(env, data, false);
+    if (options?.allowOrigins !== undefined) grantOf.set(req, Object.freeze([...options.allowOrigins]));
     pending.set(env.id, req);
     if (start) req.start().catch(() => {});
     return req;

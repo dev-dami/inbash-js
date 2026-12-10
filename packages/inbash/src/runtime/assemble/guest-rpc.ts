@@ -9,10 +9,18 @@
  *  - agent callers: only store.get/set/delete/list on a namespace in `grants.store`, and
  *    net.fetch to an origin in `grants.net` (the gateway still applies the guest
  *    allowlist, so the effective set is the intersection). Any other call is denied.
- *    Each run has a token bucket (default 20/s, burst 40; `grants.rate` sets the rate).
+ *    Each run has a token bucket (default 20/s, burst 40; `grants.rate` sets the rate),
+ *    and all agent runs share a global ceiling (default 200/s, burst 400;
+ *    `rate.globalPerSecond` / `rate.globalBurst`). Every agent call spends a token from
+ *    both, denied calls included, so a looping agent is throttled whatever it asks for.
+ *    A net.fetch carries `grants.net` to the gateway as `allowOrigins`, which checks it
+ *    on the first URL and on every redirect hop (`blockedBy: "grant"`).
  * A denial answers `{ ok: false, code: "denied" | "rate-limited", message }` (the CLI
  * prints `inbash: <code>: <message>` and exits 1) and commits `op.rejected` on `source`
  * with origin `guest:<processId>` and the caller's trust and grants on the envelope.
+ * op.rejected is coalesced per run per second: the first denial in a window commits at
+ * once with `count: 1`; later ones in that window are counted and committed as one
+ * event (the last denial, `count: n`) when the window closes.
  * Reads (store.get/list) and unknown calls have no Op: the envelope carries the call's shape.
  */
 import type { ControllerId } from "../../core/controller.ts";
@@ -32,9 +40,16 @@ export interface GuestRpcRate {
   readonly perSecond: number;
   /** Bucket size (calls allowed at once). With `grants.rate`, twice the rate. */
   readonly burst: number;
+  /** Ceiling shared by all agent runs: tokens per second. */
+  readonly globalPerSecond: number;
+  /** Ceiling shared by all agent runs: bucket size. */
+  readonly globalBurst: number;
 }
 
-export const DEFAULT_GUEST_RATE: GuestRpcRate = Object.freeze({ perSecond: 20, burst: 40 });
+export const DEFAULT_GUEST_RATE: GuestRpcRate = Object.freeze({ perSecond: 20, burst: 40, globalPerSecond: 200, globalBurst: 400 });
+
+/** op.rejected coalescing window per run. */
+const REJECT_WINDOW_MS = 1_000;
 
 /** Buckets kept before idle (full) ones are pruned. */
 const MAX_BUCKETS = 1_024;
@@ -47,6 +62,26 @@ export interface GuestRpcDeps {
   readonly source: ControllerId;
   readonly rate?: Partial<GuestRpcRate> | undefined;
   readonly now?: () => number;
+  /** Runs a coalesced op.rejected flush after the window. Default an unref'd setTimeout. */
+  readonly schedule?: (fn: () => void, ms: number) => void;
+}
+
+const defaultSchedule = (fn: () => void, ms: number): void => {
+  const timer = setTimeout(fn, ms) as { unref?: () => void };
+  timer.unref?.();
+};
+
+/** A run's open op.rejected window: denials after the first are only counted. */
+interface RejectWindow {
+  readonly at: number;
+  suppressed: number;
+  last: RejectedData | null;
+}
+
+interface RejectedData {
+  readonly envelope: OpEnvelope;
+  readonly error: { readonly name: string; readonly code: string; readonly message: string };
+  readonly count: number;
 }
 
 interface Bucket {
@@ -61,15 +96,30 @@ class Denied {
   ) {}
 }
 
-export function createGuestRpc({ store, net, state, source, rate, now = Date.now }: GuestRpcDeps): ExecRpcRouter {
-  const base: GuestRpcRate = {
+export function createGuestRpc({ store, net, state, source, rate, now = Date.now, schedule = defaultSchedule }: GuestRpcDeps): ExecRpcRouter {
+  const base = {
     perSecond: rate?.perSecond ?? DEFAULT_GUEST_RATE.perSecond,
     burst: rate?.burst ?? DEFAULT_GUEST_RATE.burst,
   };
+  const ceiling = {
+    perSecond: rate?.globalPerSecond ?? DEFAULT_GUEST_RATE.globalPerSecond,
+    burst: rate?.globalBurst ?? DEFAULT_GUEST_RATE.globalBurst,
+  };
   const buckets = new Map<string, Bucket>();
+  const global: Bucket = { tokens: ceiling.burst, at: now() };
+  const windows = new Map<string, RejectWindow>();
 
-  const limitOf = (caller: RpcCaller): GuestRpcRate =>
+  const limitOf = (caller: RpcCaller): { perSecond: number; burst: number } =>
     caller.grants.rate === undefined ? base : { perSecond: caller.grants.rate, burst: Math.max(1, Math.ceil(caller.grants.rate * 2)) };
+
+  const takeGlobal = (): boolean => {
+    const t = now();
+    global.tokens = Math.min(ceiling.burst, global.tokens + ((t - global.at) / 1000) * ceiling.perSecond);
+    global.at = t;
+    if (global.tokens < 1) return false;
+    global.tokens -= 1;
+    return true;
+  };
 
   const take = (caller: RpcCaller): boolean => {
     const { perSecond, burst } = limitOf(caller);
@@ -93,7 +143,10 @@ export function createGuestRpc({ store, net, state, source, rate, now = Date.now
     for (const [key, b] of buckets) if (b.tokens + ((t - b.at) / 1000) * base.perSecond >= base.burst) buckets.delete(key);
   };
 
+  /** Every agent call spends a run token and a global token first, denied or not. */
   const check = (request: GuestRpc, caller: RpcCaller): Denied | null => {
+    if (!take(caller)) return new Denied("rate-limited", `guest RPC rate limit exceeded (${limitOf(caller).perSecond}/s)`);
+    if (!takeGlobal()) return new Denied("rate-limited", `guest RPC global rate limit exceeded (${ceiling.perSecond}/s across all agent runs)`);
     const call = (request as { call?: unknown }).call;
     if (typeof call === "string" && STORE_CALLS.has(call)) {
       const ns = (request as { ns?: unknown }).ns;
@@ -108,7 +161,6 @@ export function createGuestRpc({ store, net, state, source, rate, now = Date.now
     } else {
       return new Denied("denied", `call ${JSON.stringify(call)} is not allowed for agent processes`);
     }
-    if (!take(caller)) return new Denied("rate-limited", `guest RPC rate limit exceeded (${limitOf(caller).perSecond}/s)`);
     return null;
   };
 
@@ -118,10 +170,47 @@ export function createGuestRpc({ store, net, state, source, rate, now = Date.now
       trust: caller.trust,
       grants: caller.grants,
     };
-    state.commit(source, {}, [
-      { type: "op.rejected", data: { envelope: env, error: { name: "GuestRpcError", code: denied.code, message: denied.message } } },
-    ]);
+    const error = { name: "GuestRpcError", code: denied.code, message: denied.message };
+    const key = caller.processId ?? "unknown";
+    const t = now();
+    const open = windows.get(key);
+    if (open !== undefined && t - open.at < REJECT_WINDOW_MS) {
+      open.suppressed += 1;
+      open.last = { envelope: env, error, count: open.suppressed };
+    } else {
+      if (open !== undefined) flushWindow(open);
+      if (windows.size >= MAX_BUCKETS) pruneWindows(t);
+      const fresh: RejectWindow = { at: t, suppressed: 0, last: null };
+      windows.set(key, fresh);
+      commitRejected({ envelope: env, error, count: 1 });
+      schedule(() => {
+        if (windows.get(key) === fresh) {
+          windows.delete(key);
+          flushWindow(fresh);
+        }
+      }, REJECT_WINDOW_MS);
+    }
     return { ok: false, code: denied.code, message: denied.message };
+  };
+
+  const commitRejected = (data: RejectedData): void => {
+    state.commit(source, {}, [{ type: "op.rejected", data }]);
+  };
+
+  /** Commit a window's suppressed denials as one event, once. */
+  const flushWindow = (w: RejectWindow): void => {
+    const last = w.last;
+    w.last = null;
+    if (last !== null) commitRejected(last);
+  };
+
+  const pruneWindows = (t: number): void => {
+    for (const [key, w] of windows) {
+      if (t - w.at >= REJECT_WINDOW_MS) {
+        windows.delete(key);
+        flushWindow(w);
+      }
+    }
   };
 
   return async (processId, request, caller) => {
@@ -138,7 +227,8 @@ export function createGuestRpc({ store, net, state, source, rate, now = Date.now
       headers: request.headers,
       ...(request.body === undefined ? {} : { body: request.body }),
     };
-    const res = await net.submit(spec, `guest:${processId ?? "unknown"}`);
+    const origin = `guest:${processId ?? "unknown"}` as const;
+    const res = await (caller.trust === "agent" ? net.submit(spec, origin, true, { allowOrigins: caller.grants.net ?? [] }) : net.submit(spec, origin));
     const value: Json = { status: res.status, headers: res.headers.map(([k, v]) => [k, v]), body: res.body };
     return { ok: true, value };
   };

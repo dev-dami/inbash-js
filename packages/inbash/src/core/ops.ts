@@ -264,9 +264,12 @@ const listOf = (check: Check): Check => (v) => Array.isArray(v) && v.every(check
 const nonEmpty: Check = (v) => str(v) && (v as string) !== "";
 const positive: Check = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
 
-/** Type guard for Grants: `store` namespaces, `net` origins, `rate` > 0; no other keys. */
+/** Store namespaces starting with `__` are reserved for the runtime (the `__net` cache, the outbox) and never grantable. */
+const grantableNs: Check = (v) => nonEmpty(v) && !(v as string).startsWith("__");
+
+/** Type guard for Grants: `store` namespaces (not `__`-reserved), `net` origins, `rate` > 0; no other keys. */
 export function isGrants(value: unknown): value is Grants {
-  return fields(value, "grants", { "store?": listOf(nonEmpty), "net?": listOf(isOrigin), "rate?": positive }) === null;
+  return fields(value, "grants", { "store?": listOf(grantableNs), "net?": listOf(isOrigin), "rate?": positive }) === null;
 }
 
 const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
