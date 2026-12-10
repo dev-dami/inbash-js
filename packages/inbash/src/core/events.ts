@@ -76,6 +76,7 @@ export interface EventStream {
   /**
    * Live subscription. With `since`, first replays retained events with
    * `seq > since` in order, then continues live with no gap or duplicate.
+   * Events older than the ring are not replayed; read them with `history`.
    */
   readonly subscribe: (
     listener: (event: RuntimeEvent) => void,
@@ -88,7 +89,98 @@ export interface EventStream {
 }
 
 export function matches(event: RuntimeEvent, filter: EventFilter): boolean {
-  void event;
-  void filter;
-  throw new Error("not implemented");
+  if (filter.types && !filter.types.includes(event.type)) return false;
+  if (filter.kind && !event.source.startsWith(`${filter.kind}:`)) return false;
+  const { source } = filter;
+  if (source === undefined) return true;
+  return typeof source === "string" ? event.source === source : source.includes(event.source);
+}
+
+/**
+ * @internal The ring and subscriber set behind an EventStream. RuntimeState is
+ * its only writer: it `append`s at commit time (so replay sees the events at
+ * once) and `deliver`s from its ordered queue. Each subscriber remembers the
+ * last seq it saw, so replay and live delivery never overlap or leave a gap.
+ */
+export interface EventLog {
+  readonly stream: EventStream;
+  readonly append: (events: readonly RuntimeEvent[]) => void;
+  readonly deliver: (event: RuntimeEvent) => void;
+}
+
+interface Subscriber {
+  readonly listener: (event: RuntimeEvent) => void;
+  readonly filter: EventFilter | undefined;
+  last: number;
+  closed: boolean;
+}
+
+export function createEventLog(retain: number): EventLog {
+  const size = Math.max(1, retain);
+  const ring: RuntimeEvent[] = [];
+  const subscribers = new Set<Subscriber>();
+  let last = 0;
+
+  const oldest = (): number => Math.max(1, last - Math.min(ring.length, size) + 1);
+  const at = (seq: number): RuntimeEvent | undefined => (seq >= oldest() && seq <= last ? ring[(seq - 1) % size] : undefined);
+
+  const deliverTo = (sub: Subscriber, event: RuntimeEvent): void => {
+    if (sub.closed || event.seq <= sub.last) return;
+    sub.last = event.seq;
+    if (sub.filter && !matches(event, sub.filter)) return;
+    try {
+      sub.listener(event);
+    } catch (error) {
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  };
+
+  const stream: EventStream = {
+    seq: () => last,
+    subscribe(listener, options = {}) {
+      const sub: Subscriber = { listener, filter: options.filter, last: options.since ?? last, closed: false };
+      // `last` is re-read every step: a listener may commit while we replay.
+      for (let seq = Math.max(sub.last + 1, oldest()); seq <= last && !sub.closed; seq++) {
+        const event = at(seq);
+        if (event) deliverTo(sub, event);
+      }
+      if (!sub.closed) subscribers.add(sub);
+      return () => {
+        sub.closed = true;
+        subscribers.delete(sub);
+      };
+    },
+    tail(limit, filter) {
+      const out: RuntimeEvent[] = [];
+      for (let seq = last; seq >= oldest() && out.length < limit; seq--) {
+        const event = at(seq);
+        if (event && (!filter || matches(event, filter))) out.push(event);
+      }
+      return out.reverse();
+    },
+    // Without a durable store the history is the ring. The boot card wires SQLite.
+    history({ after = 0, limit, filter }) {
+      const out: RuntimeEvent[] = [];
+      for (let seq = Math.max(after + 1, oldest()); seq <= last && out.length < limit; seq++) {
+        const event = at(seq);
+        if (event && (!filter || matches(event, filter))) out.push(event);
+      }
+      return Promise.resolve(out);
+    },
+  };
+
+  return {
+    stream,
+    append(events) {
+      for (const event of events) {
+        ring[(event.seq - 1) % size] = event;
+        last = event.seq;
+      }
+    },
+    deliver(event) {
+      for (const sub of subscribers) deliverTo(sub, event);
+    },
+  };
 }

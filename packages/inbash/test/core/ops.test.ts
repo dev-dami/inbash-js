@@ -1,0 +1,83 @@
+import { describe, expect, it } from "vitest";
+import { argv } from "../../src/core/command.ts";
+import { createDispatch, envelope, isOp } from "../../src/core/ops.ts";
+import type { Op, OpHandlers } from "../../src/core/ops.ts";
+import { createState } from "../../src/core/state.ts";
+import { TestStore } from "./helpers.ts";
+
+const exec: Op = { op: "exec", spec: { command: argv("echo", "hi") } };
+
+function handlers(overrides: Partial<OpHandlers> = {}): OpHandlers {
+  const none = (): null => null;
+  return {
+    exec: () => "process:1",
+    "cron.register": none,
+    "cron.run": none,
+    "store.set": none,
+    "store.delete": none,
+    "store.clear": none,
+    "net.fetch": none,
+    control: (op) => op.target,
+    ...overrides,
+  };
+}
+
+describe("ops", () => {
+  it("isOp accepts every op shape and rejects junk", () => {
+    const good: Op[] = [
+      exec,
+      { op: "cron.register", spec: { id: "refresh", schedule: "*/5 * * * *", command: argv("true") } },
+      { op: "cron.run", id: "refresh" },
+      { op: "store.set", ns: "a", key: "k", value: { x: [1, "two", null, true] }, ttl: 5 },
+      { op: "store.delete", ns: "a", key: "k" },
+      { op: "store.clear", ns: "a" },
+      { op: "net.fetch", spec: { url: "https://example.com", method: "POST", headers: [["a", "b"]], body: "{}" } },
+      { op: "control", verb: "pause", target: "process:7", reason: "user" },
+    ];
+    for (const op of good) expect(isOp(JSON.parse(JSON.stringify(op)))).toBe(true);
+    const bad: unknown[] = [
+      null,
+      { op: "nope" },
+      { op: "exec", spec: { command: { kind: "argv", argv: [] } } },
+      { op: "store.set", ns: "a", key: "k", value: () => 1 },
+      { op: "control", verb: "explode", target: "process:7" },
+      { op: "control", verb: "start", target: "rocket:1" },
+      { op: "net.fetch", spec: { url: "x", method: "BREW" } },
+    ];
+    for (const op of bad) expect(isOp(op)).toBe(false);
+  });
+
+  it("envelope wraps an op as JSON data", () => {
+    const env = envelope(exec, "cron:refresh", 42);
+    expect(env).toMatchObject({ v: 1, at: 42, origin: "cron:refresh", op: exec });
+    expect(env.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(JSON.parse(JSON.stringify(env))).toEqual(env);
+  });
+
+  it("dispatch logs op.dispatched, then runs the handler", async () => {
+    const state = createState();
+    new TestStore(state, "m");
+    const dispatch = createDispatch(state, "store:m", handlers());
+    const env = envelope(exec);
+    const result = await dispatch(env);
+    expect(result).toEqual({ envelope: env, target: "process:1" });
+    expect(state.events.tail(1)[0]).toMatchObject({ type: "op.dispatched", source: "store:m", data: { envelope: env } });
+    // Same envelope id again (a follower retrying): handled once.
+    expect(await dispatch(env)).toBe(result);
+    expect(state.events.tail(10).filter((e) => e.type === "op.dispatched")).toHaveLength(1);
+  });
+
+  it("invalid ops and handler failures are logged as op.rejected and reject", async () => {
+    const state = createState();
+    new TestStore(state, "m");
+    const boom = Object.assign(new Error("nope"), { code: "frozen" });
+    const dispatch = createDispatch(state, "store:m", handlers({ "store.clear": () => Promise.reject(boom) }));
+
+    await expect(dispatch(envelope({ op: "cron.run" } as unknown as Op))).rejects.toMatchObject({ code: "bad-shape" });
+    expect(state.events.tail(1)[0]).toMatchObject({ type: "op.rejected", data: { error: { code: "bad-shape" } } });
+
+    await expect(dispatch(envelope({ op: "store.clear", ns: "a" }))).rejects.toBe(boom);
+    expect(state.events.tail(2).map((e) => e.type)).toEqual(["op.dispatched", "op.rejected"]);
+    expect(state.events.tail(1)[0]).toMatchObject({ data: { error: { name: "Error", code: "frozen", message: "nope" } } });
+  });
+});

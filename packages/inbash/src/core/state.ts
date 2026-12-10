@@ -8,11 +8,16 @@
  *
  * Because state and events move together, a UI that reads `getSnapshot()` after
  * an event with seq N always sees `snapshot.seq >= N`.
+ *
+ * A commit made from inside a listener is applied at once but delivered after
+ * the delivery in progress, so every listener sees commits in seq order.
  */
+import { ControllerError, isTerminal } from "./controller.ts";
 import type { AnyController, AnySnapshot, Controller, ControllerId, Kind, Listener, Snapshot, Unsubscribe } from "./controller.ts";
+import { createEventLog } from "./events.ts";
 import type { EventMap, EventStream, EventType, RuntimeEvent } from "./events.ts";
 
-/** Immutable view of everything. New object exactly when `seq` changes. */
+/** Immutable view of everything. New object exactly when `seq` changes (or `evict` drops a controller). */
 export interface RuntimeSnapshot {
   readonly seq: number;
   readonly controllers: ReadonlyMap<ControllerId, AnySnapshot>;
@@ -36,12 +41,20 @@ export type PendingEvent = { [T in EventType]: { readonly type: T; readonly data
  * from the package entry: only controllers mutate state.
  */
 export interface StateWriter extends RuntimeState {
-  readonly register: <K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq">) => Snapshot<K>;
+  /** Adds the controller (rev 1, `since` = now) and commits `controller.registered`. Ids are unique. */
+  readonly register: <K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) => Snapshot<K>;
+  /**
+   * Every snapshot change carries at least one event that explains it; a
+   * patch with no events throws. Events with an empty patch leave the
+   * controller snapshot (and its identity) unchanged.
+   */
   readonly commit: <K extends Kind>(
     id: ControllerId<K>,
     patch: Partial<Omit<Snapshot<K>, "id" | "kind" | "rev" | "seq">>,
     events: readonly PendingEvent[],
   ) => Snapshot<K>;
+  /** Snapshot changes of one controller, in commit order. `Controller.observe` is built on it. */
+  readonly observe: <K extends Kind>(id: ControllerId<K>, listener: Listener<Snapshot<K>>) => Unsubscribe;
   /** Drop terminal controllers older than `keepMs` from the live map (history keeps their events). */
   readonly evict: (keepMs: number) => number;
 }
@@ -54,7 +67,138 @@ export interface StateOptions {
   readonly sink?: (events: readonly RuntimeEvent[]) => void;
 }
 
-export function createState(options?: StateOptions): StateWriter {
-  void options;
-  throw new Error("not implemented");
+interface Entry {
+  readonly controller: AnyController;
+  snapshot: AnySnapshot;
+  readonly observers: Set<Listener<AnySnapshot>>;
+}
+
+interface Delivery {
+  readonly entry: Entry;
+  /** The controller snapshot this commit produced, or null if it only added events. */
+  readonly snapshot: AnySnapshot | null;
+  readonly events: readonly RuntimeEvent[];
+}
+
+export function createState(options: StateOptions = {}): StateWriter {
+  const now = options.now ?? Date.now;
+  const log = createEventLog(options.retain ?? 5_000);
+  const entries = new Map<ControllerId, Entry>();
+  const kids = new Map<ControllerId, Set<ControllerId>>();
+  const listeners = new Set<Listener<RuntimeSnapshot>>();
+  const queue: Delivery[] = [];
+  let seq = 0;
+  let view: RuntimeSnapshot | null = null;
+  let draining = false;
+
+  const getSnapshot = (): RuntimeSnapshot =>
+    (view ??= { seq, controllers: new Map([...entries].map(([id, entry]) => [id, entry.snapshot])) });
+
+  const entryOf = (id: ControllerId): Entry => {
+    const entry = entries.get(id);
+    if (!entry) throw new ControllerError("not-found", id, `${id} is not registered`);
+    return entry;
+  };
+
+  const link = (parent: ControllerId | null, child: ControllerId, add: boolean): void => {
+    if (parent === null) return;
+    const set = kids.get(parent) ?? new Set();
+    if (add) set.add(child);
+    else set.delete(child);
+    kids.set(parent, set);
+  };
+
+  const drain = (): void => {
+    if (draining) return;
+    draining = true;
+    try {
+      for (let item = queue.shift(); item; item = queue.shift()) {
+        const runtime = getSnapshot();
+        for (const listener of listeners) safely(listener, runtime);
+        const { snapshot } = item;
+        if (snapshot) for (const observer of item.entry.observers) safely(observer, snapshot);
+        for (const event of item.events) log.deliver(event);
+      }
+    } finally {
+      draining = false;
+    }
+  };
+
+  const write = (entry: Entry, patch: Partial<AnySnapshot>, pending: readonly PendingEvent[]): AnySnapshot => {
+    const changed = Object.keys(patch).length > 0;
+    if (changed && pending.length === 0) throw new Error(`commit to ${entry.snapshot.id} changes the snapshot without an event`);
+    if (pending.length === 0) return entry.snapshot;
+    const at = now();
+    const source = entry.snapshot.id;
+    const events = pending.map((p) => ({ seq: ++seq, at, source, type: p.type, data: p.data }) as RuntimeEvent);
+    if (changed) {
+      const prev = entry.snapshot;
+      const since = patch.status !== undefined && patch.status !== prev.status ? at : prev.since;
+      entry.snapshot = { ...prev, since, ...patch, rev: prev.rev + 1, seq } as AnySnapshot;
+      if (entry.snapshot.parent !== prev.parent) {
+        link(prev.parent, source, false);
+        link(entry.snapshot.parent, source, true);
+      }
+    }
+    view = null;
+    log.append(events);
+    options.sink?.(events);
+    queue.push({ entry, snapshot: changed ? entry.snapshot : null, events });
+    drain();
+    return entry.snapshot;
+  };
+
+  return {
+    events: log.stream,
+    getSnapshot,
+    get: <K extends Kind>(id: ControllerId<K>) => entries.get(id)?.controller as Controller<K> | undefined,
+    list: <K extends Kind>(kind?: K) =>
+      [...entries.values()].filter((e) => kind === undefined || e.controller.kind === kind).map((e) => e.controller as Controller<K>),
+    children: (id) => [...(kids.get(id) ?? [])].flatMap((child) => entries.get(child)?.controller ?? []),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    observe<K extends Kind>(id: ControllerId<K>, listener: Listener<Snapshot<K>>) {
+      const { observers } = entryOf(id);
+      const observer = listener as unknown as Listener<AnySnapshot>;
+      observers.add(observer);
+      return () => observers.delete(observer);
+    },
+    register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
+      if (entries.has(controller.id)) throw new Error(`${controller.id} is already registered`);
+      const snapshot = { ...initial, rev: 1, seq: seq + 1, since: now() } as Snapshot<K>;
+      const entry: Entry = { controller: controller as unknown as AnyController, snapshot: snapshot as AnySnapshot, observers: new Set() };
+      entries.set(controller.id, entry);
+      link(snapshot.parent, controller.id, true);
+      write(entry, {}, [{ type: "controller.registered", data: { kind: snapshot.kind, parent: snapshot.parent, label: snapshot.label } }]);
+      return snapshot;
+    },
+    commit<K extends Kind>(id: ControllerId<K>, patch: Partial<Omit<Snapshot<K>, "id" | "kind" | "rev" | "seq">>, events: readonly PendingEvent[]) {
+      return write(entryOf(id), patch as Partial<AnySnapshot>, events) as Snapshot<K>;
+    },
+    evict(keepMs) {
+      const cutoff = now() - keepMs;
+      let dropped = 0;
+      for (const [id, { snapshot }] of entries) {
+        if (!isTerminal(snapshot.status) || snapshot.since > cutoff) continue;
+        entries.delete(id);
+        link(snapshot.parent, id, false);
+        kids.delete(id);
+        dropped++;
+      }
+      if (dropped > 0) view = null;
+      return dropped;
+    },
+  };
+}
+
+function safely<T>(listener: Listener<T>, value: T): void {
+  try {
+    listener(value);
+  } catch (error) {
+    queueMicrotask(() => {
+      throw error;
+    });
+  }
 }
