@@ -1,5 +1,5 @@
 #!/bin/sh
-# inbashd: the inbash guest agent, wire protocol v1.
+# inbashd: the inbash guest agent, wire protocol v2.
 # The protocol is specified in packages/inbash/src/kernel/guest.ts.
 # inittab starts it on ttyS0 (stdin/stdout are the serial line).
 #
@@ -7,8 +7,17 @@
 # producer (this loop, per-process watchers, the `inbash` CLI) writes whole
 # frames with the `echo` builtin, which issues one write(2) per line; lines stay
 # under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
-# RPC requests from the `inbash` CLI do not use the FIFO: they go on the bulk
-# channel under the same lock (any size up to 8 MiB); long replies arrive as RESC.
+# RPC requests from the `inbash` CLI do not use the FIFO: v2 sends them on port 1.
+#
+# Port 1 (v2, /dev/hvc1, virtio-console port 1, root 0600): RPC requests
+# (guest->host) and replies (host->guest) as INB2 frames, raw bytes, no base64:
+#   "INB2 <type 4> <tag %10s> <len %10s>\n" (32 bytes) then <len> payload bytes.
+# Types: RPCQ (CLI request, tag = CLI pid), RPCR (host reply, same tag). The
+# agent holds hvc1 open on fd 8 (`stty raw -echo`: hvc resets termios on last
+# close) and one reader loop reads each header with `dd bs=32` (sh `read` costs
+# one syscall per byte) and each payload with one dd into $R/<tag>.part, then
+# renames it to $R/<tag>.res and wakes the CLI through its FIFO $R/<tag>.w.
+# CLI writers hold $D/rpc.lock so a header and its payload stay contiguous.
 #
 # Bulk channel: process output (OUT) goes raw over virtio-console port 0
 # (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
@@ -16,12 +25,13 @@
 # header line followed by <len> raw bytes; writers hold $D/bulk.lock so header
 # and payload stay contiguous. The agent keeps hvc0 open on fd 5 (hvc resets
 # termios on last close).
-VERSION=1
+VERSION=2
 D=/tmp/inbash
 P=$D/p
 R=$D/rpc
 F=$D/out.fifo
 H=/dev/hvc0
+B=/dev/hvc1
 PFX="$(printf '\036')INB1"
 
 stty raw -echo 2>/dev/null
@@ -32,6 +42,8 @@ exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
 modprobe virtio_pci; modprobe virtio_console
 i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
+i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+exec 8<>"$B"; stty raw -echo -iexten <&8; chmod 600 "$B"
 
 emit() { echo "$PFX $*" >&3; }
 b64() { printf '%s' "$1" | base64 -w0; }
@@ -64,7 +76,7 @@ flush() {
 watch() {
   id=$1; d=$P/$id; o1=0; o2=0
   exec 4>"$F"
-  ( exec 3>&- 4>&- 5>&-
+  ( exec 3>&- 4>&- 5>&- 8>&-
     INBASH_PROC=$id setsid sh -c 'echo $$ > "$0/pid"; cd /root 2>/dev/null; exec sh "$0/cmd.sh"' "$d" \
       <"$d/in" >"$d/out" 2>"$d/err"
     echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
@@ -117,22 +129,20 @@ do_put() {
   emit ACK "$1"
 }
 
-# One chunk of a long RPC reply: the next $2 bytes on stdin are base64 (the host
-# sends one chunk at a time and waits for `ACK r<n>`, so the tty backlog stays
-# bounded). `read` takes stdin one byte at a time (~4 KiB/s); dd with fullblock
-# reads exactly $2 bytes in large reads. On the last chunk the reply becomes
-# $R/<n>.res, unless it exceeds 8 MiB decoded (11184812 base64 bytes).
-do_resc() {
-  case $1:$2 in *[!0-9:]*|:*|*:) emit ERR - "$(b64 "bad RESC $1 $2")"; return;; esac
-  t=$R/$1.part
-  [ "$2" -gt 0 ] && dd bs="$2" count=1 iflag=fullblock 2>/dev/null >> "$t"
-  if [ "$3" = 1 ]; then
-    if [ "$(stat -c %s "$t" 2>/dev/null || echo 0)" -gt 11184812 ]; then
-      b64 '{"ok":false,"code":"too-large","message":"reply exceeds 8 MiB"}' > "$t"
-    fi
-    mv "$t" "$R/$1.res"
-  fi
-  emit ACK "r$1"
+# Port 1 reader: every host->guest INB2 frame. A header that does not parse
+# (never expected: only the host writes here) is logged and skipped.
+reader() {
+  exec 0<&8 3>&- 5>&-
+  while :; do
+    h=$(dd bs=32 count=1 iflag=fullblock 2>/dev/null)
+    set -f; set -- $h; set +f
+    if [ "$1" != INB2 ] || [ $# -ne 4 ] || [ ${#h} -ne 31 ]; then echo "port1: bad header [$h]" >&2; continue; fi
+    case $3:$4 in *[!0-9:]*) echo "port1: bad header [$h]" >&2; continue;; esac
+    t=$R/$3.part
+    if [ "$4" -gt 0 ]; then dd of="$t" bs=65536 iflag=fullblock,count_bytes count="$4" 2>/dev/null; else : > "$t"; fi
+    mv "$t" "$R/$3.res"
+    [ -p "$R/$3.w" ] && echo "$2" 1<>"$R/$3.w"
+  done
 }
 
 do_reap() {
@@ -148,8 +158,9 @@ do_reap() {
   # the watcher (STOPped first so it forks nothing new), its subshell (it would
   # otherwise write code into a dir being removed) and the process group (the
   # setsid'd command and everything it started).
-  exec 7>"$D/bulk.lock"
+  exec 7>"$D/bulk.lock" 9>"$D/rpc.lock"
   timeout 5 flock 7 2>/dev/null
+  timeout 5 flock 9 2>/dev/null
   ws= ks= late=
   for x in "$P"/*; do
     [ -d "$x" ] || continue
@@ -167,9 +178,10 @@ do_reap() {
   [ -n "${ks# }$ws" ] && kill -KILL $ks $ws 2>/dev/null
   rm -rf "$P"/* "$R"/* "$D"/put/*
   emit ACK reap
-  exec 7>&-
+  exec 7>&- 9>&-
 }
 
+reader 2>>"$D/agent.log" &
 emit READY "$VERSION"
 while IFS= read -r line; do
   set -f; set -- $line; set +f
@@ -177,8 +189,6 @@ while IFS= read -r line; do
     RUN) do_run "$2" "$3" "$4" ;;
     SIG) do_sig "$2" "$3" ;;
     PUT) do_put "$2" "$3" "$4" "$5" "$6" ;;
-    RES) echo "$3" > "$R/$2.tmp" && mv "$R/$2.tmp" "$R/$2.res" ;;
-    RESC) do_resc "$2" "$3" "$4" ;;
     PING) date -s "@$3" >/dev/null 2>&1; emit PONG "$2" "$(running)" "$VERSION" ;;
     REAP) do_reap ;;
     '') ;;
