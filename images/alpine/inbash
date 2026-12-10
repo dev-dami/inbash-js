@@ -1,0 +1,79 @@
+#!/bin/sh
+# inbash: in-guest CLI. Each call becomes an RPC frame to the host (via inbashd's
+# FIFO); the host turns it into an Op (policy, event stream) and answers with RES.
+#   inbash store get <ns> <key>
+#   inbash store set <ns> <key> <value> [--ttl <seconds>]   value: JSON if it parses, else a string
+#   inbash store delete <ns> <key>
+#   inbash store list <ns> [prefix]
+#   inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
+F=/tmp/inbash/out.fifo
+R=/tmp/inbash/rpc
+PFX="$(printf '\036')INB1"
+
+usage() { sed -n '4,8p' "$0" | sed 's/^#  */usage: /' >&2; exit 2; }
+die() { echo "inbash: $*" >&2; exit 2; }
+[ -p "$F" ] || die "agent not running"
+
+# $1 = request JSON (without "from"); prints the reply JSON.
+call() {
+  req=$(printf '%s' "$1" | jq -c --arg from "${INBASH_PROC:-}" '. + {from: (if $from == "" then null else $from end)}') || die "bad request"
+  b=$(printf '%s' "$req" | base64 -w0)
+  [ ${#b} -gt 3900 ] && die "request too large for protocol v1 (${#b} > 3900 base64 bytes)"
+  n=$$
+  rm -f "$R/$n.res"
+  echo "$PFX RPC $n $b" > "$F"
+  i=0
+  while [ ! -e "$R/$n.res" ]; do
+    sleep 0.02; i=$((i + 1)); [ $i -gt 1500 ] && die "timeout waiting for host"
+  done
+  base64 -d < "$R/$n.res"
+  rm -f "$R/$n.res"
+}
+
+# $1 = reply JSON; $2 = how to print a value (value|none|body)
+finish() {
+  if [ "$(printf '%s' "$1" | jq -r '.ok')" = true ]; then
+    case $2 in
+      value) printf '%s' "$1" | jq -r '.value | if type == "string" then . else tojson end' ;;
+      body) printf '%s' "$1" | jq -j '.value | if type == "object" and has("body") then .body else tojson end' ;;
+    esac
+    exit 0
+  fi
+  printf '%s' "$1" | jq -r '"inbash: \(.code): \(.message)"' >&2
+  exit 1
+}
+
+cmd=$1; shift 2>/dev/null
+case $cmd in
+  store)
+    sub=$1; shift 2>/dev/null
+    case $sub in
+      get) [ $# -eq 2 ] || usage
+        finish "$(call "$(jq -cn --arg ns "$1" --arg key "$2" '{call:"store.get",ns:$ns,key:$key}')")" value ;;
+      delete) [ $# -eq 2 ] || usage
+        finish "$(call "$(jq -cn --arg ns "$1" --arg key "$2" '{call:"store.delete",ns:$ns,key:$key}')")" none ;;
+      list) [ $# -ge 1 ] && [ $# -le 2 ] || usage
+        finish "$(call "$(jq -cn --arg ns "$1" --arg p "${2-}" --argjson hp $# '{call:"store.list",ns:$ns} + (if $hp == 2 then {prefix:$p} else {} end)')")" value ;;
+      set) [ $# -ge 3 ] || usage
+        ns=$1; key=$2; val=$3; shift 3; ttl=
+        [ "${1-}" = --ttl ] && { ttl=$2; case $ttl in ''|*[!0-9]*) usage;; esac; }
+        if v=$(printf '%s' "$val" | jq -c . 2>/dev/null) && [ -n "$v" ]; then :; else v=$(jq -cn --arg s "$val" '$s'); fi
+        finish "$(call "$(jq -cn --arg ns "$ns" --arg key "$key" --argjson v "$v" --arg ttl "$ttl" \
+          '{call:"store.set",ns:$ns,key:$key,value:$v} + (if $ttl == "" then {} else {ttl:($ttl|tonumber)} end)')")" none ;;
+      *) usage ;;
+    esac ;;
+  fetch)
+    method=GET; body=; hb=; headers='[]'
+    while [ $# -gt 1 ]; do
+      case $1 in
+        -X) method=$2; shift 2 ;;
+        -H) headers=$(printf '%s' "$headers" | jq -c --arg h "$2" '. + [[($h | sub(":.*$"; "")), ($h | sub("^[^:]*: ?"; ""))]]'); shift 2 ;;
+        -d) body=$2; hb=1; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    [ $# -eq 1 ] || usage
+    finish "$(call "$(jq -cn --arg url "$1" --arg m "$method" --argjson h "$headers" --arg b "$body" --arg hb "$hb" \
+      '{call:"net.fetch",url:$url,method:$m,headers:$h} + (if $hb == "1" then {body:$b} else {} end)')")" body ;;
+  *) usage ;;
+esac
