@@ -26,6 +26,15 @@
  *   K1 additions: PUT takes an optional 6th field `<mode octal>` (applied on the last
  *   chunk) and an empty chunk is sent as `-`; SIG, PUT (every chunk) and REAP are
  *   answered with `ACK <id>` (REAP: `ACK reap`) or `ERR <id> ...`.
+ *   K-RPC addition: replies longer than RES_INLINE base64 chars go as chunks
+ *     RESC <n> <len> <last:0|1>\n<len base64 bytes>\n
+ *                                            the agent reads exactly <len> bytes with
+ *                                            `dd iflag=fullblock` (not sh `read`), appends
+ *                                            to rpc/<n>.part, answers `ACK r<n>`; on last=1
+ *                                            it renames the file to rpc/<n>.res. One chunk
+ *                                            (<= RES_CHUNK) in flight per n, so the guest tty
+ *                                            backlog stays bounded. Concatenated chunks are
+ *                                            the base64 of the reply JSON (<= MAX_RPC_BYTES).
  *
  *   guest -> host (prefix "\x1eINB1 "; one writer: the agent's emitter loop, fed by a
  *   FIFO; every producer writes one line < PIPE_BUF so FIFO writes are atomic)
@@ -35,8 +44,9 @@
  *     PID <id> <pid>
  *     OUT (bulk channel, see below)
  *     EXIT <id> <code>                      after the final OUT flush; code = $? (128+n on signal n)
- *     RPC <n> <b64 json>                    a call from the in-guest `inbash` CLI;
- *                                            JSON = GuestRpc plus `from` (INBASH_PROC or null)
+ *     RPC <n> <b64 json>                    legacy serial form of an RPC (still accepted;
+ *                                            capped at one PIPE_BUF line). The CLI now sends
+ *                                            RPCs on the bulk channel, see below.
  *     ERR <id|-> <b64 message>
  *
  *   guest -> host on the bulk channel (binary; writers serialize on a flock so a
@@ -53,6 +63,14 @@
  *                                            the bulk lock before killing watchers, and the host
  *                                            resets its bulk parser on `ACK reap` and on
  *                                            handshake, so a cut frame cannot stall later output.
+ *     "\x1eINB1 RPC <n> <len>\n" then <len> bytes of JSON   (K-RPC) a call from the
+ *                                            in-guest `inbash` CLI; n = its pid; JSON = GuestRpc
+ *                                            plus `from` (INBASH_PROC or null). Written under the
+ *                                            bulk lock, so concurrent callers never interleave and
+ *                                            the host assembles each frame whole. <len> <=
+ *                                            MAX_RPC_BYTES (8 MiB): the CLI refuses larger
+ *                                            requests (exit 2); the host answers a larger header
+ *                                            with a `too-large` error and resyncs as for OUT.
  *
  * stdout and stderr are separate files in guest tmpfs, so streams never merge
  * (the spike's tty capture merged them). Order *between* the two streams is only
@@ -76,7 +94,7 @@ export const MAX_FRAME_BYTES: number = 1024 * 1024;
 /** Max bytes of one RPC request JSON (bulk `RPC` frame) and of one reply JSON. Both sides enforce it. */
 export const MAX_RPC_BYTES: number = 8 * 1024 * 1024;
 /** Base64 chars per `RESC` reply chunk; the guest tty backlog stays below this (one chunk in flight). */
-export const RES_CHUNK = 32 * 1024;
+export const RES_CHUNK: number = 32 * 1024;
 /** Replies up to this many base64 chars go as one `RES` line (sh `read` handles short lines fast). */
 const RES_INLINE = 3000;
 /** Max bytes of a bulk header line kept while scanning for a newline. */

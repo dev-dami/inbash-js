@@ -106,7 +106,7 @@ describe("kernel: exec over inbashd", () => {
     it("300 KB `inbash store set` from stdin round-trips byte-exact; throughput reported", async () => {
       const off = m.guest.onRpc(store);
       const prep = await run(m.guest, "head -c 300000 /dev/urandom | base64 > /tmp/v; sha256sum < /tmp/v; stat -c %s /tmp/v");
-      const [guestSha, size] = prep.stdout.split(/\s+/);
+      const [guestSha, , size] = prep.stdout.split(/\s+/);
       const set = await run(m.guest, "inbash store set ns big < /tmp/v");
       expect(set).toMatchObject({ exitCode: 0, stderr: "" });
       const value = kv.get("ns/big");
