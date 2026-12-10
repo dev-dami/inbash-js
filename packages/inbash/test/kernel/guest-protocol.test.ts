@@ -1,13 +1,17 @@
 // agentGuest's host-side parser against a fake KernelDriver: no VM boots in this file.
 import { describe, expect, it } from "vitest";
 import type { KernelDriver } from "../../src/kernel/driver.ts";
-import { agentGuest, FRAME_PREFIX, MAX_FRAME_BYTES, MAX_RPC_BYTES, RES_CHUNK } from "../../src/kernel/guest.ts";
+import { agentGuest, FRAME_PREFIX, INB2_HEADER_BYTES, MAX_FRAME_BYTES, MAX_RPC_BYTES, RES_CHUNK } from "../../src/kernel/guest.ts";
 import { renderTemplate, script } from "./helpers.ts";
 
 function fakeDriver() {
   const serial = new Set<(chunk: string) => void>();
-  const bulk = new Set<(bytes: Uint8Array) => void>();
+  const bulk = new Map<number, Set<(bytes: Uint8Array) => void>>([
+    [0, new Set()],
+    [1, new Set()],
+  ]);
   const sent: string[] = [];
+  const written: { port: number; bytes: Uint8Array }[] = [];
   const driver: KernelDriver = {
     name: "fake",
     boot: async () => {},
@@ -16,17 +20,19 @@ function fakeDriver() {
     destroy: async () => {},
     serialWrite: (data) => void sent.push(data),
     onSerial: (l) => (serial.add(l), () => void serial.delete(l)),
-    onBulk: (l) => (bulk.add(l), () => void bulk.delete(l)),
+    onBulk: (l, port = 0) => (bulk.get(port)!.add(l), () => void bulk.get(port)!.delete(l)),
+    bulkWrite: async (port, bytes) => void written.push({ port, bytes: bytes.slice() }),
     saveState: async () => new ArrayBuffer(0),
   };
   const enc = new TextEncoder();
   return {
     driver,
     sent,
+    written,
     line: (frame: string) => serial.forEach((l) => l(`${FRAME_PREFIX}${frame}\n`)),
-    bulk: (data: string | Uint8Array) => {
+    bulk: (data: string | Uint8Array, port = 0) => {
       const b = typeof data === "string" ? enc.encode(data) : data;
-      bulk.forEach((l) => l(b));
+      bulk.get(port)!.forEach((l) => l(b));
     },
   };
 }
@@ -219,5 +225,154 @@ describe("agentGuest RPC (K-RPC: bulk requests, chunked replies)", () => {
     f.line("RPC 6 " + Buffer.from(JSON.stringify({ call: "store.get", ns: "n", key: "k" })).toString("base64"));
     await flush();
     expect(replyOf(f.sent, 6)).toMatchObject({ ok: false, code: "too-large" });
+  });
+});
+
+describe("agentGuest INB2 (protocol v2: RPC frames on port 1)", () => {
+  const enc = new TextEncoder();
+  const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+  const rpcq = (tag: number, proc: string, argv: readonly string[], body: string | Uint8Array = ""): Uint8Array => {
+    const fields = enc.encode([proc, String(argv.length), ...argv].map((f) => `${f}\0`).join(""));
+    const b = typeof body === "string" ? enc.encode(body) : body;
+    const head = enc.encode(`INB2 RPCQ ${String(tag).padStart(10)} ${String(fields.length + b.length).padStart(10)}\n`);
+    expect(head.length).toBe(INB2_HEADER_BYTES);
+    const out = new Uint8Array(head.length + fields.length + b.length);
+    out.set(head);
+    out.set(fields, head.length);
+    out.set(b, head.length + fields.length);
+    return out;
+  };
+  /** Every RPCR frame the host wrote on port 1: tag, exit code, text. */
+  const replies = (written: readonly { port: number; bytes: Uint8Array }[]) =>
+    written.map(({ port, bytes }) => {
+      expect(port).toBe(1);
+      const head = Buffer.from(bytes.subarray(0, INB2_HEADER_BYTES)).toString("latin1");
+      const m = /^INB2 RPCR +(\d+) +(\d+)\n$/.exec(head);
+      expect(m).not.toBeNull();
+      const payload = Buffer.from(bytes.subarray(INB2_HEADER_BYTES)).toString("utf8");
+      expect(bytes.length - INB2_HEADER_BYTES).toBe(Number(m![2]));
+      const nl = payload.indexOf("\n");
+      return { tag: Number(m![1]), exit: Number(payload.slice(0, nl)), text: payload.slice(nl + 1) };
+    });
+
+  it("store get, split into 7-byte chunks, reaches the handler with from; the value reply is raw + newline, exit 0", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    const calls: unknown[] = [];
+    g.onRpc(async (c) => (calls.push(c), { ok: true, value: "hello" }));
+    const frame = rpcq(42, "p1", ["store", "get", "ns", "k"]);
+    for (let i = 0; i < frame.length; i += 7) f.bulk(frame.subarray(i, i + 7), 1);
+    await flush();
+    expect(calls).toEqual([{ n: 42, from: "p1", rpc: { call: "store.get", ns: "ns", key: "k" } }]);
+    expect(replies(f.written)).toEqual([{ tag: 42, exit: 0, text: "hello\n" }]);
+  });
+
+  it("store set: the body is JSON when it parses, else a string without trailing newlines; --ttl; empty proc -> from null", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    const calls: { rpc: unknown; from: string | null }[] = [];
+    g.onRpc(async (c) => (calls.push({ rpc: c.rpc, from: c.from }), { ok: true, value: null }));
+    f.bulk(rpcq(1, "", ["store", "set", "ns", "a"], '{"x": [1, 2]}\n'), 1);
+    f.bulk(rpcq(2, "p", ["store", "set", "ns", "b", "--ttl", "60"], "plain text\n\n"), 1);
+    await flush();
+    expect(calls).toEqual([
+      { from: null, rpc: { call: "store.set", ns: "ns", key: "a", value: { x: [1, 2] } } },
+      { from: "p", rpc: { call: "store.set", ns: "ns", key: "b", value: "plain text", ttl: 60 } },
+    ]);
+    expect(replies(f.written)).toEqual([
+      { tag: 1, exit: 0, text: "" },
+      { tag: 2, exit: 0, text: "" },
+    ]);
+  });
+
+  it("fetch maps -X/-H/-d like the v1 CLI; the reply prints body raw; list prints compact JSON", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    const calls: unknown[] = [];
+    g.onRpc(async (c) => (calls.push(c.rpc), c.rpc.call === "net.fetch" ? { ok: true, value: { status: 200, body: "B" } } : { ok: true, value: ["a", "b"] }));
+    f.bulk(rpcq(3, "p", ["fetch", "-X", "POST", "-H", "A: b:c", "-H", "X:y", "-d", "q=1", "http://h/"]), 1);
+    f.bulk(rpcq(4, "p", ["store", "list", "ns", "pre"]), 1);
+    await flush();
+    expect(calls).toEqual([
+      { call: "net.fetch", url: "http://h/", method: "POST", headers: [["A", "b:c"], ["X", "y"]], body: "q=1" },
+      { call: "store.list", ns: "ns", prefix: "pre" },
+    ]);
+    expect(replies(f.written)).toEqual([
+      { tag: 3, exit: 0, text: "B" },
+      { tag: 4, exit: 0, text: '["a","b"]\n' },
+    ]);
+  });
+
+  it("usage errors exit 2 without calling the handler; op errors exit 1 with 'inbash: code: message'", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    let n = 0;
+    g.onRpc(async () => (n++, { ok: false, code: "denied", message: "nope" }));
+    f.bulk(rpcq(5, "p", ["store", "get", "ns"]), 1);
+    f.bulk(rpcq(6, "p", ["store", "delete", "ns", "k"]), 1);
+    await flush();
+    const [usage, denied] = replies(f.written);
+    expect(usage).toMatchObject({ tag: 5, exit: 2 });
+    expect(usage!.text).toMatch(/^usage: inbash store get/);
+    expect(denied).toEqual({ tag: 6, exit: 1, text: "inbash: denied: nope\n" });
+    expect(n).toBe(1);
+  });
+
+  it("garbage before a header is dropped up to the next 'I' (resync); two frames in one chunk both answered", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    g.onRpc(async (c) => ({ ok: true, value: (c.rpc as { key: string }).key }));
+    const junk = enc.encode("xxIIINB2 junk that is not a header at all....");
+    const a = rpcq(7, "p", ["store", "get", "ns", "a"]);
+    const b = rpcq(8, "p", ["store", "get", "ns", "b"]);
+    f.bulk(new Uint8Array([...junk, ...a, ...b]), 1);
+    await flush();
+    expect(replies(f.written)).toEqual([
+      { tag: 7, exit: 0, text: "a\n" },
+      { tag: 8, exit: 0, text: "b\n" },
+    ]);
+    expect(g.stats().noise).toBeGreaterThan(0);
+  });
+
+  it("a header over MAX_RPC_BYTES gets a too-large reply; its payload is skipped and the next frame is answered", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    let n = 0;
+    g.onRpc(async () => (n++, { ok: true, value: "ok" }));
+    const len = MAX_RPC_BYTES + 1;
+    f.bulk(enc.encode(`INB2 RPCQ ${"9".padStart(10)} ${String(len).padStart(10)}\n`), 1);
+    const chunk = new Uint8Array(1024 * 1024).fill(0x49); // 'I' bytes: a resync scanner would choke on them
+    for (let left = len; left > 0; left -= chunk.length) f.bulk(chunk.subarray(0, Math.min(chunk.length, left)), 1);
+    f.bulk(rpcq(10, "p", ["store", "get", "ns", "k"]), 1);
+    await flush();
+    const [big, next] = replies(f.written);
+    expect(big).toEqual({ tag: 9, exit: 1, text: `inbash: too-large: request of ${len} bytes exceeds ${MAX_RPC_BYTES}\n` });
+    expect(next).toEqual({ tag: 10, exit: 0, text: "ok\n" });
+    expect(n).toBe(1);
+  });
+
+  it("ACK reap drops a half-parsed port-1 frame", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    g.onRpc(async () => ({ ok: true, value: "ok" }));
+    const cut = rpcq(11, "p", ["store", "get", "ns", "k"]);
+    f.bulk(cut.subarray(0, 40), 1);
+    const reaped = g.reap();
+    f.line("ACK reap");
+    await reaped;
+    f.bulk(rpcq(12, "p", ["store", "get", "ns", "k"]), 1);
+    await flush();
+    expect(replies(f.written)).toEqual([{ tag: 12, exit: 0, text: "ok\n" }]);
+  });
+
+  it("a 1 MiB value reply is one RPCR frame, byte-exact", async () => {
+    const f = fakeDriver();
+    const g = agentGuest(f.driver);
+    const value = "é".repeat(512 * 1024);
+    g.onRpc(async () => ({ ok: true, value }));
+    f.bulk(rpcq(13, "p", ["store", "get", "ns", "k"]), 1);
+    await flush();
+    expect(f.written).toHaveLength(1);
+    expect(replies(f.written)).toEqual([{ tag: 13, exit: 0, text: `${value}\n` }]);
   });
 });

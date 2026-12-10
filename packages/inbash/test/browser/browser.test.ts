@@ -1,4 +1,5 @@
 // The built package in real Chromium: v86 in a Worker, OPFS SQLite, image from a URL, persistence across a reload.
+import { createHash } from "node:crypto";
 import { chromium, type Browser, type BrowserContext, type ConsoleMessage, type Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startServer, type TestServer } from "./server.ts";
@@ -93,6 +94,22 @@ describe("browser: built package in Chromium", () => {
     const r = await h((x) => x.exec("echo hi"));
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toBe("hi");
+  });
+
+  it("1 MiB `inbash store get` through the worker driver (port 1), byte-exact", async () => {
+    const value = "0123456789abcdef".repeat(65536);
+    await h((x, v: string) => x.storeSet("br", "mb", v), value);
+    // Warm-up, as in test/kernel/bridge.test.ts: the first RPC is cold for v86's JIT.
+    await h((x) => x.exec("inbash store get br mb > /dev/null"));
+    const t0 = performance.now();
+    const r = await h((x) => x.exec("time inbash store get br mb > /tmp/mb; md5sum < /tmp/mb; rm /tmp/mb"));
+    const runMs = Math.round(performance.now() - t0);
+    const t = /real\s+(\d+)m ([\d.]+)s/.exec(r.stderr);
+    const guestMs = t ? Math.round((Number(t[1]) * 60 + Number(t[2])) * 1000) : null;
+    console.log(`browser 1 MiB store get: guest ${guestMs} ms, exec round trip ${runMs} ms`);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.split(" ")[0]).toBe(createHash("md5").update(`${value}\n`).digest("hex"));
+    expect(guestMs).not.toBeNull();
   });
 
   it('exec("apk add curl jq sqlite") exits 0', async () => {

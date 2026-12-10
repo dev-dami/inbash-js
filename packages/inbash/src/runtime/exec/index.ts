@@ -34,7 +34,7 @@
 import { toCommand } from "../../core/command.ts";
 import type { CommandInput } from "../../core/command.ts";
 import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
-import type { ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
+import type { Caps, ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
 import { envelope } from "../../core/ops.ts";
 import type { Dispatch, ExecSpec, OpHandlers } from "../../core/ops.ts";
 import type { StateWriter } from "../../core/state.ts";
@@ -58,6 +58,8 @@ export interface ExecRuntimeOptions {
   readonly rpc?: ExecRpcRouter;
   /** Guest process id generator. Default 16 chars of `[a-z0-9]`. */
   readonly id?: () => string;
+  /** Caps for each new process, read at exec() time (the kernel's `processCaps`). Default PROCESS_CAPS. */
+  readonly caps?: () => Caps<"process">;
 }
 
 export interface ExecRuntime {
@@ -113,7 +115,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
 
   const build = (spec: ExecSpec): ProcessController => {
     const proc = new ProcessController(
-      { state, guest, now },
+      { state, guest, now, ...(options.caps === undefined ? {} : { caps: options.caps() }) },
       {
         guestId: nextId(),
         command: spec.command,

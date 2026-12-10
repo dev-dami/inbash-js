@@ -14,8 +14,8 @@ import type { Controller } from "../../core/controller.ts";
 import type { EventStream } from "../../core/events.ts";
 import type { Op, OpResult } from "../../core/ops.ts";
 import type { RuntimeState } from "../../core/state.ts";
-import type { Guest } from "../../kernel/guest.ts";
-import type { GuestNetwork, KernelDriverFactory } from "../../kernel/driver.ts";
+import type { GuestNetwork } from "../../kernel/driver.ts";
+import type { KernelSource } from "./kernel.ts";
 import type { ImageSource } from "../../rootfs/image.ts";
 import type { SnapshotMode } from "../../rootfs/snapshot.ts";
 import type { Db } from "../db/index.ts";
@@ -52,8 +52,13 @@ export interface BootOptions {
   /** What a hidden tab does. "run" (default) keeps cron going, throttled by the browser. "halt" stops the CPU. */
   readonly whenHidden?: "run" | "halt";
   readonly events?: { readonly retain?: number; readonly persist?: number };
-  /** Inject a driver (default v86Driver()) or a whole Guest (tests: TestGuest). */
-  readonly kernel?: KernelDriverFactory | { readonly guest: Guest };
+  /**
+   * The kernel: a KernelAdapter factory (default `() => v86Adapter()`), called once per
+   * boot attempt so a failed snapshot restore can fall back to a fresh machine; its
+   * capabilities drive the runtime. Also accepted: one adapter instance (boots once),
+   * a legacy KernelDriverFactory, or a whole Guest (tests: TestGuest).
+   */
+  readonly kernel?: KernelSource;
   readonly signal?: AbortSignal;
   /** @internal Use this Db instead of opening one (Node tests: two boots share one Db). The runtime never closes it. */
   readonly db?: Db;

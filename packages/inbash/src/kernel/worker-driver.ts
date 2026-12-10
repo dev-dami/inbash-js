@@ -31,12 +31,14 @@ export type ToWorker =
       readonly state?: ArrayBuffer;
     }
   | { readonly t: "call"; readonly id: number; readonly method: "halt" | "run" | "saveState" | "destroy" }
+  /** bulkWrite: `bytes` is transferred; the reply comes when the guest has every byte. */
+  | { readonly t: "bulk-write"; readonly id: number; readonly port: number; readonly bytes: Uint8Array }
   | { readonly t: "serial"; readonly data: string };
 
 /** Worker -> main thread. Serial and bulk messages are posted in arrival order. */
 export type FromWorker =
   | { readonly t: "serial"; readonly chunk: string }
-  | { readonly t: "bulk"; readonly bytes: Uint8Array }
+  | { readonly t: "bulk"; readonly port: number; readonly bytes: Uint8Array }
   | { readonly t: "reply"; readonly id: number; readonly ok: true; readonly value?: ArrayBuffer }
   | { readonly t: "reply"; readonly id: number; readonly ok: false; readonly error: SerializedError };
 
@@ -58,7 +60,7 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
   const downListeners = new Set<(error: Error) => void>();
   const pending = new Map<number, { resolve: (value: ArrayBuffer | undefined) => void; reject: (error: Error) => void }>();
   const listeners = new Set<(chunk: string) => void>();
-  const bulkListeners = new Set<(bytes: Uint8Array) => void>();
+  const bulkListeners = new Map<number, Set<(bytes: Uint8Array) => void>>();
 
   const failAll = (error: Error): void => {
     for (const waiter of pending.values()) waiter.reject(error);
@@ -72,7 +74,7 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
       return;
     }
     if (msg.t === "bulk") {
-      for (const listener of bulkListeners) listener(msg.bytes);
+      for (const listener of bulkListeners.get(msg.port) ?? []) listener(msg.bytes);
       return;
     }
     const waiter = pending.get(msg.id);
@@ -215,11 +217,21 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
         listeners.delete(listener);
       };
     },
-    onBulk: (listener): Unsubscribe => {
-      bulkListeners.add(listener);
+    onBulk: (listener, port = 0): Unsubscribe => {
+      let set = bulkListeners.get(port);
+      if (set === undefined) bulkListeners.set(port, (set = new Set()));
+      set.add(listener);
       return () => {
-        bulkListeners.delete(listener);
+        set.delete(listener);
       };
+    },
+    bulkWrite: async (port, bytes) => {
+      if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
+      if (dead !== null) throw dead;
+      if (worker === null || !booted) throw new KernelError("boot-timeout", "kernel not booted");
+      // Own the bytes so the buffer can be transferred, not cloned (the caller keeps its array).
+      const copy = bytes.slice();
+      await request(worker, { t: "bulk-write", id: nextId++, port, bytes: copy }, [copy.buffer]);
     },
     onDown: (listener): Unsubscribe => {
       if (dead !== null && booted) {

@@ -77,6 +77,22 @@
  * chunk-accurate. Exact bytes are recoverable until the agent deletes the dir
  * (on `REAP` or 60 s after EXIT is acknowledged).
  *
+ * Protocol v2 (agent VERSION 2, card BR): RPCs move to virtio-console port 1
+ * (guest /dev/vport0p1, a plain virtio port; host `onBulk(l, 1)` / `bulkWrite(1, ...)`), raw bytes both ways,
+ * no base64 and no jq in the guest. A frame is a fixed 32-byte header
+ *   "INB2 <type 4> <tag %10s> <len %10s>\n"  then <len> payload bytes
+ * (space-padded so ash never reads a zero-padded number as octal).
+ *   RPCQ (guest -> host, tag = CLI pid): payload = NUL-terminated fields
+ *        INBASH_PROC, argc, argv[0..argc-1], then the raw body (the `store set` value).
+ *        The host maps argv to a GuestRpc (`rpcFromArgv`). len <= MAX_RPC_BYTES: the CLI
+ *        refuses larger requests (exit 2); a larger header gets a too-large reply and its
+ *        payload is skipped without allocating.
+ *   RPCR (host -> guest, same tag): payload = "<exit>\n" then bytes for the CLI's stdout
+ *        (exit 0) or stderr (exit 1: "inbash: <code>: <message>\n"; exit 2: usage).
+ * A header that does not parse is dropped up to the next 'I' (resync). The port-1 parser
+ * resets with the port-0 one (`ACK reap`, handshake). The v1 RPC paths (bulk `RPC` frame on
+ * port 0, `RES`/`RESC` replies) stay for agents that report VERSION 1.
+ *
  * Non-prefixed lines (kernel log; the cmdline keeps the spike's
  * `console=ttyS0 quiet loglevel=1`) are dropped and counted as `noise`.
  */
@@ -155,6 +171,8 @@ export interface Handshake {
 }
 
 export interface Guest {
+  /** Capabilities this guest declares. Optional: an injected guest without it is trusted to support signals (V86_CAPS). */
+  readonly caps?: import("./adapter.ts").Capabilities;
   /** Cold: waits for READY. Restored: sends PING (sets guest clock), waits for PONG. */
   readonly handshake: (via: "cold" | "restored", timeoutMs?: number) => Promise<Handshake>;
   readonly spawn: (request: SpawnRequest) => SpawnHandle;
@@ -189,6 +207,95 @@ function b64ToBytes(b64: string): Uint8Array {
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
+
+/** INB2 header bytes (protocol v2, port 1). */
+export const INB2_HEADER_BYTES = 32;
+const INB2_RPCQ = /^INB2 RPCQ ( *[0-9]{1,10}) ( *[0-9]{1,10})\n$/;
+const USAGE = [
+  "usage: inbash store get <ns> <key>",
+  "usage: inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string",
+  "usage: inbash store delete <ns> <key>",
+  "usage: inbash store list <ns> [prefix]",
+  "usage: inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>",
+  "",
+].join("\n");
+
+/** How the CLI prints a successful result (the v1 CLI's `finish`). */
+type ReplyFormat = "value" | "none" | "body";
+
+/**
+ * argv (+ body: the `store set` value) of the in-guest `inbash` CLI -> GuestRpc, as the
+ * v1 CLI built it with jq. null = usage error.
+ */
+export function rpcFromArgv(argv: readonly string[], body: Uint8Array): { readonly rpc: GuestRpc; readonly format: ReplyFormat } | null {
+  const [cmd, ...a] = argv;
+  if (cmd === "store") {
+    const [sub, ...r] = a;
+    if (sub === "get" && r.length === 2) return { rpc: { call: "store.get", ns: r[0]!, key: r[1]! }, format: "value" };
+    if (sub === "delete" && r.length === 2) return { rpc: { call: "store.delete", ns: r[0]!, key: r[1]! }, format: "none" };
+    if (sub === "list" && (r.length === 1 || r.length === 2)) {
+      return { rpc: { call: "store.list", ns: r[0]!, ...(r.length === 2 ? { prefix: r[1]! } : {}) }, format: "value" };
+    }
+    if (sub === "set" && r.length >= 2) {
+      // The CLI moved the value (arg or stdin) into the body; what is left is [--ttl <seconds>].
+      const [ns, key, ...rest] = r;
+      let ttl: number | undefined;
+      if (rest.length > 0) {
+        if (rest[0] !== "--ttl" || !/^[0-9]+$/.test(rest[1] ?? "")) return null;
+        ttl = Number(rest[1]);
+      }
+      const text = utf8d.decode(body);
+      let value: Json;
+      try {
+        value = JSON.parse(text) as Json;
+      } catch {
+        value = text.replace(/\n+$/, "");
+      }
+      return { rpc: { call: "store.set", ns: ns!, key: key!, value, ...(ttl === undefined ? {} : { ttl }) }, format: "none" };
+    }
+    return null;
+  }
+  if (cmd === "fetch") {
+    let method = "GET";
+    const headers: [string, string][] = [];
+    let reqBody: string | undefined;
+    let i = 0;
+    for (; a.length - i > 1; i += 2) {
+      const [flag, arg = ""] = [a[i], a[i + 1]];
+      if (flag === "-X") method = arg;
+      else if (flag === "-H") headers.push([arg.replace(/:.*$/s, ""), arg.replace(/^[^:]*: ?/, "")]);
+      else if (flag === "-d") reqBody = arg;
+      else break;
+    }
+    if (a.length - i !== 1) return null;
+    return { rpc: { call: "net.fetch", url: a[i]!, method, headers, ...(reqBody === undefined ? {} : { body: reqBody }) }, format: "body" };
+  }
+  return null;
+}
+
+/** A GuestRpcResult as the CLI prints it: exit code and the bytes for stdout (0) or stderr. */
+function formatReply(result: GuestRpcResult, format: ReplyFormat): { readonly exit: number; readonly text: string } {
+  if (!result.ok) return { exit: 1, text: `inbash: ${result.code}: ${result.message}\n` };
+  const v = result.value;
+  if (format === "none") return { exit: 0, text: "" };
+  if (format === "value") return { exit: 0, text: `${typeof v === "string" ? v : JSON.stringify(v)}\n` };
+  if (v !== null && typeof v === "object" && !Array.isArray(v) && "body" in v) {
+    const b = (v as { readonly body: Json }).body;
+    return { exit: 0, text: typeof b === "string" ? b : JSON.stringify(b) };
+  }
+  return { exit: 0, text: JSON.stringify(v) };
+}
+
+/** One RPCR frame: header + "<exit>\n" + text, as one buffer (one bulkWrite, never interleaved). */
+function rpcrFrame(tag: string, exit: number, text: string): Uint8Array {
+  let payload = utf8.encode(`${exit}\n${text}`);
+  if (payload.length > MAX_RPC_BYTES) payload = utf8.encode(`1\ninbash: too-large: reply of ${payload.length} bytes exceeds ${MAX_RPC_BYTES}\n`);
+  const head = `INB2 RPCR ${tag.padStart(10)} ${String(payload.length).padStart(10)}\n`;
+  const frame = new Uint8Array(INB2_HEADER_BYTES + payload.length);
+  for (let k = 0; k < INB2_HEADER_BYTES; k++) frame[k] = head.charCodeAt(k);
+  frame.set(payload, INB2_HEADER_BYTES);
+  return frame;
+}
 const strToB64 = (s: string): string => bytesToB64(utf8.encode(s));
 const b64ToStr = (b64: string): string => utf8d.decode(b64ToBytes(b64));
 
@@ -355,6 +462,8 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     head = "";
     body = null;
     rpcBody = null;
+    h2n = 0;
+    q2 = null;
   }
   const isCount = (s: string | undefined): boolean => s !== undefined && /^[0-9]{1,10}$/.test(s);
   const deliver = (id: string, stream: "stdout" | "stderr", bytes: Uint8Array, offset: number): void => {
@@ -427,6 +536,95 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       if (left > 0) body = { id, stream: stream === "2" ? "stderr" : "stdout", offset: Number(offset), left };
     }
   });
+
+  // Port 1 (protocol v2): INB2 RPCQ frames. `q2.bytes` null = a too-large payload being skipped.
+  const h2 = new Uint8Array(INB2_HEADER_BYTES);
+  let h2n = 0;
+  let q2: { tag: string; bytes: Uint8Array | null; got: number; len: number } | null = null;
+  const sendRpcr = (tag: string, exit: number, text: string): Promise<void> => driver.bulkWrite(1, rpcrFrame(tag, exit, text));
+  const answerRpcq = async (tag: string, payload: Uint8Array): Promise<void> => {
+    let p = 0;
+    const field = (): string | null => {
+      const z = payload.indexOf(0, p);
+      if (z < 0) return null;
+      const f = utf8d.decode(payload.subarray(p, z));
+      p = z + 1;
+      return f;
+    };
+    const proc = field();
+    const argc = field();
+    const argv: string[] = [];
+    let ok = proc !== null && argc !== null && /^[0-9]{1,4}$/.test(argc);
+    for (let k = 0; ok && k < Number(argc); k++) {
+      const f = field();
+      if (f === null) ok = false;
+      else argv.push(f);
+    }
+    const mapped = ok ? rpcFromArgv(argv, payload.subarray(p)) : null;
+    if (mapped === null) return sendRpcr(tag, 2, USAGE);
+    let result: GuestRpcResult;
+    try {
+      const call: GuestRpcCall = { n: Number(tag), from: proc === "" ? null : proc, rpc: mapped.rpc };
+      result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
+    } catch (e) {
+      result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
+    }
+    const { exit, text } = formatReply(result, mapped.format);
+    return sendRpcr(tag, exit, text);
+  };
+  const endRpcq = (q: { tag: string; bytes: Uint8Array | null }): void => {
+    if (q.bytes !== null) answerRpcq(q.tag, q.bytes).catch(() => {});
+  };
+  driver.onBulk((bytes) => {
+    let i = 0;
+    while (i < bytes.length) {
+      if (q2) {
+        const q = q2;
+        const n = Math.min(q.len - q.got, bytes.length - i);
+        q.bytes?.set(bytes.subarray(i, i + n), q.got);
+        q.got += n;
+        i += n;
+        if (q.got === q.len) {
+          q2 = null;
+          endRpcq(q);
+        }
+        continue;
+      }
+      const n = Math.min(INB2_HEADER_BYTES - h2n, bytes.length - i);
+      h2.set(bytes.subarray(i, i + n), h2n);
+      h2n += n;
+      i += n;
+      if (h2n < INB2_HEADER_BYTES) continue;
+      const m = INB2_RPCQ.exec(String.fromCharCode(...h2));
+      if (m === null) {
+        // Not a header: drop up to the next possible header start and keep scanning.
+        noise++;
+        const at = h2.indexOf(0x49, 1);
+        if (at < 0) h2n = 0;
+        else {
+          h2.copyWithin(0, at);
+          h2n = INB2_HEADER_BYTES - at;
+        }
+        continue;
+      }
+      h2n = 0;
+      frames++;
+      const tag = m[1]!.trim();
+      const len = Number(m[2]!.trim());
+      if (len > MAX_RPC_BYTES) {
+        // Refuse before allocating; skip the payload.
+        sendRpcr(tag, 1, `inbash: too-large: request of ${len} bytes exceeds ${MAX_RPC_BYTES}\n`).catch(() => {});
+        q2 = { tag, bytes: null, got: 0, len };
+      } else {
+        q2 = { tag, bytes: new Uint8Array(len), got: 0, len };
+        if (len === 0) {
+          const q = q2;
+          q2 = null;
+          endRpcq(q);
+        }
+      }
+    }
+  }, 1);
 
   const handshake = (via: "cold" | "restored", timeoutMs = 60_000): Promise<Handshake> =>
     new Promise<Handshake>((resolve, reject) => {
