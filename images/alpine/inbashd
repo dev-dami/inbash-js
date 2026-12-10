@@ -7,6 +7,8 @@
 # producer (this loop, per-process watchers, the `inbash` CLI) writes whole
 # frames with the `echo` builtin, which issues one write(2) per line; lines stay
 # under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
+# RPC requests from the `inbash` CLI do not use the FIFO: they go on the bulk
+# channel under the same lock (any size up to 8 MiB); long replies arrive as RESC.
 #
 # Bulk channel: process output (OUT) goes raw over virtio-console port 0
 # (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
@@ -114,6 +116,24 @@ do_put() {
   emit ACK "$1"
 }
 
+# One chunk of a long RPC reply: the next $2 bytes on stdin are base64 (the host
+# sends one chunk at a time and waits for `ACK r<n>`, so the tty backlog stays
+# bounded). `read` takes stdin one byte at a time (~4 KiB/s); dd with fullblock
+# reads exactly $2 bytes in large reads. On the last chunk the reply becomes
+# $R/<n>.res, unless it exceeds 8 MiB decoded (11184812 base64 bytes).
+do_resc() {
+  case $1:$2 in *[!0-9:]*|:*|*:) emit ERR - "$(b64 "bad RESC $1 $2")"; return;; esac
+  t=$R/$1.part
+  [ "$2" -gt 0 ] && dd bs="$2" count=1 iflag=fullblock 2>/dev/null >> "$t"
+  if [ "$3" = 1 ]; then
+    if [ "$(stat -c %s "$t" 2>/dev/null || echo 0)" -gt 11184812 ]; then
+      b64 '{"ok":false,"code":"too-large","message":"reply exceeds 8 MiB"}' > "$t"
+    fi
+    mv "$t" "$R/$1.res"
+  fi
+  emit ACK "r$1"
+}
+
 do_reap() {
   # Take the bulk lock first so no watcher is killed between an OUT header and
   # the end of its payload (a cut frame would desync the host's bulk parser).
@@ -143,6 +163,7 @@ while IFS= read -r line; do
     SIG) do_sig "$2" "$3" ;;
     PUT) do_put "$2" "$3" "$4" "$5" "$6" ;;
     RES) echo "$3" > "$R/$2.tmp" && mv "$R/$2.tmp" "$R/$2.res" ;;
+    RESC) do_resc "$2" "$3" "$4" ;;
     PING) date -s "@$3" >/dev/null 2>&1; emit PONG "$2" "$(running)" "$VERSION" ;;
     REAP) do_reap ;;
     '') ;;
