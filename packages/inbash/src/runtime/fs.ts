@@ -135,6 +135,8 @@ async function* source(data: FsData): AsyncGenerator<Uint8Array> {
 }
 
 export function createFs(deps: FsDeps): FsApi {
+  // eslint-disable-next-line prefer-const
+  let fs: FsApi;
   const call = async (verb: string, args: readonly string[], onData?: (b: Uint8Array) => void) => (await deps.guest()).call(verb, args, onData);
 
   async function readFile(path: string, options?: { readonly encoding: "utf8" }): Promise<never> {
@@ -159,7 +161,7 @@ export function createFs(deps: FsDeps): FsApi {
     return text === "" ? null : parseStat(p, text);
   };
 
-  return {
+  fs = {
     readFile: readFile as FsApi["readFile"],
     stat,
     async writeFile(path, data, options) {
@@ -217,6 +219,16 @@ export function createFs(deps: FsDeps): FsApi {
       let stopped = false;
       let stop: (() => void) | null = null;
       let afterTemp = false;
+      // Paths known to exist (seeded by a listing, then tracked): an atomic write onto a new
+      // name is a "create", onto a known one a "modify".
+      const known = new Set<string>();
+      void (async () => {
+        try {
+          for (const e of await fs.list(p)) known.add(e.path);
+        } catch {
+          // watching a file, or the directory is gone: nothing to seed
+        }
+      })();
       deps
         .guest()
         .then((g) => {
@@ -230,10 +242,14 @@ export function createFs(deps: FsDeps): FsApi {
             const l = letters[0] ?? "";
             if (l === "y" && afterTemp) {
               afterTemp = false;
-              listener({ kind: "modify", path: at });
+              const kind = known.has(at) ? "modify" : "create";
+              known.add(at);
+              listener({ kind, path: at });
               return;
             }
             afterTemp = false;
+            if (l === "n") known.add(at);
+            if (l === "d" || l === "D") known.delete(at);
             const kind = l === "n" ? "create" : l === "w" || l === "c" ? "modify" : l === "d" || l === "D" ? "delete" : l === "m" || l === "y" ? "rename" : null;
             if (kind !== null) listener({ kind, path: at });
           });
@@ -248,4 +264,5 @@ export function createFs(deps: FsDeps): FsApi {
       };
     },
   };
+  return fs;
 }

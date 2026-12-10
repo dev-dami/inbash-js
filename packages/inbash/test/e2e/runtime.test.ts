@@ -174,6 +174,31 @@ describe("e2e: one real runtime", () => {
     expect(runtime.machine.inspect().status).toBe("running");
   });
 
+  it("writeFile -> fs.write event (no content), app cat reads it, agent cannot read a 0600 root file", async () => {
+    const secret = "top-secret-content-9f3a";
+    const w = await runtime.fs.writeFile("/tmp/fs-e2e/secret.txt", secret, { mkdirp: true, mode: 0o600 });
+    expect(w.size).toBe(secret.length);
+    const ev = await until(async () => {
+      const all = await runtime.events.history({ after: 0, limit: 1_000_000 });
+      return all.find((e) => e.type === "fs.write");
+    }, 5_000, "fs.write event");
+    expect(ev.data).toEqual({ path: "/tmp/fs-e2e/secret.txt", size: secret.length, sha256: w.sha256 });
+    expect(JSON.stringify(ev)).not.toContain(secret);
+    expect((await runtime.exec("cat /tmp/fs-e2e/secret.txt", { trust: "app" })).stdout).toBe(secret);
+    const agent = await runtime.exec("cat /tmp/fs-e2e/secret.txt", { reject: false });
+    expect(agent.exitCode).not.toBe(0);
+    expect(agent.stdout).not.toContain(secret);
+  });
+
+  it("stat null, rename, rm, list, readFile utf8", async () => {
+    expect(await runtime.fs.stat("/tmp/fs-e2e/none")).toBeNull();
+    await runtime.fs.rename("/tmp/fs-e2e/secret.txt", "/tmp/fs-e2e/moved.txt");
+    expect((await runtime.fs.list("/tmp/fs-e2e")).map((e) => e.path)).toEqual(["/tmp/fs-e2e/moved.txt"]);
+    expect(await runtime.fs.readFile("/tmp/fs-e2e/moved.txt", { encoding: "utf8" })).toBe("top-secret-content-9f3a");
+    await runtime.fs.rm("/tmp/fs-e2e", { recursive: true });
+    expect(await runtime.fs.stat("/tmp/fs-e2e")).toBeNull();
+  });
+
   it("machine pause queues exec; resume completes it", async () => {
     await runtime.machine.pause();
     expect(runtime.machine.inspect().detail.phase).toBe("halted");
@@ -222,5 +247,9 @@ describe("e2e: one real runtime", () => {
     await expect(p).rejects.toThrow();
     expect(p.inspect().status).toBe("failed");
     expect(Date.now() - t0).toBeLessThan(2_000);
+  });
+
+  it("fs after shutdown rejects with machine-down", async () => {
+    await expect(runtime.fs.stat("/tmp")).rejects.toMatchObject({ code: "machine-down" });
   });
 });

@@ -118,7 +118,7 @@ describe("createFs on v86", () => {
     off();
     report.watch = seen.map((e) => e.kind).join(",");
     expect(seen.every((e) => e.path === "/tmp/wt/f.txt")).toBe(true);
-    expect(seen.some((e) => e.kind === "modify")).toBe(true);
+    expect(seen.map((e) => e.kind)).toEqual(["create", "modify", "delete"]);
     expect(seen.some((e) => e.kind === "delete")).toBe(true);
   });
 
