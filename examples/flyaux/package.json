@@ -9,7 +9,7 @@
     "start": "next start",
     "typecheck": "node scripts/assets.mjs && tsc --noEmit -p tsconfig.json",
     "e2e": "node e2e.test.mjs",
-    "screenshots": "node scripts/screenshots.mjs"
+    "shots": "node scripts/shots.mjs"
   },
   "dependencies": {
     "@fontsource-variable/archivo": "5.3.1",

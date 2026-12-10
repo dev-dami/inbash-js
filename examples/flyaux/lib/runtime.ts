@@ -68,6 +68,22 @@ export interface KeyInfo {
   readonly rev: number;
 }
 
+/**
+ * A ledger line the page writes for its own store reads. The runtime emits no
+ * event for a host-side store read (reads go straight to the db), so the page
+ * logs its cache check itself, labelled source "app". `afterSeq` is the runtime
+ * seq at read time, so the line sorts after the events that preceded it.
+ */
+export interface AppLedgerEntry {
+  readonly id: string;
+  readonly afterSeq: number;
+  readonly source: "app";
+  readonly type: "store.read";
+  readonly key: string;
+  readonly hit: boolean;
+  readonly ms: number;
+}
+
 export interface FlyauxRuntime {
   readonly boot: Boot;
   readonly runtime: Runtime | null;
@@ -81,6 +97,8 @@ export interface FlyauxRuntime {
   /** The store entry for the current query, as the guest wrote it. */
   readonly entry: GuestEntry | undefined;
   readonly keys: readonly KeyInfo[];
+  /** The page's own store reads (cache checks), for the ledger. */
+  readonly appLedger: readonly AppLedgerEntry[];
 }
 
 function message(error: unknown): string {
@@ -109,6 +127,7 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
   const [run, setRun] = useState<Run | null>(null);
   const [entry, setEntry] = useState<GuestEntry | undefined>(undefined);
   const [keys, setKeys] = useState<readonly KeyInfo[]>([]);
+  const [appLedger, setAppLedger] = useState<readonly AppLedgerEntry[]>([]);
   // Follow the query prop by value: a new object with the same key is the same search.
   const wantedKey = searchKey(query);
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -145,9 +164,13 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     setRun({ key, phase: "running", via: null, ms: null, summary: null, error: null });
     (async () => {
       const cached = await store.entry(key);
-      if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) {
+      const hit = !!cached && (cached.expiresAt === null || cached.expiresAt > Date.now());
+      const readMs = Math.round(performance.now() - t0);
+      const afterSeq = runtime.events.seq();
+      setAppLedger((log) => [...log.slice(-39), { id: `${afterSeq}-${log.length}-${key}`, afterSeq, source: "app", type: "store.read", key, hit, ms: readMs }]);
+      if (hit) {
         setEntry(asGuest(cached));
-        setRun({ key, phase: "done", via: "cache", ms: Math.round(performance.now() - t0), summary: null, error: null });
+        setRun({ key, phase: "done", via: "cache", ms: readMs, summary: null, error: null });
         return;
       }
       const cmd = withOptions(sh`sh /app/search.sh ${wanted.from} ${wanted.to} ${wanted.date} ${wanted.currency}`, {
@@ -194,5 +217,5 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
 
   const jobSnapshot = useController(job);
   const current = entry && entry.key === searchKey(wanted) ? entry : undefined;
-  return { boot, runtime, setup, setupError, ready, job, jobSnapshot, run, entry: current, keys };
+  return { boot, runtime, setup, setupError, ready, job, jobSnapshot, run, entry: current, keys, appLedger };
 }

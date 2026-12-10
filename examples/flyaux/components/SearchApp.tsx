@@ -184,7 +184,7 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
     return (
       <label className="opt" key={`${key}-${String(value)}`}>
         <input type="checkbox" checked={set.has(value)} onChange={() => setFilters((f) => ({ ...f, [key]: toggle(f[key] as ReadonlySet<typeof value>, value) }))} />
-        <span className="opt-label">
+        <span className="opt-label" title={hint ? `${label} ${hint}` : label}>
           {label}
           {hint ? <small>{hint}</small> : null}
         </span>
@@ -287,12 +287,13 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
               <>
                 {rt.run?.via === "cache" ? (
                   <>
-                    this device: read from on-device cache in {rt.run.ms ?? 0} ms (first run {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms).
+                    this device, <span className="nb">from its on-device cache in {rt.run.ms ?? 0} ms</span>{" "}
+                    <span className="nb">(first run {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms).</span>
                   </>
                 ) : (
                   <>
-                    this device: Alpine Linux in your tab ran <code>search.sh</code> (merge, convert, sort in jq; price filters in sqlite3) in{" "}
-                    {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms.
+                    this device, <span className="nb">in {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms:</span> Alpine Linux in your tab ran{" "}
+                    <code>search.sh</code> (merge, convert and sort in jq; price filters in sqlite3).
                   </>
                 )}
               </>
@@ -326,11 +327,13 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
                   </div>
                   <div className="f-carrier">
                     <span className="code">{r.carrier}</span>
-                    <span className="name">{r.carrierName}</span>
+                    <span className="name" title={r.carrierName}>
+                      {r.carrierName}
+                    </span>
                   </div>
                   <div className="f-dur">{duration(r.durationMin)}</div>
                   <div className="f-stops">{r.stops === 0 ? "Nonstop" : `${r.stops} stop${r.stops > 1 ? "s" : ""}`}</div>
-                  <div className="f-seller">
+                  <div className="f-seller" title={r.sellers.map((s) => providerName.get(s) ?? s).join(", ")}>
                     {providerName.get(r.seller)}
                     {r.sellers.length > 1 ? <small> +{r.sellers.length - 1}</small> : null}
                   </div>

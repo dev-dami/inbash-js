@@ -140,6 +140,8 @@ try {
   const after = searchHits.filter((u) => u.includes("from=LOS&to=LHR")).length;
   check((await device.getAttribute("data-via")) === "cache", "repeat LOS->LHR served from the store");
   check(after === before, `repeat search made no new /api/search request (${before} -> ${after})`);
+  const hitRow = page.locator('.lrow[data-src="app"][data-type="store.read"]', { hasText: "search:LOS-LHR-2026-12-20:GBP" }).filter({ hasText: "hit" });
+  check((await hitRow.count()) > 0, "cache hit appends an app store.read hit row to the ledger");
 
   // Reload: the machine restores from its snapshot and the store still holds the result.
   const rowsBefore = await page.locator(".fare").count();
