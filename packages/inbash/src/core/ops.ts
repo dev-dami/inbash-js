@@ -16,6 +16,24 @@ import type { StateWriter } from "./state.ts";
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 
+/**
+ * DESIGNED (ARCHITECTURE.md §11), not enforced yet. Who a guest process runs as.
+ * `agent`: a uid from the pool, restricted policy, per-process grants (the planned default).
+ * `app`: root, trusted app code (`apk add`, setup scripts). Today every process runs as root.
+ */
+export type Trust = "agent" | "app";
+
+/**
+ * DESIGNED (§11). Per-process allowances for `agent` processes. Absent field = nothing granted.
+ * net is intersected with the guest allowlist; store lists namespaces.
+ */
+export interface Grants {
+  readonly store?: readonly string[];
+  readonly net?: readonly string[];
+  /** Requests per second across all guest RPCs of this process. Default set by policy. */
+  readonly rate?: number;
+}
+
 export interface ExecSpec {
   readonly command: Command;
   /** Kill (TERM then KILL) after this many ms. Default none. */
@@ -29,6 +47,10 @@ export interface ExecSpec {
   readonly label?: string;
   /** Parent controller, e.g. the `job:<id>` whose fire this run is. Cancel cascades from it. */
   readonly parent?: ControllerId;
+  /** DESIGNED (§11): default will be "agent". Ignored today (runs as root). */
+  readonly trust?: Trust;
+  /** DESIGNED (§11): only meaningful with trust "agent". Ignored today. */
+  readonly grants?: Grants;
 }
 
 export interface JobSpec {
@@ -46,6 +68,10 @@ export interface JobSpec {
   readonly backoffMs?: number;
   /** Per-run timeout. Default 10 min. */
   readonly timeoutMs?: number;
+  /** DESIGNED (§11): trust for each fire's process, default "agent". Ignored today. */
+  readonly trust?: Trust;
+  /** DESIGNED (§11): grants for each fire's process. Ignored today. */
+  readonly grants?: Grants;
 }
 
 export interface RequestSpec {
@@ -90,6 +116,14 @@ export interface OpEnvelope {
   readonly at: number;
   readonly origin: Origin;
   readonly op: Op;
+  /**
+   * DESIGNED (§11): trust of the caller, looked up by the host (spawn table for
+   * `guest:<id>`, never from the frame). Absent today; policy will treat absent as "app"
+   * for host origins and "agent" for guest origins.
+   */
+  readonly trust?: Trust;
+  /** DESIGNED (§11): the calling process's grants, copied from its spawn entry. */
+  readonly grants?: Grants;
 }
 
 /** What dispatch resolves with: the controller the op created or touched. */

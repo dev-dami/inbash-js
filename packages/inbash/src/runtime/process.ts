@@ -31,6 +31,7 @@ export interface ExecResult {
   readonly durationMs: number;
 }
 
+/** Includes ExecSpec's `trust`/`grants` (DESIGNED, §11: default "agent"; ignored today). */
 export type ExecOptions = Omit<ExecSpec, "command"> & {
   /** Default true. false creates the controller `idle`; call `start()`. */
   readonly start?: boolean;
