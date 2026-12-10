@@ -22,6 +22,7 @@ import { createLazyDb } from "./assemble/db.ts";
 import { createDispatchTable } from "./assemble/dispatch.ts";
 import { createEventLog } from "./assemble/events.ts";
 import { createGuestRpc } from "./assemble/guest-rpc.ts";
+import { createFsRuntime } from "./assemble/fs.ts";
 import { createLifecycle } from "./assemble/lifecycle.ts";
 import { createMachine } from "./assemble/machine.ts";
 import { createSnapshots } from "./assemble/snapshots.ts";
@@ -58,7 +59,8 @@ export function create(options: BootOptions = {}): Runtime {
 
   // The machine is the dispatch source, so it comes first; the pieces are late-bound into it.
   // Late-bound: the gate and each new process read the running kernel's capabilities.
-  const gate = createGuestGate({ caps: () => machine.capabilities() });
+  const fsRuntime = createFsRuntime({ gate: createGuestGate({ caps: () => machine.capabilities() }), state, source });
+  const gate = fsRuntime.gate;
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
   const snapshots = createSnapshots({ mode: options.snapshot, storage, scope, node });
   const machine = createMachine({
@@ -104,6 +106,7 @@ export function create(options: BootOptions = {}): Runtime {
     cron: cron.controller,
     store: store.store,
     net,
+    fs: fsRuntime.fs,
     dispatch: (op) => dispatch(envelope(op, "local")),
     persist: lifecycle.persist,
     shutdown: lifecycle.shutdown,

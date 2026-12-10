@@ -335,6 +335,124 @@ do_put() {
   emit ACK "$1"
 }
 
+# card FS: host-initiated file operations for trusted host code (runtime.fs), as root.
+# Protocol in guest.ts (GuestFs). The reader runs each FSRQ inline and queues its reply
+# on $Q for the writer (the only port-1 writer): "P <tag> <exit> [code]" (ASCII body),
+# "B <tag> <exit>" (body in $R/fs.<tag>.o), "R <tag>" (stream the file named in
+# $R/fs.<tag>.p as FSRD chunks), "E <tag> <inotifyd line>" (FSEV). Args are lines read
+# with the `read` builtin: the host refuses NUL and newline in them.
+# A write: wbeg makes <dir>/.inbash-w<tag> (state in $R/fs.<tag>.w: status, temp,
+# target, mode), FSWD frames append to it, wend renames it over the target.
+fsq() { echo "$*" >> "$Q"; }
+fsrq() {
+  ft=$1 fa= fb= fc=
+  IFS=' ' read -r fv fn
+  case $fn in [0-3]) ;; *) fsq P "$ft" 1 EPROTO; return;; esac
+  [ "$fn" -ge 1 ] && IFS= read -r fa
+  [ "$fn" -ge 2 ] && IFS= read -r fb
+  [ "$fn" -ge 3 ] && IFS= read -r fc
+  case $fv in wend|wabort|unwatch|wsync) ;; *) case $fa in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac;; esac
+  o=$R/fs.$ft.o
+  case $fv in
+    read)
+      if [ -f "$fa" ]; then printf '%s\n' "$fa" > "$R/fs.$ft.p"; fsq R "$ft"
+      elif [ -d "$fa" ]; then fsq P "$ft" 1 EISDIR
+      elif [ -e "$fa" ]; then fsq P "$ft" 1 EINVAL
+      else fsq P "$ft" 1 ENOENT; fi ;;
+    stat)
+      if [ -e "$fa" ] || [ -L "$fa" ]; then stat -c '%F|%s|%a|%u|%g|%Y' -- "$fa" > "$o" 2>&1; fsq B "$ft" $?
+      else fsq P "$ft" 0; fi ;;
+    list)
+      if [ -d "$fa" ]; then
+        d=${fa%/}; set --
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
+          case $x in *'
+'*) ;; *) set -- "$@" "$x" ;; esac
+        done
+        if [ $# -gt 0 ]; then stat -c '%F|%s|%a|%u|%g|%Y|%n' -- "$@" > "$o" 2>/dev/null; else : > "$o"; fi
+        # Names with a newline: one record each, "N<stat>|<name>" with \\ and \n escaped
+        # (a plain record starts with a stat type name, never N).
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
+          case $x in *'
+'*) { printf 'N%s|' "$(stat -c '%F|%s|%a|%u|%g|%Y' -- "$x" 2>/dev/null)"
+                printf '%s\n' "$x" | sed ':a;N;$!ba;s/\\/\\\\/g;s/\n/\\n/g'; } >> "$o" ;; esac
+        done
+        fsq B "$ft" 0
+      elif [ -e "$fa" ]; then fsq P "$ft" 1 ENOTDIR
+      else fsq P "$ft" 1 ENOENT; fi ;;
+    mkdir)
+      if [ "$fb" = 1 ]; then mkdir -p ${fc:+-m "$fc"} -- "$fa" > "$o" 2>&1
+      elif [ -e "$fa" ] || [ -L "$fa" ]; then fsq P "$ft" 1 EEXIST; return
+      else mkdir ${fc:+-m "$fc"} -- "$fa" > "$o" 2>&1; fi
+      fsq B "$ft" $? ;;
+    rm)
+      # Refuse / and anything that resolves to it ("/.", "/..", "//", "/a/..").
+      n=0; oIFS=$IFS; IFS=/; set -f
+      for x in $fa; do case $x in ''|.) ;; ..) [ $n -gt 0 ] && n=$((n - 1));; *) n=$((n + 1));; esac; done
+      IFS=$oIFS; set +f
+      [ $n -eq 0 ] && { fsq P "$ft" 1 EINVAL; return; }
+      if [ "$fc" != 1 ] && [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
+      if [ "$fb" != 1 ] && [ -d "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 EISDIR; return; fi
+      r=; [ "$fb" = 1 ] && r=-r
+      rm -f $r -- "$fa" > "$o" 2>&1; fsq B "$ft" $? ;;
+    rename)
+      case $fb in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac
+      if [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
+      mv -f -T -- "$fa" "$fb" > "$o" 2>&1; fsq B "$ft" $? ;;
+    wbeg)
+      d=${fa%/*}; d=${d:-/}; s=ok wt=
+      [ "$fc" = 1 ] && [ ! -d "$d" ] && mkdir -p -- "$d" 2>/dev/null
+      if [ ! -d "$d" ]; then s=ENOENT; elif [ -d "$fa" ]; then s=EISDIR; else
+        # Unpredictable name, created O_EXCL by mktemp (never follows a planted link).
+        wt=$(mktemp -p "$d" ".inbash-w$ft.XXXXXX" 2>/dev/null) && [ -f "$wt" ] && [ ! -L "$wt" ] || { s=EIO; wt="$d/.inbash-w$ft"; }
+      fi
+      printf '%s\n%s\n%s\n%s\n' "$s" "${wt:-$d/.inbash-w$ft}" "$fa" "$fb" > "$R/fs.$ft.w" ;;
+    wsync)
+      s=EPROTO; IFS= read -r s 2>/dev/null < "$R/fs.$fa.w"
+      if [ -f "$R/fs.$fa.e" ]; then fsq P "$ft" 1 ENOSPC; elif [ "$s" = ok ]; then fsq P "$ft" 0; else fsq P "$ft" 1 "$s"; fi ;;
+    wend|wabort)
+      s=EPROTO tmp= tgt= m=
+      { IFS= read -r s; IFS= read -r tmp; IFS= read -r tgt; IFS= read -r m; } 2>/dev/null < "$R/fs.$ft.w"
+      [ -f "$R/fs.$ft.e" ] && s=ENOSPC
+      rm -f "$R/fs.$ft.w" "$R/fs.$ft.e"
+      if [ "$fv" = wabort ] || [ "$s" != ok ]; then
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        [ "$fv" = wend ] && fsq P "$ft" 1 "$s"
+        return
+      fi
+      [ -z "$m" ] && { m=644; [ -f "$tgt" ] && m=$(stat -c %a -- "$tgt"); }
+      { chmod "$m" -- "$tmp" && mv -f -T -- "$tmp" "$tgt"; } > "$o" 2>&1 || { rm -f -- "$tmp"; fsq B "$ft" 1; return; }
+      fsq P "$ft" 0 ;;
+    watch)
+      [ -e "$fa" ] || { fsq P "$ft" 1 ENOENT; return; }
+      # Own session (setsid execs in place: this subshell is no group leader), so unwatch
+      # and REAP kill inotifyd and its forwarding loop as one group.
+      setsid sh -c 'inotifyd - "$1:nwdmyDM" 2>/dev/null | while IFS= read -r l; do printf '"'"'E %s %s\n'"'"' "$2" "$l" >> "$3"; done' sh "$fa" "$ft" "$Q" < /dev/null > /dev/null 2>&1 &
+      echo $! > "$R/fsw.$ft"
+      fsq P "$ft" 0 ;;
+    unwatch)
+      case $fa in *[!0-9]*|'') fsq P "$ft" 1 EINVAL; return;; esac
+      w=; read -r w 2>/dev/null < "$R/fsw.$fa"; [ -n "$w" ] && kill -TERM -- "-$w" 2>/dev/null
+      rm -f "$R/fsw.$fa"; fsq P "$ft" 0 ;;
+    *) fsq P "$ft" 1 ENOSYS ;;
+  esac
+}
+# FSWD: <len> bytes for write <tag>. The pipeline always consumes exactly <len> bytes
+# from the port, even when the append fails (ENOSPC): port 1 stays in sync.
+fswd() {
+  s=EPROTO tmp=
+  { IFS= read -r s; IFS= read -r tmp; } 2>/dev/null < "$R/fs.$1.w"
+  if [ "$s" = ok ] && [ ! -f "$R/fs.$1.e" ]; then
+    dd bs=65536 iflag=fullblock,count_bytes count="$2" 2>/dev/null | { cat >> "$tmp" || { : > "$R/fs.$1.e"; cat > /dev/null; }; }
+  else
+    dd of=/dev/null bs=65536 iflag=fullblock,count_bytes count="$2" 2>/dev/null
+  fi
+}
+
 # Port 1 reader: every host->guest INB2 frame. A header that does not parse
 # (never expected: only the host writes here) is logged and skipped, and so is a
 # length over the 8 MiB limit (+ the RPCR "<exit>" line), before any dd.
@@ -351,6 +469,10 @@ reader() {
     if [ "$1" != INB2 ] || [ $# -ne 4 ] || [ ${#h} -ne 31 ]; then echo "port1: bad header [$h]" >&2; continue; fi
     case $3:$4 in *[!0-9:]*) echo "port1: bad header [$h]" >&2; continue;; esac
     if [ "$4" -gt $((MAX + 16)) ]; then echo "port1: frame too long [$h]" >&2; continue; fi
+    case $2 in
+      FSWD) fswd "$3" "$4"; continue;;
+      FSRQ) fsrq "$3"; continue;;
+    esac
     # The waiter opens .res only after the wake, so no .part + mv (one fork less).
     t=$R/$3.res
     if [ "$2" = RPCR ]; then
@@ -398,10 +520,40 @@ reader() {
 # Every 64 lines it also removes the files the CLI leaves behind (.q, .n, .res,
 # .q.dd) once their pid is gone, found by .n or .q (a CLI killed before any reply
 # has no .n): one rm for the batch.
+# card FS replies (queued by the reader's fsrq/watchers): one frame, or for R the
+# FSRD chunks then an FSRP "0\n<total bytes>". Each chunk is staged with dd first, so
+# its header length is exact even if the file changes while it is read.
+FSCH=4194304   # FS_CHUNK
+fsw() {
+  case $1 in
+    P) printf 'INB2 FSRP %10s %10s\n%s\n%s' "$2" "$((${#3} + 1 + ${#4}))" "$3" "$4" ;;
+    B) f=$R/fs.$2.o; n=$(wc -c < "$f" 2>/dev/null); n=${n:-0}
+       printf 'INB2 FSRP %10s %10s\n%s\n' "$2" "$((${#3} + 1 + n))" "$3"
+       [ "$n" -gt 0 ] && dd if="$f" bs=65536 2>/dev/null
+       rm -f "$f" ;;
+    R) p=; IFS= read -r p < "$R/fs.$2.p"; rm -f "$R/fs.$2.p"
+       f=$R/fs.$2.r o=0 e=0
+       while :; do
+         b=; dd if="$p" of="$f" bs=65536 iflag=skip_bytes,count_bytes skip=$o count=$FSCH 2>"$f.dd" || { e=1; break; }
+         { read -r _; read -r _; read -r b _; } < "$f.dd"
+         case $b in ''|*[!0-9]*) e=1; break;; esac
+         if [ "$b" -gt 0 ]; then printf 'INB2 FSRD %10s %10s\n' "$2" "$b"; dd if="$f" bs=65536 2>/dev/null; fi
+         o=$((o + b))
+         [ "$b" -lt $FSCH ] && break
+       done
+       rm -f "$f" "$f.dd"
+       if [ $e = 0 ]; then printf 'INB2 FSRP %10s %10s\n0\n%s' "$2" "$((2 + ${#o}))" "$o"
+       else printf 'INB2 FSRP %10s %10s\n1\nEIO' "$2" 5; fi ;;
+    E) f=$R/fse.$2; printf '%s\t%s' "$3" "$4" > "$f"; n=$(wc -c < "$f")
+       printf 'INB2 FSEV %10s %10s\n' "$2" "$n"; dd if="$f" bs=65536 2>/dev/null; rm -f "$f" ;;
+  esac
+}
+
 writer() {
   exec 0<>"$Q" 1>&8 3>&- 5>&- 8>&-
   i=0 k=$SEQ0
   while read -r t n c cu; do
+    case $t in P|B|R|E) fsw "$t" "$n" "$c" "$cu"; continue;; esac
     case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
     if [ -z "$c" ]; then
       # Root CLI (app trust): byte-identical to v2 (tag = CLI pid, unprefixed payload).
@@ -475,6 +627,8 @@ do_reap() {
   for x in "$@"; do case $x in -*) ;; *) ipcclean "$x";; esac; done
   if [ $# -gt 0 ]; then shift; ufind \( "$@" \); fi
   for x in "$C"/*; do [ -d "$x" ] && umount -l "$x" 2>/dev/null; done
+  # card FS: watchers die with the host listeners they fed (their own session groups).
+  for x in "$R"/fsw.*; do w=; read -r w 2>/dev/null < "$x"; [ -n "$w" ] && kill -TERM -- "-$w" 2>/dev/null; done
   rm -rf "$P"/* "$R"/* "$D"/put/* "$C"/* "$S"/* "$T"/* "$U"/*
   for x in $qs; do echo "q reap" > "$U/$x"; echo "quarantine $x: processes survived reap" >&2; done
   emit ACK reap

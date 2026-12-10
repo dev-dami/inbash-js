@@ -199,6 +199,8 @@ export interface Guest {
   readonly put: (path: string, data: Uint8Array | string, mode?: number) => Promise<void>;
   readonly onRpc: (handler: (call: GuestRpcCall) => Promise<GuestRpcResult>) => Unsubscribe;
   readonly stats: () => { readonly frames: number; readonly noise: number; readonly running: number };
+  /** card FS: file operations as root over port 1 (protocol v2 agents). */
+  readonly fs?: GuestFs;
 }
 
 export interface AgentGuestOptions {
@@ -227,7 +229,38 @@ const utf8d = new TextDecoder();
 
 /** INB2 header bytes (protocol v2, port 1). */
 export const INB2_HEADER_BYTES = 32;
-const INB2_RPC = /^INB2 (RPCQ|RPCA) ( *[0-9]{1,10}) ( *[0-9]{1,10})\n$/;
+const INB2_RPC = /^INB2 (RPCQ|RPCA|FSRD|FSRP|FSEV) ( *[0-9]{1,10}) ( *[0-9]{1,10})\n$/;
+/** Largest FSWD payload the host sends (card FS); the guest stages FSRD chunks of this size too. */
+export const FS_CHUNK: number = 4 * 1024 * 1024;
+
+/**
+ * card FS: host-initiated file operations on port 1, for trusted host code (`runtime.fs`).
+ * They run as root in the guest. Frames (same 32-byte INB2 header, tag = a host sequence):
+ *   FSRQ (host -> guest): "<verb> <argc>\n" then argc lines (no NUL or newline in any arg).
+ *        Verbs: read p | stat p | list p | mkdir p rec mode | rm p rec force | rename a b |
+ *        wbeg p mode mkdirp | wend | wabort | watch p | unwatch <watch tag>.
+ *   FSWD (host -> guest): raw bytes appended to the temp file of write <tag> (between
+ *        wbeg and wend; wend renames it over the target, so a write is atomic).
+ *   FSRD (guest -> host): a chunk of a `read` reply's file bytes (<= FS_CHUNK).
+ *   FSRP (guest -> host): the reply, "<exit>\n<body>" (exit 1: body = error code/message).
+ *   FSEV (guest -> host, tag = the watch's tag): "<inotifyd letters>\t<dir>[\t<name>]".
+ * wbeg, wabort and FSWD get no reply; every other FSRQ gets exactly one FSRP.
+ */
+export interface GuestFsReply {
+  readonly exit: number;
+  readonly body: Uint8Array;
+}
+export interface GuestFs {
+  /** One FSRQ; resolves with its FSRP. FSRD chunks that precede it go to `onData`. */
+  readonly call: (verb: string, args: readonly string[], onData?: (bytes: Uint8Array) => void) => Promise<GuestFsReply>;
+  /** wbeg, FSWD per chunk (split at FS_CHUNK; the next chunk is pulled after the last is sent), wend. */
+  readonly write: (path: string, mode: string, mkdirp: boolean, chunks: AsyncIterable<Uint8Array>) => Promise<GuestFsReply>;
+  /** inotifyd on `path`: listener(letters, path) per event until stop(). */
+  readonly watch: (
+    path: string,
+    listener: (letters: string, path: string) => void,
+  ) => { readonly ready: Promise<GuestFsReply>; readonly stop: () => void };
+}
 const USAGE = [
   "usage: inbash store get <ns> <key>",
   "usage: inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string",
@@ -481,6 +514,10 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     rpcBody = null;
     h2n = 0;
     q2 = null;
+    // REAP removed every fs temp/state file and watcher in the guest: settle what waits on them.
+    for (const p of fsPending.values()) p.reject(new Error("fs: the guest agent was reset"));
+    fsPending.clear();
+    fsWatch.clear();
   }
   const isCount = (s: string | undefined): boolean => s !== undefined && /^[0-9]{1,10}$/.test(s);
   const deliver = (id: string, stream: "stdout" | "stderr", bytes: Uint8Array, offset: number): void => {
@@ -557,7 +594,92 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
   // Port 1 (protocol v2): INB2 RPCQ frames. `q2.bytes` null = a too-large payload being skipped.
   const h2 = new Uint8Array(INB2_HEADER_BYTES);
   let h2n = 0;
-  let q2: { tag: string; stamped: boolean; bytes: Uint8Array | null; got: number; len: number } | null = null;
+  let q2: { tag: string; type: string; stamped: boolean; bytes: Uint8Array | null; got: number; len: number } | null = null;
+
+  // card FS (see GuestFs): pending FSRQ replies and live watches, by tag.
+  let fsTag = 0;
+  const fsPending = new Map<
+    string,
+    { readonly onData?: (bytes: Uint8Array) => void; readonly resolve: (r: GuestFsReply) => void; readonly reject: (e: Error) => void }
+  >();
+  const fsWatch = new Map<string, (letters: string, path: string) => void>();
+  /** Header and payload as two bulkWrites issued in the same tick: written contiguously (call order). */
+  const fsFrame = (type: string, tag: string, payload: Uint8Array): Promise<void> => {
+    const head = driver.bulkWrite(1, utf8.encode(`INB2 ${type} ${tag.padStart(10)} ${String(payload.length).padStart(10)}\n`));
+    return payload.length === 0 ? head : Promise.all([head, driver.bulkWrite(1, payload)]).then(() => undefined);
+  };
+  const fsSend = (tag: string, verb: string, args: readonly string[]): Promise<void> => {
+    for (const a of args) if (/[\n\0]/.test(a)) throw new Error(`fs: argument contains NUL or newline: ${JSON.stringify(a)}`);
+    return fsFrame("FSRQ", tag, utf8.encode(`${verb} ${args.length}\n${args.map((a) => `${a}\n`).join("")}`));
+  };
+  const fsAwait = (tag: string, onData?: (bytes: Uint8Array) => void): Promise<GuestFsReply> =>
+    new Promise<GuestFsReply>((resolve, reject) => fsPending.set(tag, { ...(onData ? { onData } : {}), resolve, reject }));
+  const fsCall = (tag: string, verb: string, args: readonly string[], onData?: (bytes: Uint8Array) => void): Promise<GuestFsReply> => {
+    const reply = fsAwait(tag, onData);
+    try {
+      fsSend(tag, verb, args).catch((e: unknown) => fsPending.get(tag)?.reject(e instanceof Error ? e : new Error(String(e))));
+    } catch (e) {
+      fsPending.delete(tag);
+      return Promise.reject(e);
+    }
+    return reply;
+  };
+  const fs: GuestFs = {
+    call: (verb, args, onData) => fsCall(String(++fsTag), verb, args, onData),
+    async write(path, mode, mkdirp, chunks) {
+      const tag = String(++fsTag);
+      const reply = fsAwait(tag);
+      reply.catch(() => {});
+      try {
+        await fsSend(tag, "wbeg", [path, mode, mkdirp ? "1" : "0"]);
+        let sent = 0;
+        for await (const c of chunks) {
+          for (let o = 0; o < c.length; o += FS_CHUNK) {
+            await fsFrame("FSWD", tag, c.subarray(o, o + FS_CHUNK));
+            // Ack every 16 MiB: a failed append (ENOSPC) aborts early instead of at wend.
+            if ((sent += Math.min(FS_CHUNK, c.length - o)) >= 16 * 1024 * 1024) {
+              sent = 0;
+              const a = await fsCall(String(++fsTag), "wsync", [tag]);
+              if (a.exit !== 0) throw new Error(`fs: write failed: ${utf8d.decode(a.body)}`);
+            }
+          }
+        }
+      } catch (e) {
+        fsPending.delete(tag);
+        fsSend(tag, "wabort", []).catch(() => {});
+        throw e;
+      }
+      await fsSend(tag, "wend", []);
+      return reply;
+    },
+    watch(path, listener) {
+      const tag = String(++fsTag);
+      fsWatch.set(tag, listener);
+      const ready = fsCall(tag, "watch", [path]);
+      ready.then((r) => r.exit === 0 || fsWatch.delete(tag), () => fsWatch.delete(tag));
+      return {
+        ready,
+        stop: () => {
+          if (!fsWatch.delete(tag)) return;
+          fsCall(String(++fsTag), "unwatch", [tag]).catch(() => {});
+        },
+      };
+    },
+  };
+  const endFs = (type: string, tag: string, payload: Uint8Array): void => {
+    if (type === "FSEV") {
+      const [letters = "", dir = "", name] = utf8d.decode(payload).split("\t");
+      fsWatch.get(tag)?.(letters, name === undefined ? dir : `${dir === "/" ? "" : dir}/${name}`);
+      return;
+    }
+    const p = fsPending.get(tag);
+    if (!p) return;
+    if (type === "FSRD") return p.onData?.(payload);
+    fsPending.delete(tag);
+    const nl = payload.indexOf(0x0a);
+    const exit = Number(utf8d.decode(payload.subarray(0, nl < 0 ? payload.length : nl)));
+    p.resolve({ exit: Number.isInteger(exit) ? exit : 2, body: nl < 0 ? new Uint8Array(0) : payload.subarray(nl + 1) });
+  };
   const sendRpcr = (tag: string, exit: number, text: string): Promise<void> => driver.bulkWrite(1, rpcrFrame(tag, exit, text));
   const answerRpcq = async (tag: string, payload: Uint8Array, stamped: boolean): Promise<void> => {
     let p = 0;
@@ -595,8 +717,10 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     const { exit, text } = formatReply(result, mapped.format);
     return sendRpcr(tag, exit, text);
   };
-  const endRpcq = (q: { tag: string; stamped: boolean; bytes: Uint8Array | null }): void => {
-    if (q.bytes !== null) answerRpcq(q.tag, q.bytes, q.stamped).catch(() => {});
+  const endRpcq = (q: { tag: string; type: string; stamped: boolean; bytes: Uint8Array | null }): void => {
+    if (q.bytes === null) return;
+    if (q.type.startsWith("FS")) endFs(q.type, q.tag, q.bytes);
+    else answerRpcq(q.tag, q.bytes, q.stamped).catch(() => {});
   };
   driver.onBulk((bytes) => {
     let i = 0;
@@ -632,15 +756,16 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       }
       h2n = 0;
       frames++;
-      const stamped = m[1] === "RPCA";
+      const type = m[1]!;
+      const stamped = type === "RPCA";
       const tag = m[2]!.trim();
       const len = Number(m[3]!.trim());
       if (len > MAX_RPC_BYTES) {
-        // Refuse before allocating; skip the payload.
-        sendRpcr(tag, 1, `inbash: too-large: request of ${len} bytes exceeds ${MAX_RPC_BYTES}\n`).catch(() => {});
-        q2 = { tag, stamped, bytes: null, got: 0, len };
+        // Refuse before allocating; skip the payload. (FS frames are never this long: FS_CHUNK.)
+        if (!type.startsWith("FS")) sendRpcr(tag, 1, `inbash: too-large: request of ${len} bytes exceeds ${MAX_RPC_BYTES}\n`).catch(() => {});
+        q2 = { tag, type, stamped, bytes: null, got: 0, len };
       } else {
-        q2 = { tag, stamped, bytes: new Uint8Array(len), got: 0, len };
+        q2 = { tag, type, stamped, bytes: new Uint8Array(len), got: 0, len };
         if (len === 0) {
           const q = q2;
           q2 = null;
@@ -762,5 +887,6 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       };
     },
     stats: () => ({ frames, noise, running: procs.size }),
+    fs,
   };
 }

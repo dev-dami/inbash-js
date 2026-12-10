@@ -255,6 +255,7 @@ export class FakeRuntime implements InbashRuntime {
   readonly net: InbashRuntime["net"] = { fetch: notUsed, policy: notUsed, setPolicy: notUsed, list: notUsed, observe: notUsed };
   readonly dispatch: InbashRuntime["dispatch"] = notUsed;
   readonly persist: InbashRuntime["persist"] = notUsed;
+  readonly fs: InbashRuntime["fs"] = { readFile: notUsed as InbashRuntime["fs"]["readFile"], writeFile: notUsed, list: notUsed, stat: notUsed, mkdir: notUsed, rm: notUsed, rename: notUsed, watch: notUsed };
   shutdowns: number = 0;
   /** Set to a promise to make `shutdown` slow; it resolves (or rejects) when that does. */
   shutdownGate: Promise<void> | undefined = undefined;

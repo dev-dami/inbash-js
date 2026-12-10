@@ -21,6 +21,7 @@ import type { SnapshotMode } from "../../rootfs/snapshot.ts";
 import type { Db } from "../db/index.ts";
 import type { CronController } from "../cron.ts";
 import type { NetController, NetPolicy } from "../network.ts";
+import type { FsApi } from "../fs.ts";
 import type { ExecController } from "../process.ts";
 import type { StoreController } from "../storage.ts";
 
@@ -79,6 +80,8 @@ export interface Runtime {
   readonly cron: CronController;
   readonly store: StoreController;
   readonly net: NetController;
+  /** File operations for trusted host code (ARCHITECTURE.md §12). Follower tabs: not available. */
+  readonly fs: FsApi;
 
   /** The funnel every method above goes through. */
   readonly dispatch: (op: Op) => Promise<OpResult>;
