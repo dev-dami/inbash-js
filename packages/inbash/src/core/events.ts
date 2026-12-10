@@ -49,6 +49,14 @@ export interface EventMap {
   "request.sent": { readonly method: string; readonly url: string };
   "request.response": { readonly httpStatus: number; readonly cache: CacheOutcome; readonly bytes: number };
   "request.blocked": { readonly url: string; readonly rule: string };
+
+  /**
+   * Synthetic, never committed: events `from..to` (inclusive) are no longer
+   * retained, so a reader asking for them gets this marker instead of a silent
+   * hole. Its `seq` is `to` and its `source` is `machine:main`. It is delivered
+   * whatever the subscriber's filter.
+   */
+  "stream.gap": { readonly from: number; readonly to: number };
 }
 
 export type EventType = keyof EventMap;
@@ -76,7 +84,8 @@ export interface EventStream {
   /**
    * Live subscription. With `since`, first replays retained events with
    * `seq > since` in order, then continues live with no gap or duplicate.
-   * Events older than the ring are not replayed; read them with `history`.
+   * If `since` is older than the ring, a `stream.gap` event naming the lost
+   * range comes first; read those events from `history` if the store kept them.
    */
   readonly subscribe: (
     listener: (event: RuntimeEvent) => void,
@@ -84,7 +93,10 @@ export interface EventStream {
   ) => Unsubscribe;
   /** Retained events, oldest first. The ring is bounded (`BootOptions.events.retain`). */
   readonly tail: (limit: number, filter?: EventFilter) => readonly RuntimeEvent[];
-  /** Persisted log (SQLite `events` table) for audit; survives reloads within retention. */
+  /**
+   * Persisted log (SQLite `events` table) for audit; survives reloads within retention.
+   * When `after` is older than what is retained, the result starts with a `stream.gap`.
+   */
   readonly history: (query: { readonly after?: number; readonly limit: number; readonly filter?: EventFilter }) => Promise<readonly RuntimeEvent[]>;
 }
 
@@ -115,8 +127,22 @@ interface Subscriber {
   closed: boolean;
 }
 
-export function createEventLog(retain: number): EventLog {
+export interface EventLogOptions {
+  readonly now?: () => number;
+  /** Where listener errors go. They are never rethrown. */
+  readonly onError?: (error: unknown) => void;
+}
+
+/** Default error report: `reportError` where it exists, else `console.error`. */
+export function defaultOnError(error: unknown): void {
+  if (typeof globalThis.reportError === "function") globalThis.reportError(error);
+  else console.error(error);
+}
+
+export function createEventLog(retain: number, options: EventLogOptions = {}): EventLog {
   const size = Math.max(1, retain);
+  const now = options.now ?? Date.now;
+  const onError = options.onError ?? defaultOnError;
   const ring: RuntimeEvent[] = [];
   const subscribers = new Set<Subscriber>();
   let last = 0;
@@ -128,19 +154,34 @@ export function createEventLog(retain: number): EventLog {
     if (sub.closed || event.seq <= sub.last) return;
     sub.last = event.seq;
     if (sub.filter && !matches(event, sub.filter)) return;
+    call(sub, event);
+  };
+
+  const call = (sub: Subscriber, event: RuntimeEvent): void => {
     try {
       sub.listener(event);
     } catch (error) {
-      queueMicrotask(() => {
-        throw error;
-      });
+      onError(error);
     }
+  };
+
+  /** A `stream.gap` for `after+1 .. oldest-1`, or null when nothing was lost. */
+  const gapAfter = (after: number): RuntimeEvent | null => {
+    const from = after + 1;
+    const to = Math.min(oldest(), last + 1) - 1;
+    if (from > to) return null;
+    return Object.freeze({ seq: to, at: now(), source: "machine:main", type: "stream.gap", data: Object.freeze({ from, to }) });
   };
 
   const stream: EventStream = {
     seq: () => last,
     subscribe(listener, options = {}) {
       const sub: Subscriber = { listener, filter: options.filter, last: options.since ?? last, closed: false };
+      const gap = gapAfter(sub.last);
+      if (gap) {
+        sub.last = gap.seq;
+        call(sub, gap);
+      }
       // `last` is re-read every step: a listener may commit while we replay.
       for (let seq = Math.max(sub.last + 1, oldest()); seq <= last && !sub.closed; seq++) {
         const event = at(seq);
@@ -163,6 +204,8 @@ export function createEventLog(retain: number): EventLog {
     // Without a durable store the history is the ring. The boot card wires SQLite.
     history({ after = 0, limit, filter }) {
       const out: RuntimeEvent[] = [];
+      const gap = limit > 0 ? gapAfter(after) : null;
+      if (gap) out.push(gap);
       for (let seq = Math.max(after + 1, oldest()); seq <= last && out.length < limit; seq++) {
         const event = at(seq);
         if (event && (!filter || matches(event, filter))) out.push(event);

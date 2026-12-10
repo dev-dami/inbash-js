@@ -1,5 +1,5 @@
 import { ControllerMachine } from "../../src/core/machine.ts";
-import type { Caps, ControllerId, StoreDetail } from "../../src/core/controller.ts";
+import type { Caps, ControllerId, StoreDetail, Verb } from "../../src/core/controller.ts";
 import type { PendingEvent, StateWriter } from "../../src/core/state.ts";
 
 export const STORE_CAPS: Caps<"store"> = { start: "open", pause: "freeze-writes", resume: "thaw", cancel: "close" };
@@ -11,7 +11,7 @@ export class TestStore extends ControllerMachine<"store"> {
     super(state, { id: `store:${name}`, kind: "store", caps: options.caps ?? STORE_CAPS, parent: options.parent ?? null, label: name, detail });
   }
 
-  protected effect(): void {}
+  protected effect(_verb: Verb, _reason: string | null): void | Promise<void> {}
 
   get log(): StateWriter["events"] {
     return this.state.events;

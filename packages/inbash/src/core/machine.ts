@@ -4,16 +4,21 @@
  * supplies only `effect`, the kind-specific work behind a verb. The base owns
  * the rules:
  *
- *   verb(reason)  ->  caps check ("unsupported"), TRANSITIONS check ("invalid-transition"),
- *                     cancel: cascade to live children first,
+ *   verb(reason)  ->  caps check ("unsupported"), in-flight check and TRANSITIONS check
+ *                     ("invalid-transition"), take the in-flight slot,
+ *                     cancel: cascade to live children first (all settle; failures are
+ *                     reported in the commit's `error`, code "cascade"),
  *                     await effect(verb), re-check, commit + `controller.transition`,
- *                     resolve with the committed snapshot.
+ *                     free the slot, resolve with the committed snapshot.
+ *
+ * One verb runs at a time per controller: a verb called while another is in
+ * flight rejects `invalid-transition` at once and never runs its effect.
  *
  * Work that ends on its own (a process exits, a request completes) calls
  * `finish`. Detail changes go through `update`. Both commit through RuntimeState.
  */
 import type { Command } from "./command.ts";
-import { ControllerError, TRANSITIONS, isTerminal } from "./controller.ts";
+import { ControllerError, TRANSITIONS, isTerminal, serializeError } from "./controller.ts";
 import type { Caps, Controller, ControllerId, DetailOf, Kind, Listener, SerializedError, Snapshot, Unsubscribe, Verb } from "./controller.ts";
 import type { PendingEvent, StateWriter } from "./state.ts";
 
@@ -41,6 +46,8 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
   readonly observe: (listener: Listener<Snapshot<K>>) => Unsubscribe;
   protected readonly state: StateWriter;
   #snapshot: Snapshot<K>;
+  /** The verb whose effect is running, if any. */
+  #inflight: Verb | null = null;
 
   constructor(state: StateWriter, init: MachineInit<K>) {
     this.state = state;
@@ -96,14 +103,22 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
   #verb(verb: Verb): (reason?: string) => Promise<Snapshot<K>> {
     return async (reason) => {
       this.#check(verb);
-      if (verb === "cancel") await this.#cascade(reason);
-      await this.effect(verb, reason ?? null);
-      this.#check(verb);
-      const from = this.#snapshot.status;
-      const { to } = TRANSITIONS[verb];
-      return this.update({ status: to, error: null }, [
-        { type: "controller.transition", data: { verb, from, to, reason: reason ?? null, error: null } },
-      ]);
+      if (this.#inflight !== null) {
+        throw new ControllerError("invalid-transition", this.id, `cannot ${verb} ${this.id}: ${this.#inflight} is in flight`);
+      }
+      this.#inflight = verb;
+      try {
+        const error = verb === "cancel" ? await this.#cascade(reason) : null;
+        await this.effect(verb, reason ?? null);
+        this.#check(verb);
+        const from = this.#snapshot.status;
+        const { to } = TRANSITIONS[verb];
+        return this.update({ status: to, error }, [
+          { type: "controller.transition", data: { verb, from, to, reason: reason ?? null, error } },
+        ]);
+      } finally {
+        this.#inflight = null;
+      }
     };
   }
 
@@ -115,15 +130,22 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
     }
   }
 
-  async #cascade(reason: string | undefined): Promise<void> {
+  /**
+   * Cancel every live child and wait for all of them to settle. A child that
+   * ended (or is busy) meanwhile is fine; any other failure is collected, and
+   * the parent still cancels, carrying them as one SerializedError (code "cascade").
+   */
+  async #cascade(reason: string | undefined): Promise<SerializedError | null> {
     const live = this.state.children(this.id).filter((child) => !isTerminal(child.inspect().status) && child.caps.cancel !== false);
-    await Promise.all(
-      live.map((child) =>
-        child.cancel(reason).catch((error: unknown) => {
-          // A child that ended while we cascaded is fine; anything else is not.
-          if (!(error instanceof ControllerError && error.code === "invalid-transition")) throw error;
-        }),
-      ),
-    );
+    const results = await Promise.allSettled(live.map((child) => child.cancel(reason)));
+    const failures: string[] = [];
+    results.forEach((result, i) => {
+      if (result.status === "fulfilled") return;
+      const error: unknown = result.reason;
+      if (error instanceof ControllerError && error.code === "invalid-transition") return;
+      failures.push(`${live[i]!.id}: ${serializeError(error).message}`);
+    });
+    if (failures.length === 0) return null;
+    return { name: "AggregateError", code: "cascade", message: `cancel cascade failed for ${failures.length} child(ren): ${failures.join("; ")}` };
   }
 }

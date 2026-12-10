@@ -12,6 +12,15 @@
  * Composition happens by nesting a Script as an arg (it splices in already
  * rendered and quoted).
  *
+ * Every string (args, template text, cwd, env values) must be well-formed
+ * UTF-16 with no NUL; a lone surrogate or NUL throws `CommandError("bad-arg")`.
+ * An empty `cwd` is also `bad-arg`.
+ *
+ * Quoting stops the shell from reading a value as syntax; it does not stop the
+ * *program* from reading a value that starts with `-` as an option. Guarding
+ * against option injection is the caller's job: put `--` before untrusted
+ * operands (`` sh`rm -- ${path}` ``, `argv("grep", "--", pattern, file)`).
+ *
  * Quoting happens once, at the render edge (`render`), right before the host
  * sends it to the guest (`RUN <id> <b64 script>`). Nothing upstream ever holds a glued string.
  *
@@ -26,7 +35,7 @@ export type ShArg = string | number | readonly (string | number)[] | Script;
 export type Env = Readonly<Record<string, string>>;
 
 interface CommandBase {
-  /** Working directory inside the guest. Default `/root`. */
+  /** Working directory inside the guest. Default `/root`. Must not be empty. */
   readonly cwd?: string;
   /** Environment additions. Never inherits host env. */
   readonly env?: Env;
@@ -70,7 +79,7 @@ export type CommandInput = Command | string;
  * carry cwd/env/stdin of its own). Template text is kept raw, as written
  * (`` sh`printf '%s\n'` `` keeps the backslash for the shell), like `String.raw`.
  * `null`, `undefined`, booleans, objects, functions, non-finite numbers and
- * strings containing NUL throw `CommandError("bad-arg")`.
+ * strings containing NUL or a lone surrogate throw `CommandError("bad-arg")`.
  */
 export function sh(strings: TemplateStringsArray, ...values: readonly ShArg[]): Script {
   return checked({ kind: "script", template: [...strings.raw], args: values.map(hole) });
@@ -118,7 +127,8 @@ export function render(command: Command): string {
 
 /** POSIX single-quote one word. Exposed for tests and the guest CLI. */
 export function quote(word: string): string {
-  if (word.includes("\0")) throw new CommandError("bad-arg", "an argument contains a NUL byte");
+  const p = text(word, "an argument");
+  if (p) throw new CommandError(...p);
   return `'${word.replaceAll("'", "'\\''")}'`;
 }
 
@@ -181,7 +191,8 @@ function hole(value: unknown): ScriptArg {
 function word(value: unknown): string {
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   if (typeof value === "string") {
-    if (value.includes("\0")) throw new CommandError("bad-arg", "an argument contains a NUL byte");
+    const p = text(value, "an argument");
+    if (p) throw new CommandError(...p);
     return value;
   }
   throw new CommandError("bad-arg", `cannot use ${value === null ? "null" : typeof value} ${String(value)} as an argument`);
@@ -210,6 +221,7 @@ function problem(value: unknown, nested = false): Problem | null {
   if (cwd !== undefined) {
     const p = text(cwd, "cwd");
     if (p) return p;
+    if (cwd === "") return ["bad-arg", "cwd must not be empty"];
   }
   if (stdin !== undefined && typeof stdin !== "string") return ["bad-shape", "stdin must be a string"];
   if (env !== undefined) {
@@ -253,5 +265,12 @@ function scriptProblem(template: unknown, args: unknown): Problem | null {
 function text(value: unknown, what: string): Problem | null {
   if (typeof value !== "string") return ["bad-shape", `${what} must be a string`];
   if (value.includes("\0")) return ["bad-arg", `${what} contains a NUL byte`];
+  if (!wellFormed(value)) return ["bad-arg", `${what} contains a lone surrogate`];
   return null;
+}
+
+/** `String.prototype.isWellFormed` (ES2024), with a `u`-regex fallback for older engines. */
+function wellFormed(value: string): boolean {
+  const native = (value as { isWellFormed?: () => boolean }).isWellFormed;
+  return typeof native === "function" ? native.call(value) : !/[\uD800-\uDFFF]/u.test(value);
 }

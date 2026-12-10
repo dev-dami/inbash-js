@@ -31,7 +31,8 @@ function rng(seed: number): () => number {
   };
 }
 
-const NASTY = ["'", '"', "\n", "$", "`", "\\", " ", "*", "?", "-", "~", "#", ";", "&", "|", "(", ")", "{", "}", "!", "\t", "\r", "%", "\x7f", "\xff", "$(id)", "'\\''"];
+const ASTRAL = ["\u{1F600}", "\u{1D54F}", "\u{10348}", "\u{1F468}\u200D\u{1F469}", "\u{10FFFD}"];
+const NASTY = [...ASTRAL, "'", '"', "\n", "$", "`", "\\", " ", "*", "?", "-", "~", "#", ";", "&", "|", "(", ")", "{", "}", "!", "\t", "\r", "%", "\x7f", "\xff", "$(id)", "'\\''"];
 
 function randomWord(rand: () => number): string {
   const len = Math.floor(rand() * 24);
@@ -59,47 +60,54 @@ function runWords(source: string, cwd?: string): Buffer[] {
 
 const bytes = (s: string): Buffer => Buffer.from(s, "utf8");
 
+const SEEDS = [0x1b45, 1, 0xdeadbeef, 42, 0x7fffffff, 2026];
+
 group("sh fuzz: rendered scripts round-trip through /bin/sh", () => {
-  it("1,000 random args (bytes 0x01-0xFF, quotes, newlines, $, backticks, arrays, nested Script) arrive byte-exact", () => {
-    const rand = rng(0x1b45);
-    let total = 0;
-    while (total < 1000) {
-      const holes: ShArg[] = [];
-      const expected: string[] = [];
-      const n = 1 + Math.floor(rand() * 12);
-      for (let i = 0; i < n; i++) {
-        const pick = rand();
-        if (pick < 0.6) {
-          const w = randomWord(rand);
-          holes.push(w);
-          expected.push(w);
-        } else if (pick < 0.75) {
-          const n = Math.floor(rand() * 1e6) - 5e5;
-          holes.push(n);
-          expected.push(String(n));
-        } else if (pick < 0.9) {
-          const arr = Array.from({ length: Math.floor(rand() * 4) }, () => randomWord(rand));
-          holes.push(arr);
-          expected.push(...arr);
-        } else {
-          const a = randomWord(rand);
-          const b = [randomWord(rand), randomWord(rand)];
-          holes.push(sh`${a} ${b}`);
-          expected.push(a, ...b);
+  for (const seed of SEEDS) {
+    it(`seed ${seed}: 300 random args (bytes 0x01-0xFF, astral chars, quotes, newlines, $, backticks, arrays, nested Script) arrive byte-exact`, () => {
+      const rand = rng(seed);
+      let total = 0;
+      let astral = 0;
+      while (total < 300) {
+        const holes: ShArg[] = [];
+        const expected: string[] = [];
+        const n = 1 + Math.floor(rand() * 12);
+        for (let i = 0; i < n; i++) {
+          const pick = rand();
+          if (pick < 0.6) {
+            const w = randomWord(rand);
+            holes.push(w);
+            expected.push(w);
+          } else if (pick < 0.75) {
+            const n = Math.floor(rand() * 1e6) - 5e5;
+            holes.push(n);
+            expected.push(String(n));
+          } else if (pick < 0.9) {
+            const arr = Array.from({ length: Math.floor(rand() * 4) }, () => randomWord(rand));
+            holes.push(arr);
+            expected.push(...arr);
+          } else {
+            const a = randomWord(rand);
+            const b = [randomWord(rand), randomWord(rand)];
+            holes.push(sh`${a} ${b}`);
+            expected.push(a, ...b);
+          }
         }
+        total += expected.length;
+        astral += expected.filter((w) => /[\u{10000}-\u{10FFFF}]/u.test(w)).length;
+        // Equivalent to sh`printf '%s\0' ${h0} ${h1} ... ${hn}`.
+        const parts = ["printf '%s\\0' ", ...holes.slice(1).map(() => " "), ""];
+        const cmd = sh(Object.assign([...parts], { raw: parts }) as unknown as TemplateStringsArray, ...holes);
+        if (expected.length === 0) continue;
+        expect(runWords(render(cmd))).toEqual(expected.map(bytes));
+        // The same words through argv.
+        const asArgv = argv("printf", "%s\\0", ...expected);
+        expect(runWords(render(asArgv))).toEqual(expected.map(bytes));
       }
-      total += expected.length;
-      // Equivalent to sh`printf '%s\0' ${h0} ${h1} ... ${hn}`.
-      const parts = ["printf '%s\\0' ", ...holes.slice(1).map(() => " "), ""];
-      const cmd = sh(Object.assign([...parts], { raw: parts }) as unknown as TemplateStringsArray, ...holes);
-      if (expected.length === 0) continue;
-      expect(runWords(render(cmd))).toEqual(expected.map(bytes));
-      // The same words through argv.
-      const asArgv = argv("printf", "%s\\0", ...expected);
-      expect(runWords(render(asArgv))).toEqual(expected.map(bytes));
-    }
-    expect(total).toBeGreaterThanOrEqual(1000);
-  });
+      expect(total).toBeGreaterThanOrEqual(300);
+      expect(astral).toBeGreaterThan(0);
+    });
+  }
 });
 
 group("command data", () => {
@@ -136,6 +144,26 @@ group("command data", () => {
       expect(e).toBeInstanceOf(CommandError);
       expect((e as CommandError).code).toBe("bad-arg");
     }
+  });
+
+  it("rejects empty cwd and lone surrogates with CommandError(bad-arg)", () => {
+    const badArg = expect.objectContaining({ name: "CommandError", code: "bad-arg" });
+    expect(() => withOptions(script("ls"), { cwd: "" })).toThrow(badArg);
+    expect(() => render({ kind: "argv", argv: ["ls"], cwd: "" })).toThrow(badArg);
+    expect(isCommand({ kind: "argv", argv: ["ls"], cwd: "" })).toBe(false);
+    for (const lone of ["\uD800", "a\uDC00b", "\uDBFF", "x\uDFFF"]) {
+      expect(() => sh`echo ${lone}`).toThrow(badArg);
+      expect(() => sh`echo ${["ok", lone]}`).toThrow(badArg);
+      expect(() => argv("echo", lone)).toThrow(badArg);
+      expect(() => argv(lone)).toThrow(badArg);
+      expect(() => quote(lone)).toThrow(badArg);
+      expect(() => withOptions(script("x"), { cwd: `/tmp/${lone}` })).toThrow(badArg);
+      expect(() => withOptions(script("x"), { env: { A: lone } })).toThrow(badArg);
+      expect(() => script(`echo ${lone}`)).toThrow(badArg);
+      expect(isCommand({ kind: "script", template: ["echo ", ""], args: [lone] })).toBe(false);
+    }
+    // A well-formed surrogate pair is fine.
+    expect(render(argv("echo", "\u{1F600}"))).toBe("'echo' '\u{1F600}'");
   });
 
   it("rejects non-values in holes", () => {

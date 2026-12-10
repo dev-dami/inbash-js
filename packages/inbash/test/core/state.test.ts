@@ -119,6 +119,93 @@ describe("RuntimeState", () => {
     expect(state.children("store:p")).toEqual([]);
   });
 
+  it("subscribe({since}) older than the ring delivers stream.gap first, then replays", () => {
+    const state = createState({ retain: 3 });
+    const a = new TestStore(state, "a"); // seq 1
+    for (let i = 0; i < 5; i++) a.write(`k${i}`); // seq 2..6; ring keeps 4..6
+    const got: RuntimeEvent[] = [];
+    state.events.subscribe((e) => got.push(e), { since: 1, filter: { types: ["controller.transition"] } });
+    expect(got).toHaveLength(1);
+    expect(got[0]).toMatchObject({ type: "stream.gap", seq: 3, data: { from: 2, to: 3 } });
+
+    const all: number[] = [];
+    state.events.subscribe((e) => all.push(e.type === "stream.gap" ? -e.data.from : e.seq), { since: 0 });
+    expect(all).toEqual([-1, 4, 5, 6]);
+    a.write("live");
+    expect(all).toEqual([-1, 4, 5, 6, 7]);
+
+    // Within the ring: no gap.
+    const near: string[] = [];
+    state.events.subscribe((e) => near.push(e.type), { since: 4 });
+    expect(near).toEqual(["store.written", "store.written", "store.written"]);
+  });
+
+  it("history older than the ring starts with stream.gap", async () => {
+    const state = createState({ retain: 2 });
+    const a = new TestStore(state, "a");
+    a.write("1");
+    a.write("2");
+    a.write("3"); // seq 1..4; ring keeps 3..4
+    const h = await state.events.history({ after: 0, limit: 10 });
+    expect(h.map((e) => e.type)).toEqual(["stream.gap", "store.written", "store.written"]);
+    expect(h[0]?.data).toEqual({ from: 1, to: 2 });
+    expect((await state.events.history({ after: 2, limit: 10 })).map((e) => e.seq)).toEqual([3, 4]);
+    expect(await state.events.history({ after: 0, limit: 1 })).toHaveLength(1);
+  });
+
+  it("a throwing sink is reported and does not half-commit", () => {
+    const errors: unknown[] = [];
+    const boom = new Error("disk full");
+    const state = createState({ sink: () => { throw boom; }, onError: (e) => errors.push(e) });
+    const seen: number[] = [];
+    state.events.subscribe((e) => seen.push(e.seq));
+    const s = new TestStore(state, "a");
+    s.write("x");
+    expect(s.inspect().detail.keys).toBe(1);
+    expect(state.getSnapshot().seq).toBe(2);
+    expect(seen).toEqual([1, 2]);
+    expect(errors).toEqual([boom, boom]);
+  });
+
+  it("listener errors go to onError, never rethrown; other listeners still run", () => {
+    const errors: unknown[] = [];
+    const state = createState({ onError: (e) => errors.push(e) });
+    const s = new TestStore(state, "a");
+    const bad = new Error("listener");
+    const order: string[] = [];
+    state.subscribe(() => { throw bad; });
+    state.subscribe(() => order.push("state"));
+    s.observe(() => { throw bad; });
+    state.events.subscribe(() => { throw bad; });
+    state.events.subscribe(() => order.push("event"));
+    s.write("x");
+    expect(order).toEqual(["state", "event"]);
+    expect(errors).toEqual([bad, bad, bad]);
+  });
+
+  it("snapshots and the runtime view are read-only", () => {
+    const state = createState();
+    const s = new TestStore(state, "a");
+    const first = s.inspect();
+    expect(Object.isFrozen(first)).toBe(true);
+    s.write("x");
+    expect(Object.isFrozen(s.inspect())).toBe(true);
+    const rt = state.getSnapshot();
+    expect(Object.isFrozen(rt)).toBe(true);
+    expect(() => {
+      (rt as { seq: number }).seq = 0;
+    }).toThrow(TypeError);
+    const controllers = rt.controllers as Map<string, unknown>;
+    expect(() => controllers.set("store:z", {})).toThrow(TypeError);
+    expect(() => controllers.delete("store:a")).toThrow(TypeError);
+    expect(() => controllers.clear()).toThrow(TypeError);
+    expect(rt.controllers.size).toBe(1);
+    expect([...rt.controllers.keys()]).toEqual(["store:a"]);
+    expect(rt.controllers.get("store:a")).toBe(s.inspect());
+    const event = state.events.tail(1)[0]!;
+    expect(Object.isFrozen(event)).toBe(true);
+  });
+
   it("sink mirrors committed events", () => {
     const sunk: number[] = [];
     const state = createState({ sink: (events) => sunk.push(...events.map((e) => e.seq)) });

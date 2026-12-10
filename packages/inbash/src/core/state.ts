@@ -11,10 +11,17 @@
  *
  * A commit made from inside a listener is applied at once but delivered after
  * the delivery in progress, so every listener sees commits in seq order.
+ * Note: a runtime listener receives `getSnapshot()` as of delivery (drain) time,
+ * so when commits nest it may already include later commits than the one being
+ * delivered (`snapshot.seq` >= the event's seq). Controller observers get the
+ * exact snapshot each commit produced.
+ *
+ * Snapshots, events and the runtime view are frozen. Listener and sink errors
+ * go to `StateOptions.onError`; they never stop a commit or other listeners.
  */
 import { ControllerError, isTerminal } from "./controller.ts";
 import type { AnyController, AnySnapshot, Controller, ControllerId, Kind, Listener, Snapshot, Unsubscribe } from "./controller.ts";
-import { createEventLog } from "./events.ts";
+import { createEventLog, defaultOnError } from "./events.ts";
 import type { EventMap, EventStream, EventType, RuntimeEvent } from "./events.ts";
 
 /** Immutable view of everything. New object exactly when `seq` changes (or `evict` drops a controller). */
@@ -63,8 +70,14 @@ export interface StateOptions {
   /** Events kept in memory for `tail` and `subscribe({ since })`. Default 5_000. */
   readonly retain?: number;
   readonly now?: () => number;
-  /** Mirror committed events to durable storage (the SQLite `events` table). */
+  /**
+   * Mirror committed events to durable storage (the SQLite `events` table).
+   * It runs after the commit is applied; if it throws, the error goes to
+   * `onError` and the commit stands (state, ring and listeners stay in step).
+   */
   readonly sink?: (events: readonly RuntimeEvent[]) => void;
+  /** Where listener and sink errors go. Default `globalThis.reportError`, else `console.error`. */
+  readonly onError?: (error: unknown) => void;
 }
 
 interface Entry {
@@ -82,7 +95,8 @@ interface Delivery {
 
 export function createState(options: StateOptions = {}): StateWriter {
   const now = options.now ?? Date.now;
-  const log = createEventLog(options.retain ?? 5_000);
+  const onError = options.onError ?? defaultOnError;
+  const log = createEventLog(options.retain ?? 5_000, { now, onError });
   const entries = new Map<ControllerId, Entry>();
   const kids = new Map<ControllerId, Set<ControllerId>>();
   const listeners = new Set<Listener<RuntimeSnapshot>>();
@@ -92,7 +106,15 @@ export function createState(options: StateOptions = {}): StateWriter {
   let draining = false;
 
   const getSnapshot = (): RuntimeSnapshot =>
-    (view ??= { seq, controllers: new Map([...entries].map(([id, entry]) => [id, entry.snapshot])) });
+    (view ??= Object.freeze({ seq, controllers: readonlyMap(new Map([...entries].map(([id, entry]) => [id, entry.snapshot]))) }));
+
+  const safely = <T>(listener: Listener<T>, value: T): void => {
+    try {
+      listener(value);
+    } catch (error) {
+      onError(error);
+    }
+  };
 
   const entryOf = (id: ControllerId): Entry => {
     const entry = entries.get(id);
@@ -130,11 +152,11 @@ export function createState(options: StateOptions = {}): StateWriter {
     if (pending.length === 0) return entry.snapshot;
     const at = now();
     const source = entry.snapshot.id;
-    const events = pending.map((p) => ({ seq: ++seq, at, source, type: p.type, data: p.data }) as RuntimeEvent);
+    const events = Object.freeze(pending.map((p) => Object.freeze({ seq: ++seq, at, source, type: p.type, data: p.data }) as RuntimeEvent));
     if (changed) {
       const prev = entry.snapshot;
       const since = patch.status !== undefined && patch.status !== prev.status ? at : prev.since;
-      entry.snapshot = { ...prev, since, ...patch, rev: prev.rev + 1, seq } as AnySnapshot;
+      entry.snapshot = Object.freeze({ ...prev, since, ...patch, rev: prev.rev + 1, seq }) as AnySnapshot;
       if (entry.snapshot.parent !== prev.parent) {
         link(prev.parent, source, false);
         link(entry.snapshot.parent, source, true);
@@ -142,7 +164,13 @@ export function createState(options: StateOptions = {}): StateWriter {
     }
     view = null;
     log.append(events);
-    options.sink?.(events);
+    if (options.sink) {
+      try {
+        options.sink(events);
+      } catch (error) {
+        onError(error);
+      }
+    }
     queue.push({ entry, snapshot: changed ? entry.snapshot : null, events });
     drain();
     return entry.snapshot;
@@ -167,7 +195,7 @@ export function createState(options: StateOptions = {}): StateWriter {
     },
     register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
       if (entries.has(controller.id)) throw new Error(`${controller.id} is already registered`);
-      const snapshot = { ...initial, rev: 1, seq: seq + 1, since: now() } as Snapshot<K>;
+      const snapshot = Object.freeze({ ...initial, rev: 1, seq: seq + 1, since: now() }) as Snapshot<K>;
       const entry: Entry = { controller: controller as unknown as AnyController, snapshot: snapshot as AnySnapshot, observers: new Set() };
       entries.set(controller.id, entry);
       link(snapshot.parent, controller.id, true);
@@ -193,12 +221,19 @@ export function createState(options: StateOptions = {}): StateWriter {
   };
 }
 
-function safely<T>(listener: Listener<T>, value: T): void {
-  try {
-    listener(value);
-  } catch (error) {
-    queueMicrotask(() => {
-      throw error;
-    });
-  }
+/** A ReadonlyMap view whose mutators do not exist (calling one throws TypeError). */
+function readonlyMap<K, V>(map: Map<K, V>): ReadonlyMap<K, V> {
+  const view: ReadonlyMap<K, V> = {
+    get: (key) => map.get(key),
+    has: (key) => map.has(key),
+    get size() {
+      return map.size;
+    },
+    forEach: (fn, thisArg?: unknown) => map.forEach((v, k) => fn.call(thisArg, v, k, view)),
+    keys: () => map.keys(),
+    values: () => map.values(),
+    entries: () => map.entries(),
+    [Symbol.iterator]: () => map[Symbol.iterator](),
+  };
+  return Object.freeze(view);
 }

@@ -2,7 +2,28 @@ import { describe, expect, it } from "vitest";
 import { ControllerError, TRANSITIONS, availableVerbs, isTerminal } from "../../src/core/controller.ts";
 import type { Status, Verb } from "../../src/core/controller.ts";
 import { createState } from "../../src/core/state.ts";
-import { STORE_CAPS, TestStore } from "./helpers.ts";
+import type { StateWriter } from "../../src/core/state.ts";
+import { STORE_CAPS, TestStore, tick } from "./helpers.ts";
+
+/** Counts effect runs; each effect waits a few ticks so verbs overlap. */
+class SlowStore extends TestStore {
+  readonly runs: Verb[] = [];
+  protected override async effect(verb: Verb): Promise<void> {
+    this.runs.push(verb);
+    await tick();
+    await tick();
+  }
+}
+
+/** A child whose cancel effect throws. */
+class BrokenStore extends TestStore {
+  constructor(state: StateWriter, name: string, parent: `store:${string}`) {
+    super(state, name, { parent });
+  }
+  protected override effect(verb: Verb): void {
+    if (verb === "cancel") throw new Error(`${this.id} refused`);
+  }
+}
 
 const VERBS: readonly Verb[] = ["start", "pause", "resume", "cancel"];
 const STATUSES: readonly Status[] = ["idle", "running", "paused", "succeeded", "failed", "cancelled"];
@@ -65,6 +86,62 @@ describe("ControllerMachine", () => {
     const snap = await parent.cancel("stop");
     expect(snap.status).toBe("cancelled");
     expect([a, b, grandchild, done].map((c) => c.inspect().status)).toEqual(["cancelled", "cancelled", "cancelled", "succeeded"]);
+  });
+
+  it("two concurrent starts run the effect once; the second rejects invalid-transition at once", async () => {
+    const s = new SlowStore(createState(), "c");
+    const first = s.start();
+    const second = s.start();
+    await expect(second).rejects.toMatchObject({ code: "invalid-transition", target: "store:c" });
+    expect(s.inspect().status).toBe("idle");
+    expect((await first).status).toBe("running");
+    expect(s.runs).toEqual(["start"]);
+    expect(s.log.tail(10).filter((e) => e.type === "controller.transition")).toHaveLength(1);
+  });
+
+  it("two concurrent cancels run the effect once", async () => {
+    const s = new SlowStore(createState(), "c");
+    await s.start();
+    const results = await Promise.allSettled([s.cancel("a"), s.cancel("b")]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect((results[1] as PromiseRejectedResult).reason).toMatchObject({ code: "invalid-transition" });
+    expect(s.runs).toEqual(["start", "cancel"]);
+    expect(s.inspect().status).toBe("cancelled");
+    expect(s.log.tail(10).filter((e) => e.type === "controller.transition")).toHaveLength(2);
+    // The slot frees once the verb settles.
+    const t = new SlowStore(createState(), "t");
+    await t.start();
+    await t.pause();
+    await t.resume();
+    expect(t.runs).toEqual(["start", "pause", "resume"]);
+  });
+
+  it("cancel cascade: a throwing child does not stop siblings; parent commits cancelled and reports the error", async () => {
+    const state = createState();
+    const parent = new TestStore(state, "p");
+    const bad = new BrokenStore(state, "bad", "store:p");
+    const ok = new TestStore(state, "ok", { parent: "store:p" });
+    await Promise.all([parent.start(), bad.start(), ok.start()]);
+
+    const snap = await parent.cancel("stop");
+    expect(snap.status).toBe("cancelled");
+    expect(ok.inspect().status).toBe("cancelled");
+    expect(bad.inspect().status).toBe("running");
+    expect(snap.error).toMatchObject({ code: "cascade" });
+    expect(snap.error?.message).toContain("store:bad refused");
+    const last = parent.log.tail(1)[0];
+    expect(last).toMatchObject({ source: "store:p", type: "controller.transition", data: { verb: "cancel", to: "cancelled" } });
+    expect(last?.data).toHaveProperty("error", snap.error);
+  });
+
+  it("snapshots are frozen", async () => {
+    const s = new TestStore(createState(), "f");
+    const snap = await s.start();
+    expect(Object.isFrozen(snap)).toBe(true);
+    expect(() => {
+      (snap as { status: Status }).status = "failed";
+    }).toThrow(TypeError);
+    expect(s.inspect().status).toBe("running");
   });
 
   it("unsupported verbs reject unsupported", async () => {
