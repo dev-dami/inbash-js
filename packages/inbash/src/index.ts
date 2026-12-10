@@ -41,7 +41,7 @@ export type {
 export { matches } from "./core/events.ts";
 export type { EventFilter, EventMap, EventStream, EventType, RuntimeEvent, RuntimeEventOf } from "./core/events.ts";
 export type { RuntimeSnapshot, RuntimeState } from "./core/state.ts";
-export { isOp } from "./core/ops.ts";
+export { isOp, isEnvelope } from "./core/ops.ts";
 export type { ExecSpec, JobSpec, Json, Op, OpEnvelope, OpName, OpResult, Origin, RequestSpec } from "./core/ops.ts";
 
 export { ExecError } from "./runtime/process.ts";

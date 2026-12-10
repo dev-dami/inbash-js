@@ -13,7 +13,6 @@
  * restore, ~330 ms + SQLite open), then runs cron recovery. In-flight follower
  * controllers fail with ControllerError("leader-lost").
  */
-import type { CommandInput } from "../core/command.ts";
 import type { Controller } from "../core/controller.ts";
 import type { EventStream } from "../core/events.ts";
 import type { Op, OpResult } from "../core/ops.ts";
@@ -24,7 +23,7 @@ import type { ImageSource } from "../rootfs/image.ts";
 import type { SnapshotMode } from "../rootfs/snapshot.ts";
 import type { CronController } from "./cron.ts";
 import type { NetController, NetPolicy } from "./network.ts";
-import type { ExecController, ExecOptions, Process } from "./process.ts";
+import type { ExecController } from "./process.ts";
 import type { StoreController } from "./storage.ts";
 
 export interface BootOptions {
@@ -60,9 +59,8 @@ export interface Runtime {
   readonly state: RuntimeState;
   readonly events: EventStream;
 
-  /** Shorthand for `runtime.process.exec`. */
-  readonly exec: (command: CommandInput, options?: ExecOptions) => Process;
-  readonly process: ExecController;
+  /** Call it to run a command (`runtime.exec("ls")`); `.get/.list/.observe` see every Process. */
+  readonly exec: ExecController;
   readonly cron: CronController;
   readonly store: StoreController;
   readonly net: NetController;
