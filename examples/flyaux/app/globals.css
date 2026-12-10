@@ -23,7 +23,7 @@
   --ib-failed: #b3261e;
   --badge: #0e1116;
   --badge-ink: #f4f4f1;
-  --cols: 120px minmax(120px, 1.4fr) 84px 76px minmax(96px, 1fr) 100px;
+  --cols: 172px minmax(120px, 1.4fr) 84px 76px minmax(96px, 1fr) 100px;
   --sans: "Archivo Variable", "Archivo", system-ui, sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, monospace;
   color-scheme: light;
@@ -327,6 +327,7 @@ legend {
   font: 700 26px/1.1 var(--sans);
   font-stretch: 80%;
   letter-spacing: -0.01em;
+  word-spacing: 0.14em;
 }
 .results h1 span {
   color: var(--ink-2);
@@ -629,7 +630,7 @@ legend {
 }
 .lrow {
   display: grid;
-  grid-template-columns: 34px 40px 112px 1fr;
+  grid-template-columns: 34px 56px 112px 1fr;
   gap: 8px;
 }
 .l-seq,
