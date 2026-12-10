@@ -17,6 +17,6 @@ First release. Peer dependencies: `inbash` ^0.1.0, `react` ^19.
 ### Known limits
 
 - The runtime lives in the browser tab; server rendering shows `fallback` only.
-- Inherits the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), no hosted default image ([#7](https://github.com/dev-dami/inbash-js/issues/7)). See the [full list](https://github.com/dev-dami/inbash-js/blob/main/CHANGELOG.md).
+- Inherits the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), the default image is served from npm via jsDelivr (verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7))). See the [full list](https://github.com/dev-dami/inbash-js/blob/main/CHANGELOG.md).
 
 [0.1.0]: https://github.com/dev-dami/inbash-js/releases/tag/v0.1.0

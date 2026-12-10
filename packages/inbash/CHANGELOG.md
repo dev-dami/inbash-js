@@ -24,7 +24,7 @@ First release.
 - Agent uid pool: 16-run cap and quarantined uids until restart ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
 - v86 has no raw bulk channel; `V86_CAPS.bulk` is false ([#5](https://github.com/dev-dami/inbash-js/issues/5)).
 - The guest `inbash` CLI has no bounded lock wait ([#6](https://github.com/dev-dami/inbash-js/issues/6)).
-- No hosted default Alpine image or golden snapshot ([#7](https://github.com/dev-dami/inbash-js/issues/7)).
+- The default image ships as `@inbash/image` on npm (served via jsDelivr; GitHub release assets are a mirror). Verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7)). No golden snapshot yet.
 - Benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
 - fs watch limits, agent default cwd and docs nits ([#10](https://github.com/dev-dami/inbash-js/issues/10)).
 

@@ -293,6 +293,8 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  packages/image: {}
+
   packages/inbash:
     dependencies:
       '@sqlite.org/sqlite-wasm':

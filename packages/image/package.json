@@ -1,0 +1,40 @@
+{
+  "name": "@inbash/image",
+  "version": "0.1.0",
+  "description": "The default Alpine Linux guest image for inbash (kernel, initrd, BIOS and manifest), served through jsDelivr.",
+  "keywords": [
+    "inbash",
+    "alpine",
+    "v86",
+    "image"
+  ],
+  "homepage": "https://github.com/dev-dami/inbash-js/tree/main/packages/image#readme",
+  "bugs": {
+    "url": "https://github.com/dev-dami/inbash-js/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dev-dami/inbash-js.git",
+    "directory": "packages/image"
+  },
+  "type": "module",
+  "files": [
+    "manifest.json",
+    "vmlinuz",
+    "initrd.gz",
+    "seabios.bin",
+    "vgabios.bin",
+    "PACKAGES.txt",
+    "README.md",
+    "NOTICE",
+    "LICENSE"
+  ],
+  "scripts": {
+    "collect": "node scripts/collect.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}
