@@ -13,8 +13,12 @@
  * committed as a `process.output` event; the ExecResult keeps up to maxBuffer
  * raw bytes per stream and sets `truncated` past that.
  *
+ * A throwing output listener is reported (reportError / console.error) and
+ * skipped; it never blocks later listeners or the result. A truncated buffer is
+ * cut back to a UTF-8 character boundary.
+ *
  * Exit: 0 -> succeeded; non-zero or signal -> failed (code "exit" | "signal" |
- * "timeout"); while a cancel is requested -> the cancel commits `cancelled`.
+ * "timeout"); a process past timeoutMs is always failed "timeout", even on exit 0; while a cancel is requested -> the cancel commits `cancelled`.
  * `down()` (REAP, restore, machine gone) settles a live process as failed,
  * signal KILL, code "machine-down", and ignores any later exit.
  */
@@ -248,16 +252,28 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     if (text === "") return;
     const detail = { ...this.inspect().detail, stdoutBytes: this.#out.stdout.received, stderrBytes: this.#out.stderr.received };
     this.update({ detail }, [{ type: "process.output", data: { stream, text, offset } }]);
-    for (const listener of this.#listeners) listener(stream, text);
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(stream, text);
+      } catch (error) {
+        reportListenerError(error);
+      }
+    }
   }
 
   #onExit(exit: GuestExit): void {
     if (this.#settled) return;
-    for (const stream of ["stdout", "stderr"] as const) {
-      const c = this.#out[stream];
-      this.#emit(stream, c.decoder.decode(), c.received);
+    // Flushing the decoders must never keep the result from settling.
+    try {
+      for (const stream of ["stdout", "stderr"] as const) {
+        const c = this.#out[stream];
+        this.#emit(stream, c.decoder.decode(), c.received);
+      }
+    } catch (error) {
+      reportListenerError(error);
     }
-    const ok = exit.exitCode === 0 && exit.signal === null;
+    // A timed-out process is always failed, even if it exited 0 after the TERM.
+    const ok = exit.exitCode === 0 && exit.signal === null && !this.#timedOut;
     const code = this.#timedOut ? "timeout" : exit.signal !== null ? "signal" : "exit";
     const error: SerializedError | null = ok
       ? null
@@ -288,23 +304,45 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     if (isTerminal(before.status) || cancelOwns) {
       if (all.length > 0) this.update({ detail }, all);
     } else {
-      const ok = exit !== null && exitCode === 0 && signal === null;
+      const ok = exit !== null && exitCode === 0 && signal === null && !this.#timedOut;
       this.finish(ok ? "succeeded" : "failed", error, { detail }, all);
     }
     this.#settleResult({
       exitCode,
       signal,
-      stdout: decode(this.#out.stdout.chunks),
-      stderr: decode(this.#out.stderr.chunks),
+      stdout: decode(this.#out.stdout),
+      stderr: decode(this.#out.stderr),
       truncated: this.#out.stdout.truncated || this.#out.stderr.truncated,
       durationMs,
     });
   }
 }
 
-function decode(chunks: readonly Uint8Array[]): string {
-  const decoder = new TextDecoder();
-  let out = "";
-  for (const chunk of chunks) out += decoder.decode(chunk, { stream: true });
-  return out + decoder.decode();
+/** Decode the kept bytes; a truncated buffer is first cut back to a UTF-8 character boundary. */
+function decode(c: Capture): string {
+  const bytes = new Uint8Array(c.bytes);
+  let at = 0;
+  for (const chunk of c.chunks) {
+    bytes.set(chunk, at);
+    at += chunk.length;
+  }
+  return new TextDecoder().decode(c.truncated ? bytes.subarray(0, completeLength(bytes)) : bytes);
+}
+
+/** Length of `bytes` without a trailing incomplete UTF-8 sequence. */
+function completeLength(bytes: Uint8Array): number {
+  const n = bytes.length;
+  for (let back = 1; back <= Math.min(3, n); back++) {
+    const b = bytes[n - back]!;
+    if ((b & 0xc0) === 0x80) continue; // continuation byte: keep looking for the lead
+    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+    return back < need ? n - back : n;
+  }
+  return n;
+}
+
+function reportListenerError(error: unknown): void {
+  const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
+  if (typeof report === "function") report(error);
+  else console.error(error);
 }

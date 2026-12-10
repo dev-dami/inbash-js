@@ -8,6 +8,21 @@
  *   handler          adopts the parked controller for that envelope id, or builds a
  *                    new one (replay, follower tab, cron), and starts it.
  *
+ * Replay: createDispatch dedupes by envelope id (last 1000), so re-dispatching a
+ * seen envelope returns the first dispatch's promise and never re-enters the
+ * handler (no second spawn). Only an id older than that window replays and builds
+ * a fresh controller. The `pending` entry is deleted when the dispatch promise
+ * settles (resolve or reject), so a handler that is never called leaks nothing.
+ *
+ * Registry: at most the 200 most recent terminal processes are kept (list/get/
+ * observe are bounded); live ones are never pruned.
+ *
+ * One runtime per guest: guest.onRpc is single-handler, so a second runtime on
+ * the same guest would replace this one's RPC router. exec() before the machine
+ * is ready is the boot card's concern (the Runtime queues it); after
+ * machineDown() exec() returns a Process that is already failed "machine-down"
+ * until machineUp().
+ *
  * `start: false` is local-only: it is not part of ExecSpec, so a replayed or
  * forwarded exec op always starts.
  *
@@ -17,7 +32,7 @@
  */
 import { toCommand } from "../../core/command.ts";
 import type { CommandInput } from "../../core/command.ts";
-import { serializeError } from "../../core/controller.ts";
+import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
 import type { ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
 import { envelope } from "../../core/ops.ts";
 import type { Dispatch, ExecSpec, OpHandlers } from "../../core/ops.ts";
@@ -51,9 +66,14 @@ export interface ExecRuntime {
   readonly reap: () => Promise<void>;
   /** Settle every live process (failed, KILL, machine-down) without talking to the guest. */
   readonly machineDown: (message?: string) => void;
+  /** The machine is back (restore finished): exec() works again. */
+  readonly machineUp: () => void;
   /** Detach the RPC router. */
   readonly dispose: () => void;
 }
+
+/** Terminal processes kept in the registry. */
+export const MAX_TERMINAL_PROCESSES = 200;
 
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -73,6 +93,21 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   /** Controllers built by exec() whose envelope has not reached the handler yet. */
   const pending = new Map<string, { readonly proc: ProcessController; readonly start: boolean }>();
 
+  let down = false;
+
+  /** Drop the oldest terminal processes beyond MAX_TERMINAL_PROCESSES. */
+  const prune = (): void => {
+    let terminal = 0;
+    for (const p of processes.values()) if (isTerminal(p.inspect().status)) terminal++;
+    for (const [id, p] of processes) {
+      if (terminal <= MAX_TERMINAL_PROCESSES) break;
+      if (isTerminal(p.inspect().status)) {
+        processes.delete(id);
+        terminal--;
+      }
+    }
+  };
+
   const build = (spec: ExecSpec): ProcessController => {
     const proc = new ProcessController(
       { state, guest, now },
@@ -87,6 +122,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
         ...(spec.timeoutMs !== undefined && { timeoutMs: spec.timeoutMs }),
       },
     );
+    prune();
     processes.set(proc.id, proc);
     return proc;
   };
@@ -95,6 +131,10 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     const { start = true, ...rest } = opts;
     const spec: ExecSpec = { ...stripUndefined(rest), command: toCommand(command) };
     const proc = build(spec);
+    if (down) {
+      proc.fail(new ControllerError("machine-down", proc.id, "the machine is down"));
+      return proc;
+    }
     const env = envelope({ op: "exec", spec }, "local", now());
     pending.set(env.id, { proc, start });
     dispatch(env).then(
@@ -119,7 +159,8 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     let last: readonly Snapshot<"process">[] = [];
     // Read snapshots from the committed RuntimeSnapshot: a controller's own inspect() updates after commit returns.
     return state.subscribe((snap) => {
-      const next = [...processes.keys()].flatMap((id) => (snap.controllers.get(id) as Snapshot<"process"> | undefined) ?? []);
+      prune();
+    const next = [...processes.keys()].flatMap((id) => (snap.controllers.get(id) as Snapshot<"process"> | undefined) ?? []);
       if (next.length === last.length && next.every((s, i) => s === last[i])) return;
       last = next;
       listener(next);
@@ -128,7 +169,10 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
 
   const controller: ExecController = Object.assign(run, {
     get: (id: ControllerId<"process">): Process | undefined => processes.get(id),
-    list: (): readonly Process[] => [...processes.values()],
+    list: (): readonly Process[] => {
+      prune();
+      return [...processes.values()];
+    },
     observe,
   });
 
@@ -149,11 +193,16 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     exec: controller,
     handlers: { exec },
     async reap() {
+      down = true;
       for (const p of all()) p.down("the guest was reaped");
       await guest.reap();
     },
     machineDown(message) {
+      down = true;
       for (const p of all()) p.down(message);
+    },
+    machineUp() {
+      down = false;
     },
     dispose() {
       offRpc();

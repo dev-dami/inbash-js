@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { sh, script, toCommand } from "../../src/core/command.ts";
 import type { Snapshot, Status } from "../../src/core/controller.ts";
 import type { RuntimeEvent } from "../../src/core/events.ts";
-import type { GuestRpc } from "../../src/kernel/guest.ts";
+import { envelope } from "../../src/core/ops.ts";
+import type { Guest, GuestRpc, SpawnHandle } from "../../src/kernel/guest.ts";
 import { ExecError, type Process } from "../../src/runtime/process.ts";
 import { createTestGuest, type TestGuest } from "../../src/testing/index.ts";
 import { harness } from "./helpers.ts";
@@ -371,5 +372,131 @@ describe("exec: machine down", () => {
     await guest.reap();
     await tick();
     expect(p.inspect().rev).toBe(rev);
+  });
+});
+
+/** A guest whose spawned processes emit the given raw byte chunks on stdout, then exit 0. */
+function chunkedGuest(chunks: readonly Uint8Array[]): TestGuest {
+  const base = createTestGuest();
+  return {
+    ...base,
+    spawn: (request: Parameters<Guest["spawn"]>[0]) => {
+      const real = base.spawn(request);
+      const listeners = new Set<(stream: "stdout" | "stderr", bytes: Uint8Array, offset: number) => void>();
+      const handle: SpawnHandle = {
+        id: real.id,
+        pid: real.pid,
+        exit: real.exit.then(async (exit) => {
+          for (const chunk of chunks) for (const l of listeners) l("stdout", chunk, 0);
+          return exit;
+        }),
+        onOutput: (l) => {
+          listeners.add(l);
+          return () => listeners.delete(l);
+        },
+      };
+      return handle;
+    },
+  };
+}
+
+describe("exec: hardening", () => {
+  it("a throwing output listener does not stop later listeners or the result settling", async () => {
+    const guest = createTestGuest();
+    guest.script(script("talk"), { stdout: "hi\n" });
+    const h = harness(guest);
+    const g = globalThis as { reportError?: ((e: unknown) => void) | undefined };
+    const original = g.reportError;
+    const reported = vi.fn();
+    g.reportError = reported;
+    const p = h.runtime.exec("talk");
+    const seen: string[] = [];
+    p.output(() => {
+      throw new Error("listener boom");
+    });
+    p.output((_s, text) => seen.push(text));
+    expect(await p).toMatchObject({ stdout: "hi\n", exitCode: 0 });
+    expect(seen).toEqual(["hi\n"]);
+    expect(p.inspect().status).toBe("succeeded");
+    expect(reported).toHaveBeenCalled();
+    g.reportError = original;
+  });
+
+  it("dispatching the same envelope twice spawns once (dispatch dedupes by id)", async () => {
+    const guest = createTestGuest();
+    guest.script(script("once"), { stdout: "x" });
+    const spawn = vi.spyOn(guest, "spawn");
+    const h = harness(guest);
+    const env = envelope({ op: "exec", spec: { command: toCommand("once") } });
+    const [a, b] = await Promise.all([h.dispatch(env), h.dispatch(env)]);
+    expect(a).toBe(b);
+    await h.dispatch(env);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(h.runtime.exec.list()).toHaveLength(1);
+  });
+
+  it("a process that exits 0 after timeoutMs is still failed with code timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const guest = trapsTerm(createTestGuest());
+    guest.script(script("slow"), { durationMs: 1500, exitCode: 0 });
+    const h = harness(guest);
+    const p = h.runtime.exec("slow", { reject: false, timeoutMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(await p).toMatchObject({ exitCode: 0, signal: null });
+    expect(p.inspect()).toMatchObject({ status: "failed", error: { code: "timeout" } });
+  });
+
+  it("decodes a multi-byte UTF-8 char split across two chunks", async () => {
+    const bytes = new TextEncoder().encode("a€b"); // € = E2 82 AC
+    const guest = chunkedGuest([bytes.slice(0, 2), bytes.slice(2)]);
+    guest.script(script("utf"), {});
+    const h = harness(guest);
+    const log = events(h);
+    const result = await h.runtime.exec("utf");
+    expect(result.stdout).toBe("a€b");
+    const out = log.filter((e) => e.type === "process.output").map((e) => (e.data as { text: string }).text);
+    expect(out.join("")).toBe("a€b");
+    expect(out.join("")).not.toContain("\uFFFD");
+  });
+
+  it("maxBuffer cuts at a UTF-8 character boundary (no U+FFFD)", async () => {
+    const guest = createTestGuest();
+    guest.script(script("euro"), { stdout: "a€€" });
+    const h = harness(guest);
+    const result = await h.runtime.exec("euro", { maxBuffer: 3 }); // cuts inside the first euro
+    expect(result).toMatchObject({ stdout: "a", truncated: true });
+    const cross = chunkedGuest([new TextEncoder().encode("a€"), new TextEncoder().encode("€")]);
+    cross.script(script("euro2"), {});
+    const h2 = harness(cross);
+    expect((await h2.runtime.exec("euro2", { maxBuffer: 5 })).stdout).toBe("a€");
+  });
+
+  it("exec() after machineDown() fails at once with machine-down; machineUp() re-enables", async () => {
+    const guest = createTestGuest();
+    guest.script(script("late"), { stdout: "ok" });
+    const spawn = vi.spyOn(guest, "spawn");
+    const h = harness(guest);
+    h.runtime.machineDown();
+    const p = h.runtime.exec("late");
+    expect(p.inspect()).toMatchObject({ status: "failed", error: { name: "ControllerError", code: "machine-down" } });
+    await expect(p).rejects.toBeInstanceOf(ExecError);
+    expect(spawn).not.toHaveBeenCalled();
+    h.runtime.machineUp();
+    expect((await h.runtime.exec("late")).stdout).toBe("ok");
+  });
+
+  it("keeps only the most recent 200 terminal processes in the registry", async () => {
+    const guest = createTestGuest();
+    guest.script(script("n"), { stdout: "" });
+    const h = harness(guest);
+    const ids: string[] = [];
+    for (let i = 0; i < 230; i++) {
+      const p = h.runtime.exec("n", { reject: false });
+      await p;
+      ids.push(p.id);
+    }
+    expect(h.runtime.exec.list().length).toBeLessThanOrEqual(200);
+    expect(h.runtime.exec.get(ids[0] as never)).toBeUndefined();
+    expect(h.runtime.exec.get(ids[229] as never)).toBeDefined();
   });
 });
