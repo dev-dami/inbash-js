@@ -54,6 +54,9 @@ export type { Entry, SetOptions, Store, StoreController } from "./runtime/storag
 export { NetError } from "./runtime/network.ts";
 export type { NetController, NetPolicy, NetResponse, NetResponseData, Request } from "./runtime/network.ts";
 
+export { FsError } from "./runtime/fs.ts";
+export type { FsApi, FsData, FsStat, FsWatchEvent } from "./runtime/fs.ts";
+
 export { v86Driver, KernelError } from "./kernel/driver.ts";
 export type { GuestNetwork, KernelDriver, KernelDriverFactory } from "./kernel/driver.ts";
 export type { Guest } from "./kernel/guest.ts";

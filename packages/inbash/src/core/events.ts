@@ -76,6 +76,9 @@ export interface EventMap {
   "store.opened": { readonly ns: string; readonly keys: number; readonly bytes: number };
   "store.written": { readonly ns: string; readonly key: string; readonly op: "set" | "delete" | "expire" | "clear"; readonly rev: number };
 
+  /** `runtime.fs.writeFile` finished: path, byte count and SHA-256 (hex) only, never the content. */
+  "fs.write": { readonly path: string; readonly size: number; readonly sha256: string };
+
   "request.sent": { readonly method: string; readonly url: string };
   /** Cumulative bytes transferred so far in `phase`. */
   "request.progress": { readonly bytes: number; readonly phase: RequestPhase };
