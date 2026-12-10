@@ -49,8 +49,6 @@ export interface BootOptions {
   readonly scope?: string;
   /** "leader": Web Locks election (default in browsers). "solo": no election (Node, tests). */
   readonly tabs?: "leader" | "solo";
-  /** What a hidden tab does. "run" (default) keeps cron going, throttled by the browser. "halt" stops the CPU. */
-  readonly whenHidden?: "run" | "halt";
   readonly events?: { readonly retain?: number; readonly persist?: number };
   /**
    * The kernel: a KernelAdapter factory (default `() => v86Adapter()`), called once per

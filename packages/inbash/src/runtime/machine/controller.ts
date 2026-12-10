@@ -98,6 +98,8 @@ export class MachineController extends ControllerMachine<"machine"> {
   #key: string | null = null;
   /** Snapshot writes, one at a time; shutdown waits for them. */
   #saving: Promise<void> = Promise.resolve();
+  /** The in-flight session save, the state capture included; shutdown waits for it. */
+  #sessionP: Promise<void> = Promise.resolve();
   #sessionInFlight = false;
   #stopSession: (() => void) | null = null;
 
@@ -263,20 +265,30 @@ export class MachineController extends ControllerMachine<"machine"> {
   /**
    * Session snapshot of the running machine; concurrent requests share one save.
    * `idleOnly`: skip it while any process is live (the idle save is a clean snapshot).
+   *
+   * `#sessionP` covers the whole save, `adapter.save()` included: shutdown awaits it, so
+   * a save that is already capturing state cannot write a stale `live=true` snapshot
+   * after shutdown has returned.
    */
   async saveSession(idleOnly = false): Promise<void> {
     const adapter = this.#adapter;
-    if (this.#deps.snapshots?.mode !== "session" || this.#key === null || adapter === null || !adapter.caps.snapshots || this.#sessionInFlight) return this.#saving;
+    if (this.#deps.snapshots?.mode !== "session" || this.#key === null || adapter === null || !adapter.caps.snapshots) return this.#sessionP;
+    if (this.#sessionInFlight) return this.#sessionP;
     const live = this.#liveProcesses() > 0;
-    if (idleOnly && live) return this.#saving;
+    if (idleOnly && live) return this.#sessionP;
     this.#sessionInFlight = true;
+    this.#sessionP = this.#runSession(adapter, live).finally(() => {
+      this.#sessionInFlight = false;
+    });
+    return this.#sessionP;
+  }
+
+  async #runSession(adapter: KernelAdapter, live: boolean): Promise<void> {
     try {
       const state = await adapter.save();
       await this.#save("session", state, live);
     } catch (error) {
       this.#deps.onError(error);
-    } finally {
-      this.#sessionInFlight = false;
     }
   }
 
@@ -318,7 +330,10 @@ export class MachineController extends ControllerMachine<"machine"> {
     await Promise.race([Promise.all(live.map((p) => p.cancel("machine shutdown").catch(() => undefined))), late]);
     clearTimeout(timer);
     // After the cancels: a clean snapshot restores without REAP. A process that
-    // outlived PROCESS_CANCEL_MS marks it live, and the restore REAPs it.
+    // outlived PROCESS_CANCEL_MS marks it live, and the restore REAPs it. A save that
+    // started before the cancels (hidden page, idle timer) is stale once they are done:
+    // wait for the whole save, then take a fresh one from the settled machine.
+    await this.#sessionP.catch(() => undefined);
     await this.saveSession();
     await this.#saving;
     deps.exec.machineDown("the machine shut down");

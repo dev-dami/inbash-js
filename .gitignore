@@ -5,6 +5,9 @@ dist/
 coverage/
 *.log
 .bench/
+examples/flyaux/screenshots/
+examples/flyaux/public/inbash/
+examples/flyaux/lib/guest-scripts.gen.ts
 next-env.d.ts
 *.tsbuildinfo
 docs/.source/
