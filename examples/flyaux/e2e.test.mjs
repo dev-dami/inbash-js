@@ -101,7 +101,7 @@ try {
   const tally = await page.locator(".tally").innerText();
   log(`rows=${rows} tally="${tally}"`);
   check(rows > 0 && /seller rows merged/.test(tally), "results render from the store value");
-  check(await page.locator('[data-key="search:LOS-LHR-2026-12-20:GBP"]').count() === 1, "store lists the search key with a size");
+  check(await page.locator('[data-key="search:v2:LOS-LHR-2026-12-20:GBP"]').count() === 1, "store lists the search key with a size");
   for (const step of ["fetch", "dedup", "FX", "sort", "filter", "cache"]) {
     check((await page.locator(`.pipe [data-step="${step}"]`).getAttribute("data-tone")) === "done", `pipeline step ${step} done`);
   }
@@ -140,8 +140,42 @@ try {
   const after = searchHits.filter((u) => u.includes("from=LOS&to=LHR")).length;
   check((await device.getAttribute("data-via")) === "cache", "repeat LOS->LHR served from the store");
   check(after === before, `repeat search made no new /api/search request (${before} -> ${after})`);
-  const hitRow = page.locator('.lrow[data-src="app"][data-type="store.read"]', { hasText: "search:LOS-LHR-2026-12-20:GBP" }).filter({ hasText: "hit" });
+  const hitRow = page.locator('.lrow[data-src="app"][data-type="store.read"]', { hasText: "search:v2:LOS-LHR-2026-12-20:GBP" }).filter({ hasText: "hit" });
   check((await hitRow.count()) > 0, "cache hit appends an app store.read hit row to the ledger");
+
+  // An old-shaped value (no schema version) under a current key is a miss: the page
+  // re-runs search.sh and overwrites it instead of throwing while rendering.
+  const OLD_KEY = "search:v2:LHR-CDG-2026-12-20:GBP";
+  await page.evaluate((k) => window.__flyaux.store("flights").set(k, { sample: true, results: "old shape", count: 3 }, { ttl: 300 }), OLD_KEY);
+  await search("LHR", "CDG");
+  check((await device.getAttribute("data-via")) === "guest", "old-shaped stored value is a cache miss: search.sh re-ran");
+  const reran = await page.evaluate((k) => window.__flyaux.store("flights").entry(k).then((e) => e?.value?.v), OLD_KEY);
+  check(reran === 2 && (await page.locator(".fare").count()) > 0, `re-run overwrote it with a v2 result (v=${reran})`);
+
+  // The cron job (`flight-search` -> sh /app/refresh.sh) re-runs recent searches with
+  // the origin the page stored; each rewritten key must hold a valid v2 result.
+  const refresh = await page.evaluate(async (k) => {
+    const rt = window.__flyaux;
+    const store = rt.store("flights");
+    const before = (await store.entry(k))?.rev ?? 0;
+    const recent = (await store.entry("recent"))?.value;
+    const job = rt.cron.get("flight-search");
+    const t = Date.now();
+    await job.run();
+    const end = Date.now() + 110_000;
+    let row;
+    while (Date.now() < end) {
+      row = (await job.history(5)).find((r) => (r.started_at ?? 0) >= t - 1000 && r.status !== "running");
+      if (row) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const e = await store.entry(k);
+    return { before, rev: e?.rev, v: e?.value?.v, rows: Array.isArray(e?.value?.results) ? e.value.results.length : -1, ttl: e?.expiresAt !== null, status: row?.status, exit: row?.exit_code, recent: Array.isArray(recent) ? recent.length : -1 };
+  }, "search:v2:LOS-LHR-2026-12-20:GBP");
+  log("refresh", JSON.stringify(refresh));
+  check(refresh.status === "succeeded" && refresh.exit === 0, `cron flight-search (refresh.sh) succeeded (${refresh.status}, exit ${refresh.exit})`);
+  check(refresh.recent >= 3, `recent list holds the searches (${refresh.recent})`);
+  check(refresh.rev > refresh.before && refresh.v === 2 && refresh.rows > 0 && refresh.ttl, `refresh rewrote LOS-LHR with a valid v2 result (rev ${refresh.before} -> ${refresh.rev}, ${refresh.rows} rows)`);
 
   // Reload: the machine restores from its snapshot and the store still holds the result.
   const rowsBefore = await page.locator(".fare").count();

@@ -30,7 +30,8 @@ case $date in [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;; *) die "DATE must b
 # otherwise it is read from the store, where the page writes it at boot.
 ns=flights
 origin=${FLYAUX_ORIGIN:-$(inbash store get "$ns" origin)}
-key="search:$from-$to-$date:$cur"
+# v2: the result schema version (reconcile.jq stamps `v: 2`; lib/guest-result.ts checks it).
+key="search:v2:$from-$to-$date:$cur"
 work=${FLYAUX_WORK:-/tmp/flyaux}
 mkdir -p "$work"
 # Step timings in ms from /proc/uptime (busybox date has no %N).

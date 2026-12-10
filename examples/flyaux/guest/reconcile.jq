@@ -26,6 +26,7 @@ def band: (.dep[11:13] | tonumber) as $h
 | sort_by(.converted, .durationMin)
 | . as $rows
 | {
+    v: 2,
     sample: true,
     query: $q,
     currency: $cur,

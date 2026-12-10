@@ -178,6 +178,8 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
   const active = filters.stops.size + filters.carriers.size + filters.sellers.size + filters.bands.size;
   const cheapest = all.length ? Math.min(...all.map((r) => r.converted)) : 0;
   const searching = rt.run?.phase === "running";
+  // What this device failed at, if it did: the header then says so instead of "Searching…".
+  const failed = rt.boot.error ? "boot" : rt.setup === "failed" ? "set up" : rt.run?.phase === "failed" ? "run the search" : null;
 
   function check<K extends keyof Filters>(key: K, value: Filters[K] extends ReadonlySet<infer V> ? V : never, label: string, hint: string, price?: number) {
     const set = filters[key] as ReadonlySet<typeof value>;
@@ -296,6 +298,11 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
                     <code>search.sh</code> (merge, convert, sort in jq; filter in sqlite3).
                   </>
                 )}
+              </>
+            ) : failed ? (
+              <>
+                the page: a TypeScript preview of the same sample rows, with duplicates.{" "}
+                <span className="nb">This device failed to {failed}, so the sample preview is shown.</span>
               </>
             ) : (
               <>

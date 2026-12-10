@@ -32,7 +32,7 @@ The guest is a 32-bit x86 CPU emulated in WebAssembly. Starting `node` there cos
 
 The guest has no network card and no TLS stack this sprint. `inbash fetch` sends the request as an RPC frame to the host, where the Inbash net policy gateway checks it against the allowlist (`net: { guest: [location.host] }`), performs it with the browser's own `fetch`, records it in the event stream and returns the body. Two consequences:
 
-- The URL must be **absolute**. The guest does not know the page's origin, so the runtime passes it in the env as `FLYAUX_ORIGIN`. If it is unset, `search.sh` reads `inbash store get flyaux origin`, which the page writes at boot.
+- The URL must be **absolute**. The guest does not know the page's origin, so the runtime passes it in the env as `FLYAUX_ORIGIN`. If it is unset, `search.sh` reads `inbash store get flights origin`. The cron job (`refresh.sh`) runs without that env, so it always uses the stored origin. The page overwrites `origin` on every setup (each boot or restore), so the stored value follows wherever the page is served from now; a job that fires before setup has finished uses the last page's origin.
 - Only hosts the page allows are reachable. The guest cannot call providers directly, which is the point: it only ever sees what Flyaux's own API returns.
 
 ## Script to Inbash primitive
@@ -41,7 +41,7 @@ The guest has no network card and no TLS stack this sprint. `inbash fetch` sends
 |---|---|---|
 | Page runs `sh /app/search.sh LHR JFK 2026-12-20 GBP` on each search | **exec** | `runtime.exec(sh\`sh /app/search.sh ${from} ${to} ${date} ${cur}\`)`; stdout is the one-line summary |
 | `refresh.sh` every 5 minutes | **cron** | Job `flight-search`, schedule `*/5 * * * *`, `catchUp: true`, command `sh /app/refresh.sh` (`lib/runtime.ts`) |
-| `inbash store set flyaux search:LHR-JFK-2026-12-20:GBP ... --ttl 300` and `recent` | **store** | Namespace `flyaux`; the page reads keys with `useStoreKey` |
+| `inbash store set flights search:v2:LHR-JFK-2026-12-20:GBP --ttl 300 < final.json` and `recent` | **store** | Namespace `flights`; the page reads the key with `store.entry` / `store.watch` and accepts only `v: 2` values (`lib/guest-result.ts`) |
 | `inbash fetch "$FLYAUX_ORIGIN/api/search?..."` and `/api/fx` | **net** | Policy gateway; each request is an event in the ledger |
 
 `refresh.sh` sets `FLYAUX_REFRESH=1` for each re-run so a refresh does not reorder the recent-search list the visitor built.
@@ -52,13 +52,14 @@ The guest CLI (`images/alpine/inbash`) takes the value as an argument or, when t
 
 ```sh
 inbash store set <ns> <key> [value] [--ttl <seconds>]
-inbash store set flyaux recent '[{"from":"LHR"}]'          # value as argument
-inbash store set flyaux search:LHR-JFK-2026-12-20:GBP --ttl 300 < final.json   # value from stdin
+inbash store set flights recent '[{"from":"LHR"}]'          # value as argument
+inbash store set flights search:v2:LHR-JFK-2026-12-20:GBP --ttl 300 < final.json   # value from stdin
+inbash store get flights recent                             # prints the bare value
 ```
 
-The value is stored as JSON if it parses, otherwise as a string. The scripts use the argument form; both forms are equivalent.
+The value is stored as JSON if it parses, otherwise as a string; `set` prints nothing. `get` prints the bare value, not the entry: a string as is, anything else as compact JSON, then a newline; exit 1 if the key is missing. `list` prints the entries (`key`, `value`, `rev`, `updatedAt`, `expiresAt`) as a JSON array. `search.sh` writes the result from stdin (one argv string is capped at 128 KiB in the guest) and `recent` as an argument. Requests and replies are limited to 8 MiB.
 
-A request frame is limited to 3,900 base64 bytes in protocol v1 (about 2.9 KB of JSON). A full reconciled result for one route is larger than that today, so writing it through the store needs either a smaller stored shape or a larger frame; see card B2.
+The result carries `v: 2` and the key carries `v2`. A stored value of any other shape is a cache miss for the page, which re-runs `search.sh`; bump the version in `reconcile.jq`, `search.sh` and `lib/guest-result.ts` together.
 
 ## Testing on a host
 

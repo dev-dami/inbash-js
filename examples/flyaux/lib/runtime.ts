@@ -17,15 +17,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useBoot, useController } from "@inbash/react";
 import type { Boot } from "@inbash/react";
 import { sh, v86Driver, withOptions } from "inbash";
-import type { BootOptions, Entry, Job, JobInput, Json, Runtime, Snapshot, Store } from "inbash";
+import type { BootOptions, Job, JobInput, Json, Runtime, Snapshot, Store } from "inbash";
 import { GUEST_SCRIPTS } from "./guest-scripts.gen.ts";
-import type { GuestResult, Query } from "./types.ts";
+import { asGuest, searchKey, type GuestEntry } from "./guest-result.ts";
+import type { Query } from "./types.ts";
+
 
 export const STORE_NS = "flights";
 
-/** A store entry holding a guest result. The store is typed `Json`; search.sh writes this shape. */
-export type GuestEntry = Omit<Entry, "value"> & { readonly value: GuestResult };
-const asGuest = (e: Entry | undefined): GuestEntry | undefined => e as GuestEntry | undefined;
 export const RESULT_TTL_S = 300;
 
 /** The spec's job, with `sh` instead of `node` (node is too heavy for the i386 guest). */
@@ -45,10 +44,6 @@ const BOOT: BootOptions = {
   // Host requests: this origin. Guest `inbash fetch`: this origin only.
   net: { allow: ["self"], guest: ["self"] },
 };
-
-export function searchKey(q: Query): string {
-  return `search:${q.from}-${q.to}-${q.date}:${q.currency}`;
-}
 
 /** One search, as the page saw it run. */
 export interface Run {
@@ -135,6 +130,11 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
   const store = useMemo<Store | null>(() => (runtime ? runtime.store(STORE_NS) : null), [runtime]);
   const ready = setup === "done" && store !== null;
 
+  // The runtime as `window.__flyaux`, for devtools and e2e.test.mjs (it seeds the store and runs the cron job).
+  useEffect(() => {
+    if (runtime) (window as { __flyaux?: Runtime }).__flyaux = runtime;
+  }, [runtime]);
+
   // Setup once per runtime, after the machine is ready.
   const setupFor = useRef<Runtime | null>(null);
   useEffect(() => {
@@ -163,13 +163,14 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     const t0 = performance.now();
     setRun({ key, phase: "running", via: null, ms: null, summary: null, error: null });
     (async () => {
-      const cached = await store.entry(key);
+      // A value of another schema version (or unreadable) is a miss: search.sh re-runs and overwrites it.
+      const cached = asGuest(await store.entry(key));
       const hit = !!cached && (cached.expiresAt === null || cached.expiresAt > Date.now());
       const readMs = Math.round(performance.now() - t0);
       const afterSeq = runtime.events.seq();
       setAppLedger((log) => [...log.slice(-39), { id: `${afterSeq}-${log.length}-${key}`, afterSeq, source: "app", type: "store.read", key, hit, ms: readMs }]);
       if (hit) {
-        setEntry(asGuest(cached));
+        setEntry(cached);
         setRun({ key, phase: "done", via: "cache", ms: readMs, summary: null, error: null });
         return;
       }
@@ -191,7 +192,8 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     if (!store) return;
     const key = searchKey(wanted);
     return store.watch(key, (next) => {
-      if (next) setEntry(asGuest(next));
+      const valid = asGuest(next);
+      if (valid) setEntry(valid);
     });
   }, [store, wanted]);
 

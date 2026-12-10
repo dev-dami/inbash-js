@@ -70,10 +70,12 @@ export interface GuestRow extends Fare {
 }
 
 /**
- * What guest/search.sh writes to `store("flights")` under `search:FROM-TO-DATE:CUR`
+ * What guest/search.sh writes to `store("flights")` under `search:v2:FROM-TO-DATE:CUR`
  * (reconcile.jq + facets.sql). Computed in the guest; the page only renders it.
  */
 export interface GuestResult {
+  /** Schema version (RESULT_V in guest-result.ts); any other value is a cache miss. */
+  readonly v: 2;
   readonly sample: true;
   readonly query: { readonly from: string; readonly to: string; readonly date: string };
   readonly currency: Currency;

@@ -2,6 +2,9 @@
 # refresh.sh: the cron job (`flight-search`, */5 * * * *, catchUp).
 # Re-runs every recent search so cached results stay fresh while the tab is open.
 # One failed search does not stop the others; the exit status is the number of failures.
+# The job runs without FLYAUX_ORIGIN, so search.sh reads `inbash store get flights origin`:
+# the page rewrites that key on every setup (boot or restore), so it is the origin of
+# the last page that set the machine up.
 set -u
 here=$(dirname "$0")
 recent=$(inbash store get flights recent 2>/dev/null || echo '[]')
