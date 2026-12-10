@@ -52,9 +52,11 @@ function sameOptions(a: BootOptions, b: BootOptions): boolean {
   return true;
 }
 
+// Bundlers inline `process.env.NODE_ENV` only as this literal expression; keep it verbatim.
+declare const process: { readonly env: { readonly NODE_ENV?: string } } | undefined;
+
 function isDev(): boolean {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-  return env?.["NODE_ENV"] !== "production";
+  return typeof process !== "undefined" && process.env.NODE_ENV !== "production";
 }
 
 /** Internal: the scope's runtime, created and started only if none is held. */

@@ -163,6 +163,34 @@ describe("shutdown handoff", () => {
     expect(created[1]?.machine.calls).toEqual(["start"]);
   });
 
+  it("a second holder acquiring mid-shutdown and a third arriving while its boot waits share one new runtime", async () => {
+    let finish!: () => void;
+    gateNextShutdown = new Promise<void>((resolve) => (finish = resolve));
+    render(<Progress />).unmount();
+    vi.advanceTimersByTime(GRACE);
+    expect(created[0]?.shutdowns).toBe(1);
+    gateNextShutdown = undefined;
+    const second = render(<Progress />);
+    await act(async () => {});
+    const third = render(<Progress />);
+    await act(async () => {});
+    // Exactly one successor, still waiting on the old shutdown.
+    expect(created).toHaveLength(2);
+    expect(created[1]?.machine.calls).toEqual([]);
+    finish();
+    await act(async () => {});
+    expect(created[1]?.machine.calls).toEqual(["start"]);
+    expect(created).toHaveLength(2);
+    expect(created[0]?.machine.calls).toEqual(["start"]);
+    // The successor stays alive while either holder remains.
+    second.unmount();
+    vi.advanceTimersByTime(GRACE * 2);
+    expect(created[1]?.shutdowns).toBe(0);
+    third.unmount();
+    vi.advanceTimersByTime(GRACE);
+    expect(created[1]?.shutdowns).toBe(1);
+  });
+
   it("still boots after a shutdown that rejects, and reports the failure", async () => {
     const report = vi.spyOn(console, "error").mockImplementation(() => {});
     gateNextShutdown = Promise.reject(new Error("shutdown boom"));
@@ -198,6 +226,20 @@ describe("option mismatch", () => {
     expect(created).toHaveLength(1);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]?.[0])).toContain('"w"');
+  });
+
+  it("does not warn when NODE_ENV is production", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    render(
+      <>
+        <Progress options={{ scope: "p", memory: 1 }} />
+        <Progress options={{ scope: "p", memory: 2 }} />
+      </>,
+    );
+    expect(created).toHaveLength(1);
+    expect(warn).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
   });
 });
 
