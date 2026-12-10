@@ -19,9 +19,10 @@ let shared: Db;
 /** Guest pids of the `sleep 100` processes a previous machine left running. */
 let oldPids: number[] = [];
 
-/** `sleep 100` processes in the guest as [pid, ppid]. */
+/** `sleep 100` processes in the guest as [pid, ppid]. Harness execs (ps across uids, /root writes)
+ * use trust "app": the default "agent" trust now runs as a pool uid with /proc isolation. */
 async function sleeps(r: Runtime): Promise<number[][]> {
-  const ps = await r.exec("ps -o pid,ppid,args", { reject: false });
+  const ps = await r.exec("ps -o pid,ppid,args", { reject: false, trust: "app" });
   return ps.stdout.split("\n").filter((l) => / sleep 100$/.test(l)).map((l) => l.trim().split(/\s+/).slice(0, 2).map(Number));
 }
 
@@ -73,7 +74,7 @@ describe("snapshot boot path (real v86)", () => {
     const tab = mortal(shared);
     first = await start(128 * MB, tab.db);
     expect(first.machine.inspect().detail.restoreMs).toBeNull();
-    const w = await first.exec("echo snapshot-ok > /root/marker.txt && sync", { reject: false });
+    const w = await first.exec("echo snapshot-ok > /root/marker.txt && sync", { reject: false, trust: "app" });
     expect(w.exitCode).toBe(0);
     await first.store("s").set("k", { v: 42 });
     const sleep = first.exec("sleep 100", { reject: false });
@@ -111,7 +112,7 @@ describe("snapshot boot path (real v86)", () => {
       const phaseEvents = (await second.events.history({ after: 0, limit: 10_000, filter: { types: ["machine.phase"] } })).map((e) => (e.data as { phase: string }).phase);
       phases.push(...phaseEvents);
       expect(phases).toContain("restoring");
-      const cat = await second.exec("cat /root/marker.txt", { reject: false });
+      const cat = await second.exec("cat /root/marker.txt", { reject: false, trust: "app" });
       expect(cat.stdout.trim()).toBe("snapshot-ok");
       expect(await second.store("s").get("k")).toEqual({ v: 42 });
       // The interrupted cron run is retried at once (maxRetries 2), so one *new* `sleep 100` may run.
