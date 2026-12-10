@@ -37,7 +37,7 @@ export const PAGE_LEDGERS: Record<string, PageLedgerSpec> = {
     ],
   },
   cron: {
-    title: "ledger · disarm, skip, rearm",
+    title: "ledger · disarm, rearm",
     lines: [
       { seq: 80, source: "job:flight-search", type: "controller.transition", data: "pause  running→paused", to: "paused" },
       { seq: 81, source: "process:12", type: "controller.transition", data: "exit   running→succeeded", to: "succeeded" },
