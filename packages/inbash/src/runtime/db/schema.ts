@@ -1,0 +1,61 @@
+/**
+ * Ordered migrations. Index i upgrades schema version i to i + 1; never edit a
+ * shipped entry, append a new one. `meta.schema_version` records the version.
+ */
+export const MIGRATIONS: readonly string[] = [
+  `
+  CREATE TABLE kv (
+    ns TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    expires_at INTEGER,
+    rev INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (ns, key)
+  ) WITHOUT ROWID;
+  CREATE INDEX kv_expires ON kv (expires_at) WHERE expires_at IS NOT NULL;
+
+  CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    schedule TEXT NOT NULL,
+    command TEXT NOT NULL,
+    next_run INTEGER,
+    last_run INTEGER,
+    status TEXT NOT NULL,
+    retries INTEGER DEFAULT 0,
+    tz TEXT,
+    catch_up TEXT NOT NULL DEFAULT 'false',
+    max_retries INTEGER NOT NULL DEFAULT 2,
+    backoff_ms INTEGER NOT NULL DEFAULT 30000,
+    timeout_ms INTEGER NOT NULL DEFAULT 600000,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE runs (
+    job_id TEXT NOT NULL,
+    scheduled_for INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    process_id TEXT,
+    lease_tab TEXT,
+    lease_until INTEGER,
+    started_at INTEGER,
+    ended_at INTEGER,
+    exit_code INTEGER,
+    PRIMARY KEY (job_id, scheduled_for, attempt)
+  ) WITHOUT ROWID;
+  CREATE INDEX runs_lease ON runs (status, lease_until);
+
+  CREATE TABLE events (
+    seq INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    type TEXT NOT NULL,
+    data TEXT NOT NULL
+  );
+  `,
+];
+
+export const SCHEMA_VERSION: number = MIGRATIONS.length;
+
+export const META_DDL = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
