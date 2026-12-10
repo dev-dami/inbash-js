@@ -19,6 +19,8 @@ import {
   type JobCounters,
   type KvExpired,
   type KvSetResult,
+  type OutboxRow,
+  type OutboxStats,
   type RunClaim,
   type RunKey,
   type RunOutcome,
@@ -49,6 +51,12 @@ const METHOD_SET: { readonly [K in DbMethod]: true } = {
   runsPendingRetry: true,
   runsExpired: true,
   runHistory: true,
+  outboxAppendInSettle: true,
+  outboxBatch: true,
+  outboxAck: true,
+  outboxDefer: true,
+  outboxCompact: true,
+  outboxStats: true,
   eventAppend: true,
   eventRange: true,
   eventPrune: true,
@@ -139,6 +147,29 @@ function isInt(n: number, min: number): boolean {
 
 const JOB_COLS = "id, schedule, command, next_run, last_run, status, retries, tz, catch_up, max_retries, backoff_ms, timeout_ms, missed, skipped, updated_at";
 const RUN_COLS = "job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until, started_at, ended_at, exit_code, retry_at";
+const OUTBOX_COLS =
+  "key, kind, job_id, scheduled_for, last_scheduled_for, attempt, status, exit_code, started_at, ended_at, duration_ms, count, created_at, tries, next_try_at";
+const utf8 = new TextEncoder();
+
+function toOutbox(row: Row): OutboxRow {
+  return {
+    key: str(row, "key"),
+    kind: str(row, "kind") as OutboxRow["kind"],
+    job_id: str(row, "job_id"),
+    scheduled_for: num(row, "scheduled_for"),
+    last_scheduled_for: numOrNull(row, "last_scheduled_for"),
+    attempt: num(row, "attempt"),
+    status: str(row, "status") as OutboxRow["status"],
+    exit_code: numOrNull(row, "exit_code"),
+    started_at: numOrNull(row, "started_at"),
+    ended_at: numOrNull(row, "ended_at"),
+    duration_ms: numOrNull(row, "duration_ms"),
+    count: num(row, "count"),
+    created_at: num(row, "created_at"),
+    tries: num(row, "tries"),
+    next_try_at: numOrNull(row, "next_try_at"),
+  };
+}
 
 export class SqliteDb implements DbApi {
   readonly #db: Database;
@@ -417,6 +448,111 @@ export class SqliteDb implements DbApi {
       jobId,
       limit,
     ]).map(toRun);
+  }
+
+  outboxAppendInSettle(key: RunKey, outcome: RunOutcome, retryAt: number | null = null): boolean {
+    return this.#tx(() => {
+      if (!this.runSettle(key, outcome, retryAt)) return false;
+      const run = this.#one("SELECT started_at, ended_at FROM runs WHERE job_id = ? AND scheduled_for = ? AND attempt = ?", [
+        key.job_id,
+        key.scheduled_for,
+        key.attempt,
+      ]);
+      const started = run ? numOrNull(run, "started_at") : null;
+      const ended = run ? numOrNull(run, "ended_at") : null;
+      // OR REPLACE: a fire re-run after jobDelete + register reuses its key; the newer outcome wins.
+      this.#run(
+        `INSERT OR REPLACE INTO outbox (key, kind, job_id, scheduled_for, attempt, status, exit_code, started_at, ended_at, duration_ms, count, created_at)
+         VALUES (?, 'run', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        [
+          `${key.job_id}|${key.scheduled_for}|${key.attempt}`,
+          key.job_id,
+          key.scheduled_for,
+          key.attempt,
+          outcome.status,
+          outcome.exit_code ?? null,
+          started,
+          ended,
+          started !== null && ended !== null ? Math.max(0, ended - started) : null,
+          this.#now(),
+        ],
+      );
+      return true;
+    });
+  }
+
+  outboxBatch(limit: number, maxBytes: number, now: number): readonly OutboxRow[] {
+    if (!isInt(limit, 1) || !isInt(maxBytes, 1)) throw new DbError("invalid", "limit and maxBytes must be positive integers");
+    const rows = this.#all(`SELECT ${OUTBOX_COLS} FROM outbox WHERE next_try_at IS NULL OR next_try_at <= ? ORDER BY created_at, key LIMIT ?`, [
+      now,
+      limit,
+    ]).map(toOutbox);
+    const out: OutboxRow[] = [];
+    let bytes = 0;
+    for (const row of rows) {
+      const { tries: _t, next_try_at: _n, ...wire } = row;
+      bytes += utf8.encode(JSON.stringify(wire)).length;
+      if (out.length > 0 && bytes > maxBytes) break;
+      out.push(row);
+    }
+    return out;
+  }
+
+  outboxAck(keys: readonly string[]): number {
+    if (keys.length === 0) return 0;
+    return this.#run("DELETE FROM outbox WHERE key IN (SELECT value FROM json_each(?))", [JSON.stringify(keys)]);
+  }
+
+  outboxDefer(keys: readonly string[], nextTryAt: number): number {
+    if (!isInt(nextTryAt, 0)) throw new DbError("invalid", "nextTryAt must be a non-negative integer");
+    if (keys.length === 0) return 0;
+    return this.#run("UPDATE outbox SET tries = tries + 1, next_try_at = ? WHERE key IN (SELECT value FROM json_each(?))", [
+      nextTryAt,
+      JSON.stringify(keys),
+    ]);
+  }
+
+  outboxCompact(maxQueue: number): { readonly compacted: number; readonly dropped: number } {
+    if (!isInt(maxQueue, 1)) throw new DbError("invalid", "maxQueue must be a positive integer");
+    const total = (): number => num(this.#one("SELECT count(*) AS n FROM outbox") ?? { n: 0 }, "n");
+    return this.#tx(() => {
+      if (total() <= maxQueue) return { compacted: 0, dropped: 0 };
+      let compacted = 0;
+      const groups = this.#all(
+        `SELECT job_id, count(*) AS rows_n, sum(count) AS runs_n, min(scheduled_for) AS first,
+                max(coalesce(last_scheduled_for, scheduled_for)) AS last, min(created_at) AS created
+         FROM outbox WHERE status = 'succeeded' GROUP BY job_id HAVING count(*) > 1`,
+      );
+      for (const g of groups) {
+        const jobId = str(g, "job_id");
+        const [first, last, runs] = [num(g, "first"), num(g, "last"), num(g, "runs_n")];
+        this.#run("DELETE FROM outbox WHERE job_id = ? AND status = 'succeeded'", [jobId]);
+        // The key is derived from the content, so a resend of the same summary dedupes on the server.
+        this.#run(
+          `INSERT OR REPLACE INTO outbox (key, kind, job_id, scheduled_for, last_scheduled_for, attempt, status, count, created_at)
+           VALUES (?, 'summary', ?, ?, ?, 0, 'succeeded', ?, ?)`,
+          [`summary|${jobId}|${first}|${last}|${runs}`, jobId, first, last, runs, num(g, "created")],
+        );
+        compacted += num(g, "rows_n") - 1;
+      }
+      const over = total() - 2 * maxQueue;
+      const dropped = over > 0 ? this.#run("DELETE FROM outbox WHERE key IN (SELECT key FROM outbox ORDER BY created_at, key LIMIT ?)", [over]) : 0;
+      return { compacted, dropped };
+    });
+  }
+
+  outboxStats(): OutboxStats {
+    const row = this.#one(
+      `SELECT count(*) AS rows_n, coalesce(sum(count), 0) AS runs_n, coalesce(sum(status != 'succeeded'), 0) AS failures,
+              min(created_at) AS oldest, min(next_try_at) AS next_try FROM outbox`,
+    ) ?? { rows_n: 0, runs_n: 0, failures: 0, oldest: null, next_try: null };
+    return {
+      rows: num(row, "rows_n"),
+      runs: num(row, "runs_n"),
+      failures: num(row, "failures"),
+      oldest: numOrNull(row, "oldest"),
+      nextTryAt: numOrNull(row, "next_try"),
+    };
   }
 
   eventAppend(events: readonly RuntimeEvent[]): void {

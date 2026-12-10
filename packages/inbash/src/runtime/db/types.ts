@@ -43,6 +43,40 @@ export interface JobCounters {
   readonly skipped?: number;
 }
 
+/**
+ * One report row as stored and as sent (minus `tries`/`next_try_at`). A `summary` row stands for
+ * `count` succeeded runs of `job_id` scheduled in [scheduled_for, last_scheduled_for].
+ */
+export interface OutboxRow {
+  /** `job|scheduled_for|attempt` for a run; content-derived for a summary. The server dedupes on it. */
+  readonly key: string;
+  readonly kind: "run" | "summary";
+  readonly job_id: string;
+  readonly scheduled_for: number;
+  readonly last_scheduled_for: number | null;
+  readonly attempt: number;
+  readonly status: Exclude<RunRow["status"], "running">;
+  readonly exit_code: number | null;
+  readonly started_at: number | null;
+  readonly ended_at: number | null;
+  readonly duration_ms: number | null;
+  readonly count: number;
+  readonly created_at: number;
+  readonly tries: number;
+  readonly next_try_at: number | null;
+}
+
+export interface OutboxStats {
+  readonly rows: number;
+  /** Runs represented (summary rows count `count`). */
+  readonly runs: number;
+  /** Rows whose status is not `succeeded`. */
+  readonly failures: number;
+  readonly oldest: number | null;
+  /** Earliest deferred `next_try_at`, null when nothing is deferred. */
+  readonly nextTryAt: number | null;
+}
+
 export interface EventQuery {
   /** Exclusive lower bound on seq. Default 0. */
   readonly after?: number;
@@ -102,6 +136,27 @@ export interface DbApi {
   readonly runsExpired: () => readonly RunRow[];
   /** Newest first. */
   readonly runHistory: (jobId: string, limit: number) => readonly RunRow[];
+
+  /**
+   * `runSettle` plus, when it settled (the run was running), one outbox row for the run,
+   * in the same transaction. Same arguments and result as `runSettle`.
+   */
+  readonly outboxAppendInSettle: (key: RunKey, outcome: RunOutcome, retryAt?: number | null) => boolean;
+  /**
+   * Rows due at `now` (next_try_at null or <= now), oldest first, at most `limit`, and while
+   * their JSON fits `maxBytes` (always at least one row, so a batch makes progress).
+   */
+  readonly outboxBatch: (limit: number, maxBytes: number, now: number) => readonly OutboxRow[];
+  /** Delete these keys (the server acked them); returns the count deleted. */
+  readonly outboxAck: (keys: readonly string[]) => number;
+  /** A failed send: tries + 1 and next_try_at = `nextTryAt` for these keys. */
+  readonly outboxDefer: (keys: readonly string[], nextTryAt: number) => number;
+  /**
+   * Above `maxQueue` rows: merge every succeeded run and summary row into one summary per job.
+   * Above 2 x maxQueue after that: delete the oldest rows down to 2 x maxQueue.
+   */
+  readonly outboxCompact: (maxQueue: number) => { readonly compacted: number; readonly dropped: number };
+  readonly outboxStats: () => OutboxStats;
 
   /** Insert events with their caller-assigned seq; the batch is atomic. DbError "duplicate" on a seen seq. */
   readonly eventAppend: (events: readonly RuntimeEvent[]) => void;
