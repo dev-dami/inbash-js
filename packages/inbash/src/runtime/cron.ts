@@ -1,0 +1,93 @@
+/**
+ * cron: recurring execution with durable state in SQLite (host side).
+ *
+ *   await runtime.cron.register({ id: "flight-search", schedule: "*\/5 * * * *",
+ *                                 command: "node /app/search.js", catchUp: true });
+ *
+ * There is no crond in the guest. The leader tab's scheduler is the only clock.
+ *
+ * Durable model (SQLite, opfs-sahpool in the browser, in-memory in Node):
+ *   jobs(id PK, schedule, tz, command JSON, catch_up JSON, max_retries, backoff_ms,
+ *        timeout_ms, next_run, last_run, status, retries, updated_at)
+ *   runs(job_id, scheduled_for, attempt, status, process_id, lease_tab, lease_until,
+ *        started_at, ended_at, exit_code, PK(job_id, scheduled_for, attempt))
+ *
+ * Reopen (when this tab becomes leader):
+ *  1. runs with status=running and lease_until < now -> interrupted. retries < max_retries
+ *     -> new attempt due now (reason "retry"), else failed. Emits job.recovered.
+ *  2. jobs with status=active and next_run <= now: count fires in [next_run, now].
+ *     catchUp false -> skip all; true -> one coalesced run; { max } -> run the last `max`.
+ *     Emits job.missed { count, ran }. next_run = first fire after now.
+ *  3. Arm one timer for min(next_run). Re-evaluate on visibilitychange:visible and
+ *     machine resume (background timers are throttled; a late fire is a normal fire).
+ *  The PK on runs makes a fire idempotent across tabs and reloads.
+ */
+import type { CommandInput } from "../core/command.ts";
+import type { CatchUp, Controller, Listener, Snapshot, Unsubscribe } from "../core/controller.ts";
+import type { JobSpec } from "../core/ops.ts";
+
+export type JobInput = Omit<JobSpec, "command"> & { readonly command: CommandInput };
+
+/** The row as persisted. Column names match the spec's jobs table, plus policy columns. */
+export interface JobRow {
+  readonly id: string;
+  readonly schedule: string;
+  readonly tz: string | null;
+  readonly command: string; // canonical(Command) JSON
+  readonly catch_up: string; // JSON of CatchUp
+  readonly max_retries: number;
+  readonly backoff_ms: number;
+  readonly timeout_ms: number;
+  readonly next_run: number | null;
+  readonly last_run: number | null;
+  readonly status: "active" | "paused" | "cancelled";
+  readonly retries: number;
+  readonly updated_at: number;
+}
+
+export interface RunRow {
+  readonly job_id: string;
+  readonly scheduled_for: number;
+  readonly attempt: number;
+  readonly status: "running" | "succeeded" | "failed" | "interrupted" | "skipped";
+  readonly process_id: string | null;
+  readonly lease_tab: string | null;
+  readonly lease_until: number | null;
+  readonly started_at: number | null;
+  readonly ended_at: number | null;
+  readonly exit_code: number | null;
+}
+
+export interface Job extends Controller<"job"> {
+  /** Fire now, outside the schedule (reason "manual"). Resolves with the run's process id. */
+  readonly run: () => Promise<Snapshot<"process">>;
+  readonly history: (limit?: number) => Promise<readonly RunRow[]>;
+}
+
+export interface CronController {
+  /** Upsert by id. Starts armed unless `{ start: false }`. Revives a cancelled job. */
+  readonly register: (job: JobInput, options?: { readonly start?: boolean }) => Promise<Job>;
+  readonly get: (id: string) => Job | undefined;
+  readonly list: () => readonly Job[];
+  /** Delete the row and its runs. `cancel` keeps them for audit; this does not. */
+  readonly remove: (id: string) => Promise<void>;
+  /** Job definitions as data, for a server fallback that must guarantee the schedule. */
+  readonly export: () => Promise<readonly JobSpec[]>;
+  readonly observe: (listener: Listener<readonly Snapshot<"job">[]>) => Unsubscribe;
+}
+
+/** Next fire times after `from` (ms). Pure; shared by scheduler, recovery and UIs. */
+export function nextFires(schedule: string, from: number, count: number, tz?: string): readonly number[] {
+  void schedule;
+  void from;
+  void count;
+  void tz;
+  throw new Error("not implemented");
+}
+
+/** How many fires to run for `missed` fires under a policy. Pure. */
+export function catchUpCount(policy: CatchUp, missed: number): number {
+  void policy;
+  void missed;
+  throw new Error("not implemented");
+}

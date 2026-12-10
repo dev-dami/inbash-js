@@ -1,0 +1,28 @@
+{
+  "name": "@inbash/react",
+  "version": "0.0.0",
+  "description": "React hooks and headless components that drive and observe an Inbash runtime.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": ["dist"],
+  "exports": {
+    ".": {
+      "inbash-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "inbash": "workspace:^",
+    "react": "^19.2.0"
+  },
+  "devDependencies": {
+    "inbash": "workspace:*",
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}
