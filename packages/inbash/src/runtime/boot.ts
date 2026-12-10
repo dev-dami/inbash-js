@@ -13,13 +13,20 @@
  * restore, ~330 ms + SQLite open), then runs cron recovery. In-flight follower
  * controllers fail with ControllerError("leader-lost").
  */
-import type { Controller } from "../core/controller.ts";
-import type { EventStream } from "../core/events.ts";
-import type { Op, OpResult } from "../core/ops.ts";
-import type { RuntimeState } from "../core/state.ts";
-import type { Guest } from "../kernel/guest.ts";
-import type { GuestNetwork, KernelDriverFactory } from "../kernel/driver.ts";
-import type { ImageSource } from "../rootfs/image.ts";
+import { ControllerError, isTerminal, type Controller, type ControllerId } from "../core/controller.ts";
+import { defaultOnError, matches, type EventStream, type RuntimeEvent } from "../core/events.ts";
+import { createDispatch, envelope, type Dispatch, type Json, type Op, type OpHandlers, type OpName, type OpResult, type RequestSpec } from "../core/ops.ts";
+import { createState, type RuntimeState } from "../core/state.ts";
+import type { Guest, GuestRpc, GuestRpcResult } from "../kernel/guest.ts";
+import { v86Driver, type GuestNetwork, type KernelDriverFactory } from "../kernel/driver.ts";
+import { resolveImage, type Artifact, type ImageManifest, type ImageSource, type ResolvedImage } from "../rootfs/image.ts";
+import { createCron } from "./cron/controller.ts";
+import { createMemoryDb, type Db } from "./db/index.ts";
+import { createExecRuntime, type ExecRpcRouter } from "./exec/index.ts";
+import { MachineController } from "./machine/controller.ts";
+import { createGuestGate } from "./machine/gate.ts";
+import { createNet } from "./net/index.ts";
+import { createStoreRuntime, isStoreRpc } from "./store/index.ts";
 import type { SnapshotMode } from "../rootfs/snapshot.ts";
 import type { CronController } from "./cron.ts";
 import type { NetController, NetPolicy } from "./network.ts";
@@ -73,14 +80,253 @@ export interface Runtime {
   readonly shutdown: () => Promise<void>;
 }
 
-/** Create without booting: the machine controller is `idle`; call `runtime.machine.start()`. */
-export function create(options?: BootOptions): Runtime {
-  void options;
-  throw new Error("not implemented");
+
+const DEFAULT_MEMORY = 128 * 1024 * 1024;
+/** Events kept in the SQLite `events` table when `events.persist` is unset. */
+const DEFAULT_PERSIST = 10_000;
+const METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
+
+type MutableHandlers = { -readonly [N in OpName]: OpHandlers[N] };
+
+/**
+ * Create without booting: the machine controller is `idle`; call `runtime.machine.start()`.
+ *
+ * create() takes no lock, opens no storage (no OPFS, no SQLite, no db worker)
+ * and starts no driver: a previous runtime for the same scope may still be
+ * shutting down. All of that happens in `machine.start()`. Store, cron and
+ * history calls made before start wait for it.
+ */
+export function create(options: BootOptions = {}): Runtime {
+  const onError = defaultOnError;
+  const persistKeep = options.events?.persist ?? DEFAULT_PERSIST;
+  const tabId = crypto.randomUUID();
+  const role = "leader" as const;
+
+  // Db: opened by machine.start() (prepare); until then every call waits.
+  let opened: Promise<Db> | null = null;
+  let resolveDb!: (db: Db) => void;
+  let rejectDb!: (error: unknown) => void;
+  const dbReady = new Promise<Db>((resolve, reject) => ((resolveDb = resolve), (rejectDb = reject)));
+  dbReady.catch(() => {});
+  const openDb = (): Promise<Db> => {
+    if (opened === null) {
+      opened = createMemoryDb();
+      opened.then(resolveDb, rejectDb);
+    }
+    return opened;
+  };
+  const db = new Proxy({} as Db, {
+    get: (_target, key) =>
+      typeof key !== "string" || key === "then"
+        ? undefined
+        : async (...args: unknown[]) => {
+            const real = (await dbReady) as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+            return real[key]!(...args);
+          },
+  });
+
+  // Committed events are mirrored to the db in order, then pruned to `persistKeep`.
+  let persisted: Promise<void> = Promise.resolve();
+  const sink = (events: readonly RuntimeEvent[]): void => {
+    const last = events[events.length - 1];
+    if (last === undefined) return;
+    persisted = persisted
+      .then(async () => {
+        await db.eventAppend(events);
+        if (last.seq > persistKeep) await db.eventPrune(last.seq - persistKeep);
+      })
+      .catch(onError);
+  };
+  const state = createState({ ...(options.events?.retain === undefined ? {} : { retain: options.events.retain }), sink, onError });
+
+  // Pieces are late-bound into the machine and the handlers: the machine is the dispatch source, so it comes first.
+  const gate = createGuestGate();
+  const late: { machineUp: () => void; machineDown: (m?: string) => void; open: () => Promise<void>; wake: () => void; close: () => void } = {
+    machineUp: () => exec.machineUp(),
+    machineDown: (m) => exec.machineDown(m),
+    open: () => cron.open(),
+    wake: () => cron.wake(),
+    close: () => cron.close(),
+  };
+  const { guestNetwork, ...policy } = options.net ?? { allow: [] };
+  const machine = new MachineController({
+    state,
+    memoryBytes: options.memory ?? DEFAULT_MEMORY,
+    role,
+    network: guestNetwork ?? { mode: "gateway" },
+    gate,
+    kernel: options.kernel ?? v86Driver(),
+    image: () => loadImage(options.image),
+    prepare: async () => {
+      await openDb();
+    },
+    exec: { machineUp: late.machineUp, machineDown: late.machineDown },
+    cron: { open: late.open, wake: late.wake, close: late.close },
+    onError,
+  });
+
+  const notWired = (): never => {
+    throw new Error("runtime handlers are not wired yet");
+  };
+  const handlers: MutableHandlers = {
+    exec: notWired,
+    "cron.register": notWired,
+    "cron.run": notWired,
+    "store.set": notWired,
+    "store.delete": notWired,
+    "store.clear": notWired,
+    "net.fetch": notWired,
+    control: notWired,
+  };
+  // Handlers are looked up at call time, so filling them below is enough.
+  const dispatchEnv: Dispatch = createDispatch(state, "machine:main", handlers);
+
+  const rpc: ExecRpcRouter = (processId, request) => guestRpc(processId, request);
+  const exec = createExecRuntime({ state, guest: gate, dispatch: dispatchEnv, rpc });
+  const store = createStoreRuntime({ state, db, dispatch: dispatchEnv, source: "machine:main" });
+  const net = createNet({ state, dispatch: dispatchEnv, kv: db, policy, onError });
+  const cron = createCron({ state, db, exec: exec.exec, tabId, dispatch: dispatchEnv, onError });
+
+  const guestRpc = async (processId: ControllerId<"process"> | null, request: GuestRpc): Promise<GuestRpcResult> => {
+    if (isStoreRpc(request)) return store.guestRpc({ n: 0, from: processId, rpc: request });
+    const method = request.method.toUpperCase();
+    if (!METHODS.has(method)) return { ok: false, code: "bad-request", message: `unsupported method ${request.method}` };
+    const spec: RequestSpec = {
+      url: request.url,
+      method: method as NonNullable<RequestSpec["method"]>,
+      headers: request.headers,
+      ...(request.body === undefined ? {} : { body: request.body }),
+    };
+    const res = await net.submit(spec, `guest:${processId ?? "unknown"}`);
+    const value: Json = { status: res.status, headers: res.headers.map(([k, v]) => [k, v]), body: res.body };
+    return { ok: true, value };
+  };
+
+  Object.assign(handlers, exec.handlers, store.handlers, cron.handlers, {
+    "net.fetch": net.handle,
+    control: async (op: Extract<Op, { readonly op: "control" }>): Promise<ControllerId> => {
+      if (op.target.startsWith("job:")) return cron.control(op);
+      const target = state.get(op.target);
+      if (target === undefined) throw new ControllerError("not-found", op.target, `no controller ${op.target}`);
+      await (target[op.verb] as (reason?: string) => Promise<unknown>)(op.reason);
+      return op.target;
+    },
+  } satisfies Partial<MutableHandlers>);
+
+  const events: EventStream = {
+    seq: () => state.events.seq(),
+    subscribe: (listener, opts) => state.events.subscribe(listener, opts),
+    tail: (limit, filter) => state.events.tail(limit, filter),
+    history: async ({ after = 0, limit, filter }) => {
+      if (opened === null) return state.events.history({ after, limit, ...(filter === undefined ? {} : { filter }) });
+      await persisted;
+      const rows = await db.eventRange({ after, limit: filter === undefined ? limit : limit * 4, ...(filter?.types === undefined ? {} : { types: filter.types }) });
+      return (filter === undefined ? rows : rows.filter((e) => matches(e, filter))).slice(0, limit);
+    },
+  };
+
+  let closing: Promise<void> | null = null;
+  const shutdown = (): Promise<void> =>
+    (closing ??= (async () => {
+      if (!isTerminal(machine.inspect().status)) await machine.cancel("shutdown").catch(onError);
+      cron.close();
+      store.dispose();
+      exec.dispose();
+      if (opened !== null) {
+        await persisted;
+        await (await opened).close().catch(onError);
+      }
+    })());
+
+  return {
+    role,
+    machine,
+    state,
+    events,
+    exec: exec.exec,
+    cron: cron.controller,
+    store: store.store,
+    net,
+    dispatch: (op) => dispatchEnv(envelope(op, "local")),
+    persist,
+    shutdown,
+  };
 }
 
 /** create() + machine.start(); resolves when the guest agent has answered. */
-export function boot(options?: BootOptions): Promise<Runtime> {
-  void options;
-  throw new Error("not implemented");
+export async function boot(options: BootOptions = {}): Promise<Runtime> {
+  options.signal?.throwIfAborted();
+  const runtime = create(options);
+  options.signal?.addEventListener("abort", () => void runtime.shutdown(), { once: true });
+  try {
+    await runtime.machine.start();
+  } catch (error) {
+    await runtime.shutdown();
+    throw error;
+  }
+  return runtime;
+}
+
+async function persist(): Promise<{ readonly persisted: boolean; readonly usage: number; readonly quota: number }> {
+  const storage = (globalThis as { navigator?: { storage?: StorageManager } }).navigator?.storage;
+  if (storage?.persist === undefined || storage.estimate === undefined) return { persisted: false, usage: 0, quota: 0 };
+  const persisted = await storage.persist();
+  const { usage = 0, quota = 0 } = await storage.estimate();
+  return { persisted, usage, quota };
+}
+
+// ---- image (Node: a build.sh dist directory) ----
+
+interface NodeFs {
+  readonly readFile: (path: string) => Promise<Uint8Array>;
+  readonly readdir: (path: string) => Promise<string[]>;
+  readonly stat: (path: string) => Promise<{ readonly mtimeMs: number }>;
+}
+
+const nodeFs = async (): Promise<NodeFs> => {
+  // Variable specifier: keeps bundlers and browser type-checking away from node:fs.
+  const spec = "node:fs/promises";
+  return (await import(spec)) as NodeFs;
+};
+
+const env = (name: string): string | undefined =>
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+
+/** INBASH_IMAGE, else the newest `~/.cache/inbash/images/alpine-*` holding a manifest.json. */
+async function defaultImageDir(): Promise<string> {
+  const explicit = env("INBASH_IMAGE");
+  if (explicit !== undefined && explicit !== "") return explicit;
+  const home = env("HOME") ?? env("USERPROFILE");
+  if (home === undefined) throw new Error("no image: pass options.image or set INBASH_IMAGE");
+  const fs = await nodeFs();
+  const root = `${home}/.cache/inbash/images`;
+  let best: { dir: string; mtime: number } | null = null;
+  for (const name of await fs.readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith("alpine-")) continue;
+    const dir = `${root}/${name}`;
+    const st = await fs.stat(`${dir}/manifest.json`).catch(() => null);
+    if (st !== null && (best === null || st.mtimeMs > best.mtime)) best = { dir, mtime: st.mtimeMs };
+  }
+  if (best === null) throw new Error(`no image: pass options.image, set INBASH_IMAGE, or put a build in ${root}/alpine-*`);
+  return best.dir;
+}
+
+async function loadImage(source: ImageSource | undefined): Promise<ResolvedImage> {
+  let dir: string;
+  if (source === undefined) dir = await defaultImageDir();
+  else if (typeof source === "object" && "dir" in source) dir = source.dir;
+  else return resolveImage(source);
+  const fs = await nodeFs();
+  const manifest = JSON.parse(new TextDecoder().decode(await fs.readFile(`${dir}/manifest.json`))) as ImageManifest;
+  return {
+    manifest,
+    load: async (artifact: Artifact) => {
+      const bytes = await fs.readFile(`${dir}/${artifact.path}`);
+      const copy = bytes.slice().buffer as ArrayBuffer;
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+      const sha = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+      if (sha !== artifact.sha256) throw new Error(`${artifact.path}: sha256 ${sha} != ${artifact.sha256}`);
+      return copy;
+    },
+  };
 }
