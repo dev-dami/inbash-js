@@ -1,0 +1,122 @@
+#!/bin/sh
+# inbashd: the inbash guest agent, wire protocol v1.
+# The protocol is specified in packages/inbash/src/kernel/guest.ts.
+# inittab starts it on ttyS0 (stdin/stdout are the serial line).
+#
+# One writer to serial: a single `cat` drains the FIFO $F onto ttyS0. Every
+# producer (this loop, per-process watchers, the `inbash` CLI) writes whole
+# frames with the `echo` builtin, which issues one write(2) per line; lines stay
+# under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
+VERSION=1
+D=/tmp/inbash
+P=$D/p
+R=$D/rpc
+F=$D/out.fifo
+PFX="$(printf '\036')INB1"
+CH=2046            # raw bytes per OUT chunk: 682 base64 groups, no padding mid-stream
+SLAB=65472         # 32 chunks per tail|base64 pipeline
+
+stty raw -echo 2>/dev/null
+mkdir -p "$P" "$R" "$D/put"
+[ -p "$F" ] || mkfifo "$F"
+cat 0<>"$F" &      # the emitter; stdout is ttyS0
+exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
+
+emit() { echo "$PFX $*" >&3; }
+b64() { printf '%s' "$1" | base64 -w0; }
+
+# Send new bytes of one stream. $1=stream(1|2) $2=file $3=offset $4=size. Prints new offset.
+send() {
+  n=$(( $4 - $3 )); [ "$n" -gt "$SLAB" ] && n=$SLAB
+  tail -c +$(( $3 + 1 )) "$2" | head -c "$n" | base64 -w $(( CH / 3 * 4 )) | {
+    o=$3
+    while IFS= read -r c; do echo "$PFX OUT $id $1 $o $c" >&4; o=$(( o + CH )); done
+  }
+  echo $(( $3 + n ))
+}
+
+flush() {
+  set -- $(stat -c %s "$d/out" "$d/err" 2>/dev/null)
+  while [ "${1:-0}" -gt "$o1" ]; do o1=$(send 1 "$d/out" "$o1" "$1"); done
+  while [ "${2:-0}" -gt "$o2" ]; do o2=$(send 2 "$d/err" "$o2" "$2"); done
+}
+
+# Per-process watcher: start the process in its own session, stream, report exit.
+watch() {
+  id=$1; d=$P/$id; o1=0; o2=0
+  exec 4>"$F"
+  ( exec 3>&- 4>&-
+    INBASH_PROC=$id setsid sh -c 'echo $$ > "$0/pid"; cd /root 2>/dev/null; exec sh "$0/cmd.sh"' "$d" \
+      <"$d/in" >"$d/out" 2>"$d/err"
+    echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
+  i=0; while [ ! -s "$d/pid" ]; do sleep 0.01; i=$((i+1)); [ $i -gt 500 ] && break; done
+  echo "$PFX PID $id $(cat "$d/pid" 2>/dev/null || echo 0)" >&4
+  while [ -d "$d" ] && [ ! -e "$d/code" ]; do flush; sleep 0.05; done
+  [ -d "$d" ] || exit 0
+  flush
+  echo "$PFX EXIT $id $(cat "$d/code")" >&4
+  sleep 60; rm -rf "$d"
+}
+
+running() {
+  r=
+  for x in "$P"/*; do
+    [ -d "$x" ] || continue; [ -e "$x/code" ] && continue
+    r="$r${r:+,}${x##*/}"
+  done
+  echo "${r:--}"
+}
+
+do_run() {
+  d=$P/$1
+  case $1 in *[!a-z0-9]*|'') emit ERR "$1" "$(b64 'bad id')"; return;; esac
+  if [ -e "$d" ]; then emit ERR "$1" "$(b64 'id in use')"; return; fi
+  mkdir -p "$d"
+  echo "$2" | base64 -d > "$d/cmd.sh" 2>/dev/null || { emit ERR "$1" "$(b64 'bad script')"; rm -rf "$d"; return; }
+  if [ -n "$3" ]; then echo "$3" | base64 -d > "$d/in"; else : > "$d/in"; fi
+  : > "$d/out"; : > "$d/err"
+  watch "$1" &
+  echo $! > "$d/watcher"
+}
+
+do_sig() {
+  pg=$(cat "$P/$1/pid" 2>/dev/null)
+  if [ -n "$pg" ] && kill -"$2" -- -"$pg" 2>/dev/null; then emit ACK "$1"; else emit ERR "$1" "$(b64 "no such process group for $1")"; fi
+}
+
+do_put() {
+  t=$D/put/$1
+  [ "$3" = - ] || echo "$3" | base64 -d >> "$t" || { emit ERR "$1" "$(b64 'bad chunk')"; return; }
+  [ -e "$t" ] || : > "$t"
+  if [ "$4" = 1 ]; then
+    p=$(echo "$2" | base64 -d)
+    mkdir -p "$(dirname "$p")" && mv "$t" "$p" || { emit ERR "$1" "$(b64 "cannot write $p")"; rm -f "$t"; return; }
+    [ -n "$5" ] && chmod "$5" "$p"
+  fi
+  emit ACK "$1"
+}
+
+do_reap() {
+  for x in "$P"/*; do
+    [ -d "$x" ] || continue
+    [ -s "$x/watcher" ] && kill -KILL "$(cat "$x/watcher")" 2>/dev/null
+    [ -s "$x/pid" ] && kill -KILL -- -"$(cat "$x/pid")" 2>/dev/null
+  done
+  rm -rf "$P"/* "$R"/* "$D"/put/*
+  emit ACK reap
+}
+
+emit READY "$VERSION"
+while IFS= read -r line; do
+  set -f; set -- $line; set +f
+  case $1 in
+    RUN) do_run "$2" "$3" "$4" ;;
+    SIG) do_sig "$2" "$3" ;;
+    PUT) do_put "$2" "$3" "$4" "$5" "$6" ;;
+    RES) echo "$3" > "$R/$2.tmp" && mv "$R/$2.tmp" "$R/$2.res" ;;
+    PING) date -s "@$3" >/dev/null 2>&1; emit PONG "$2" "$(running)" "$VERSION" ;;
+    REAP) do_reap ;;
+    '') ;;
+    *) emit ERR - "$(b64 "unknown command $1")" ;;
+  esac
+done
