@@ -88,7 +88,7 @@ woke=
 trap 'woke=1' USR1
 exec 9<>"$sleep" || die "agent not running"
 if [ -n "$c" ]; then
-  flock -w 30 9 || die "cannot lock $sleep"
+  flock 9 || die "cannot lock $sleep"
   { echo "$$ $n"; fields "${INBASH_PROC:-}" $# "$@"
     if [ -n "$vf" ]; then cat "$q"; else printf '%s' "$v"; fi; } > "$Q" || die "cannot write $Q"
   flock -u 9
