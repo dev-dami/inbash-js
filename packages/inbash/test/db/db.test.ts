@@ -288,15 +288,27 @@ describe("cron amendments", () => {
 
   it("the 24 h age bound (db clock) applies to retry_at rows too; a never-started interrupted run bypasses max_retries", async () => {
     await db.jobUpsert({ ...job("a"), max_retries: 0 });
-    await db.runClaim({ job_id: "a", scheduled_for: 1, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
-    await db.runSettle({ job_id: "a", scheduled_for: 1, attempt: 0 }, { status: "interrupted" }, clock);
+    await db.runClaim({ job_id: "a", scheduled_for: clock, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle({ job_id: "a", scheduled_for: clock, attempt: 0 }, { status: "interrupted" }, clock);
     await db.runClaim({ job_id: "a", scheduled_for: 2, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
     await db.runSetProcess({ job_id: "a", scheduled_for: 2, attempt: 0 }, "process:p1");
     await db.runSettle({ job_id: "a", scheduled_for: 2, attempt: 0 }, { status: "interrupted" }, clock);
-    expect((await db.runsPendingRetry(clock)).map((x) => x.scheduled_for)).toEqual([1]);
+    expect((await db.runsPendingRetry(clock)).map((x) => x.scheduled_for)).toEqual([clock]);
     expect(await db.runsPendingRetry(Number.MAX_SAFE_INTEGER)).toHaveLength(1);
     clock += 86_400_001;
     expect(await db.runsPendingRetry(clock)).toEqual([]);
+  });
+
+  it("never-started retries are hard-capped at max_retries + 3 attempts", async () => {
+    await db.jobUpsert({ ...job("c"), max_retries: 0 });
+    const sf = clock;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const k = { job_id: "c", scheduled_for: sf, attempt };
+      expect(await db.runClaim({ ...k, lease_tab: "t", lease_until: clock + 10 })).toBeTruthy();
+      await db.runSettle(k, { status: "interrupted" }, clock);
+      const pending = (await db.runsPendingRetry(clock)).map((x) => x.attempt);
+      expect(pending).toEqual(attempt < 3 ? [attempt] : []);
+    }
   });
 
   it("a failed run with no retry_at is never pending (v1-upgrade rows)", async () => {

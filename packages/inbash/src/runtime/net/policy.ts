@@ -118,7 +118,8 @@ function isPrivateV4(host: string): boolean {
     (a === 100 && b >= 64 && b <= 127) || // 100.64/10 CGNAT
     (a === 192 && b === 0 && c === 0) || // 192.0.0/24 IETF protocol assignments
     (a === 198 && (b === 18 || b === 19)) || // 198.18/15 benchmarking
-    (a >= 224 && a <= 239) // 224/4 multicast
+    (a >= 224 && a <= 239) || // 224/4 multicast
+    a >= 240 // 240/4 reserved, incl. 255.255.255.255 broadcast
   );
 }
 
