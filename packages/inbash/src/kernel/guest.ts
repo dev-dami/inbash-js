@@ -17,11 +17,12 @@
  *   host -> guest (one line each)
  *     RUN <id> <b64 script> [<b64 stdin>]   write /tmp/inbash/p/<id>/cmd.sh, then
  *                                            setsid sh cmd.sh <in >out 2>err &
- *     SIG <id> <SIGNAL>                     kill -<SIGNAL> -<pgid>
+ *     SIG <id> <SIGNAL>                     kill -<SIGNAL> -<pgid> (BusyBox kill takes no `--`)
  *     PUT <id> <b64 path> <b64 chunk> <last:0|1>   write a file (chunked, <= 2 KiB raw)
  *     RES <n> <b64 json>                    reply to guest RPC n
  *     PING <nonce> <epochSeconds>           handshake; agent also runs `date -s @epoch`
- *     REAP                                  KILL every process group the agent started
+ *     REAP                                  KILL every process group the agent started,
+ *                                            and each watcher with its children
  *   K1 additions: PUT takes an optional 6th field `<mode octal>` (applied on the last
  *   chunk) and an empty chunk is sent as `-`; SIG, PUT (every chunk) and REAP are
  *   answered with `ACK <id>` (REAP: `ACK reap`) or `ERR <id> ...`.
