@@ -75,6 +75,8 @@ export interface Reporter {
   readonly kick: (reason: KickReason) => void;
   /** Flush now (respecting the bucket and backoff); resolves when this flush is done. */
   readonly flush: () => Promise<void>;
+  /** The configured maxQueue (outbox bound), or undefined when reporting is off. */
+  readonly maxQueue: () => number | undefined;
   /** This tab became the scheduler: flushing may start. */
   readonly start: () => void;
   /** Stop flushing (leader lost, closed). Options stay. */
@@ -136,6 +138,12 @@ export function createReporter(deps: ReporterDeps): Reporter {
   let serverUntil = 0;
   let lastSendAt = -Infinity;
   let networkDown = false;
+  /** 401/403: the server refuses us; nothing is scheduled until configure(options) or `online`. */
+  let halted = false;
+  /** Rows per request after 413s (halved); reset by configure and by a successful send. */
+  let batchSize = 0;
+  /** Consecutive 413s: the first one retries promptly with a smaller batch. */
+  let tooLarge = 0;
 
   const earliest = (): number => Math.max(backoffUntil, serverUntil, options ? lastSendAt + options.minIntervalMs : 0);
 
@@ -155,7 +163,7 @@ export function createReporter(deps: ReporterDeps): Reporter {
 
   /** Arm the single timer for `at`, unless it is already armed earlier. */
   const schedule = (at: number): void => {
-    if (!options || !active) return;
+    if (!options || !active || halted) return;
     if (timer !== null && timerAt <= at) return;
     clearTimer();
     timerAt = at;
@@ -177,6 +185,12 @@ export function createReporter(deps: ReporterDeps): Reporter {
 
   function kick(reason: KickReason): void {
     if (!options || !active) return;
+    if (halted) {
+      if (reason !== "online") return;
+      halted = false;
+      failures = 0;
+      backoffUntil = 0;
+    }
     // Any 2xx kicks "net"; it only matters after a send failed for want of a network.
     if (reason === "net" && (!networkDown || inFlight !== null)) return;
     if ((reason === "online" || reason === "net") && networkDown) {
@@ -189,9 +203,10 @@ export function createReporter(deps: ReporterDeps): Reporter {
   }
 
   /** A failed send: full-jitter backoff, rows deferred when the server answered. */
-  const fail = async (keys: readonly string[], status: number, retryAfterMs: number | undefined): Promise<void> => {
+  const fail = async (keys: readonly string[], status: number, retryAfterMs: number | undefined, atCap = false): Promise<void> => {
     const t = deps.now();
     if (retryAfterMs !== undefined) serverUntil = t + Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
+    else if (atCap) backoffUntil = t + REPORT_CAP_MS;
     else {
       const ceiling = Math.min(REPORT_CAP_MS, REPORT_BASE_MS * 2 ** failures);
       backoffUntil = t + Math.floor(deps.random() * ceiling);
@@ -239,6 +254,27 @@ export function createReporter(deps: ReporterDeps): Reporter {
       await fail(keys, res.status, parseRetryAfter(header, deps.now()) ?? bodyRetry);
       return false;
     }
+    if (res.status === 413 && tooLarge === 0 && batch.length > 1) {
+      // Too big for the server: halve the batch and retry promptly once (no backoff), then back off as usual.
+      tooLarge = 1;
+      batchSize = Math.max(1, Math.floor(Math.min(batchSize, batch.length) / 2));
+      const retryAt = Math.max(deps.now(), earliest());
+      emit([{ type: "job.report-failed", data: { status: 413, retryAt } }]);
+      schedule(retryAt);
+      return false;
+    }
+    if (res.status === 401 || res.status === 403) {
+      // Credentials are refused: keep the rows, say so, and stop until reconfigured or back online.
+      halted = true;
+      clearTimer();
+      emit([{ type: "job.report-failed", data: { status: res.status, retryAt: null } }]);
+      return false;
+    }
+    if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+      // Not retryable soon (400/422/413 again): back off at the cap, never a fast loop.
+      await fail(keys, res.status, undefined, true);
+      return false;
+    }
     if (res.status < 200 || res.status > 299) {
       await fail(keys, res.status, undefined);
       return false;
@@ -252,6 +288,7 @@ export function createReporter(deps: ReporterDeps): Reporter {
     }
     await deps.db.outboxAck(acked);
     failures = 0;
+    tooLarge = 0;
     backoffUntil = 0;
     networkDown = false;
     if (bodyRetry !== undefined) serverUntil = deps.now() + Math.min(bodyRetry, MAX_RETRY_AFTER_MS);
@@ -262,7 +299,7 @@ export function createReporter(deps: ReporterDeps): Reporter {
   const drain = async (): Promise<void> => {
     for (;;) {
       const opts = options;
-      if (!opts || !active) return;
+      if (!opts || !active || halted) return;
       const t = deps.now();
       const allowed = earliest();
       if (t < allowed) {
@@ -270,8 +307,9 @@ export function createReporter(deps: ReporterDeps): Reporter {
         return;
       }
       const { dropped } = await deps.db.outboxCompact(opts.maxQueue);
+      if (batchSize === 0 || batchSize > opts.batchSize) batchSize = opts.batchSize;
       if (dropped > 0) emit([{ type: "job.report-dropped", data: { count: dropped } }]);
-      const batch = await deps.db.outboxBatch(opts.batchSize, opts.maxBytes, t);
+      const batch = await deps.db.outboxBatch(batchSize, opts.maxBytes, t);
       if (batch.length === 0) {
         const { nextTryAt } = await deps.db.outboxStats();
         if (nextTryAt !== null) schedule(Math.max(nextTryAt, earliest()));
@@ -302,6 +340,9 @@ export function createReporter(deps: ReporterDeps): Reporter {
   return {
     configure: (next) => {
       options = next === null ? null : resolve(next);
+      halted = false;
+      tooLarge = 0;
+      batchSize = options?.batchSize ?? 0;
       if (options === null) {
         clearTimer();
         listen(false);
@@ -313,6 +354,7 @@ export function createReporter(deps: ReporterDeps): Reporter {
       }
     },
     enabled: () => options !== null,
+    maxQueue: () => options?.maxQueue,
     kick,
     flush,
     start: () => {

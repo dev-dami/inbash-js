@@ -139,9 +139,10 @@ export interface DbApi {
 
   /**
    * `runSettle` plus, when it settled (the run was running), one outbox row for the run,
-   * in the same transaction. Same arguments and result as `runSettle`.
+   * in the same transaction. Same arguments and result as `runSettle`; with `maxQueue`, an append
+   * that leaves more than `maxQueue` rows runs `outboxCompact(maxQueue)` in that transaction.
    */
-  readonly outboxAppendInSettle: (key: RunKey, outcome: RunOutcome, retryAt?: number | null) => boolean;
+  readonly outboxAppendInSettle: (key: RunKey, outcome: RunOutcome, retryAt?: number | null, maxQueue?: number) => boolean;
   /**
    * Rows due at `now` (next_try_at null or <= now), oldest first, at most `limit`, and while
    * their JSON fits `maxBytes` (always at least one row, so a batch makes progress).

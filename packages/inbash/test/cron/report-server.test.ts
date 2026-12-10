@@ -116,4 +116,14 @@ describe("inbash/server createRunsHandler", () => {
     expect((await s.post({ runs: [run("3")] })).status).toBe(200);
     expect(s.store.runs().filter((r) => r.user === "u1")).toHaveLength(3);
   });
+
+  it("a store.put rejection is a 503 with Retry-After, not an escaped error", async () => {
+    const handler = createRunsHandler({
+      authenticate: () => "u1",
+      store: { put: () => Promise.reject(new Error("db down")) },
+    });
+    const res = await handler(new Request(URL_, { method: "POST", body: JSON.stringify({ runs: [run("1")] }) }));
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("30");
+  });
 });

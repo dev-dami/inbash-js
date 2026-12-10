@@ -167,7 +167,11 @@ export function createRunsHandler(options: RunsHandlerOptions): (request: Reques
         if (str(key)) rejected.push(key);
       }
     }
-    await options.store.put(good);
+    try {
+      await options.store.put(good);
+    } catch {
+      return json(503, { error: "store unavailable", retryAfter: 30 }, { "retry-after": "30" });
+    }
     return json(200, rejected.length > 0 ? { acked: [...good.map((r) => r.key), ...rejected], rejected } : { acked: good.map((r) => r.key) });
   };
 }

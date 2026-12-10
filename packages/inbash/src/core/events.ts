@@ -69,7 +69,7 @@ export interface EventMap {
   /** `cron.report`: the server acked `count` outbox rows; they are deleted. */
   "job.reported": { readonly count: number };
   /** `cron.report`: a send failed (`status` 0 = no HTTP response); the next try is not before `retryAt`. */
-  "job.report-failed": { readonly status: number; readonly retryAt: number };
+  "job.report-failed": { readonly status: number; readonly retryAt: number | null };
   /** `cron.report`: the outbox passed 2 x maxQueue and its `count` oldest rows were deleted unsent. */
   "job.report-dropped": { readonly count: number };
 

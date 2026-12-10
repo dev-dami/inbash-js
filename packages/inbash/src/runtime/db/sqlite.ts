@@ -452,7 +452,7 @@ export class SqliteDb implements DbApi {
     ]).map(toRun);
   }
 
-  outboxAppendInSettle(key: RunKey, outcome: RunOutcome, retryAt: number | null = null): boolean {
+  outboxAppendInSettle(key: RunKey, outcome: RunOutcome, retryAt: number | null = null, maxQueue?: number): boolean {
     return this.#tx(() => {
       if (!this.runSettle(key, outcome, retryAt)) return false;
       const run = this.#one("SELECT started_at, ended_at FROM runs WHERE job_id = ? AND scheduled_for = ? AND attempt = ?", [
@@ -479,6 +479,8 @@ export class SqliteDb implements DbApi {
           this.#now(),
         ],
       );
+      // Bound the queue on append, in the same transaction, so a long backoff cannot grow it without limit.
+      if (maxQueue !== undefined && num(this.#one("SELECT count(*) AS n FROM outbox") ?? { n: 0 }, "n") > maxQueue) this.#compact(maxQueue);
       return true;
     });
   }
@@ -516,8 +518,13 @@ export class SqliteDb implements DbApi {
 
   outboxCompact(maxQueue: number): { readonly compacted: number; readonly dropped: number } {
     if (!isInt(maxQueue, 1)) throw new DbError("invalid", "maxQueue must be a positive integer");
+    return this.#tx(() => this.#compact(maxQueue));
+  }
+
+  /** Compaction body; the caller holds the transaction. */
+  #compact(maxQueue: number): { readonly compacted: number; readonly dropped: number } {
     const total = (): number => num(this.#one("SELECT count(*) AS n FROM outbox") ?? { n: 0 }, "n");
-    return this.#tx(() => {
+    {
       if (total() <= maxQueue) return { compacted: 0, dropped: 0 };
       let compacted = 0;
       const groups = this.#all(
@@ -540,7 +547,7 @@ export class SqliteDb implements DbApi {
       const over = total() - 2 * maxQueue;
       const dropped = over > 0 ? this.#run("DELETE FROM outbox WHERE key IN (SELECT key FROM outbox ORDER BY created_at, key LIMIT ?)", [over]) : 0;
       return { compacted, dropped };
-    });
+    }
   }
 
   outboxStats(): OutboxStats {

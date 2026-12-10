@@ -324,6 +324,84 @@ describe("cron.report reporter", () => {
   });
 });
 
+describe("cron.report non-retryable 4xx", () => {
+  const status = (code: number, inner?: Handler): Handler => async (req) => (inner && code === 0 ? inner(req) : new Response("{}", { status: code }));
+
+  it("413: halves the batch and retries promptly once; a second 413 backs off at the cap", async () => {
+    let calls = 0;
+    const big: Handler = async (req) => {
+      const n = ((await req.clone().json()) as { runs: unknown[] }).runs.length;
+      calls++;
+      return n > 2 ? new Response("{}", { status: 413 }) : handler(req);
+    };
+    const r = await rig({ batchSize: 8 }, { handler: big });
+    await seed(r.db, "a", 8);
+    await r.reporter.flush();
+    await until(() => r.link.sent.length >= 2);
+    expect(r.link.sent.map((s) => sentRuns(s).length).slice(0, 2)).toEqual([8, 4]);
+    expect(ofType(r.events, "job.report-failed")[0]).toMatchObject({ status: 413 });
+    // 8 -> 4 promptly (no backoff); the 4 is still too big (413 again): backs off, no fast loop.
+    const before = r.link.sent.length;
+    expect(before).toBe(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(r.link.sent.length).toBe(before);
+    expect(calls).toBe(before);
+    expect((await r.db.outboxStats()).rows).toBe(8);
+  });
+
+  it("401/403: rows kept, job.report-failed carries the status, the timer is disarmed until report(options) or online", async () => {
+    for (const code of [401, 403]) {
+      const r = await rig({}, { handler: status(code) });
+      await seed(r.db, "a", 2);
+      await r.reporter.flush();
+      expect(ofType(r.events, "job.report-failed")).toEqual([{ status: code, retryAt: null }]);
+      await vi.advanceTimersByTimeAsync(2 * 60 * MIN);
+      expect(r.link.sent).toHaveLength(1);
+      await r.reporter.flush();
+      expect(r.link.sent).toHaveLength(1);
+      expect((await r.db.outboxStats()).rows).toBe(2);
+      r.reporter.configure({ url: URL_, jitterMs: 0, minIntervalMs: 0 });
+      await vi.advanceTimersByTimeAsync(1);
+      await until(() => r.link.sent.length === 2);
+      await vi.advanceTimersByTimeAsync(2 * 60 * MIN);
+      expect(r.link.sent).toHaveLength(2); // refused again: halted again
+      r.target.dispatchEvent(new Event("online"));
+      await until(() => r.link.sent.length === 3);
+    }
+  });
+
+  it("400/422: rows kept, event emitted, backs off at the cap (no fast retry)", async () => {
+    for (const code of [400, 422]) {
+      const r = await rig({}, { handler: status(code) });
+      await seed(r.db, "a", 1);
+      await r.reporter.flush();
+      const t = Date.now();
+      expect(ofType(r.events, "job.report-failed")).toEqual([{ status: code, retryAt: t + 15 * MIN }]);
+      await vi.advanceTimersByTimeAsync(14 * MIN);
+      expect(r.link.sent).toHaveLength(1);
+      expect((await r.db.outboxStats()).rows).toBe(1);
+      await vi.advanceTimersByTimeAsync(MIN + 1);
+      await until(() => r.link.sent.length === 2);
+    }
+  });
+
+  it("settle storm during a long backoff keeps the outbox <= 2 x maxQueue, failures preserved", async () => {
+    const r = await rig({ maxQueue: 5 }, { handler: status(400) });
+    await seed(r.db, "a", 1, "failed");
+    await r.reporter.flush(); // backs off 15 min
+    const failed: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      const key = { job_id: "a", scheduled_for: ++slot * MIN, attempt: 0 };
+      await r.db.runClaim({ ...key, lease_tab: "t", lease_until: Date.now() + 30_000 });
+      const failing = i % 10 === 0;
+      await r.db.outboxAppendInSettle(key, { status: failing ? "failed" : "succeeded", exit_code: failing ? 1 : 0 }, null, 5);
+      if (failing) failed.push(`a|${key.scheduled_for}|0`);
+      expect((await r.db.outboxStats()).rows).toBeLessThanOrEqual(10);
+    }
+    expect((await r.db.outboxStats()).failures).toBe(failed.length + 1);
+  });
+});
+
 describe("cron.report through the cron runtime", () => {
   let tab: Tab;
   let shared: Db;

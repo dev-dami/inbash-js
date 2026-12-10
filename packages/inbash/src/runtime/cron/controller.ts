@@ -532,7 +532,7 @@ export function createCron(deps: CronDeps): CronRuntime {
 
   const settle = async (key: RunKey, outcome: RunOutcome, retryAt: number | null = null): Promise<boolean> => {
     if (!reporter.enabled()) return deps.db.runSettle(key, outcome, retryAt);
-    const settled = await deps.db.outboxAppendInSettle(key, outcome, retryAt);
+    const settled = await deps.db.outboxAppendInSettle(key, outcome, retryAt, reporter.maxQueue());
     if (settled) reporter.kick("settle");
     return settled;
   };
