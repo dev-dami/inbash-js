@@ -16,6 +16,9 @@
  *    event carries it), not when the work finishes.
  *  - A verb that is invalid in the current status rejects with
  *    ControllerError("invalid-transition"); it never silently no-ops.
+ *  - cancel always wins; it preempts an in-flight start/pause/resume via
+ *    AbortSignal (that verb rejects ControllerError("cancelled")), and a
+ *    concurrent second cancel returns the same promise.
  *  - cancel cascades to children (structured, like an Effect fiber); pause and
  *    resume never cascade. Pausing a cron job does not pause its running process.
  *  - Terminal statuses (succeeded, failed, cancelled) are final for that id.
@@ -251,6 +254,7 @@ export function serializeError(error: unknown): SerializedError {
 
 export type ControllerErrorCode =
   | "invalid-transition"
+  | "cancelled"
   | "unsupported"
   | "leader-lost"
   | "machine-down"

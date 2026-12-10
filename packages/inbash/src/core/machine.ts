@@ -6,13 +6,20 @@
  *
  *   verb(reason)  ->  caps check ("unsupported"), in-flight check and TRANSITIONS check
  *                     ("invalid-transition"), take the in-flight slot,
- *                     cancel: cascade to live children first (all settle; failures are
- *                     reported in the commit's `error`, code "cascade"),
- *                     await effect(verb), re-check, commit + `controller.transition`,
- *                     free the slot, resolve with the committed snapshot.
+ *                     await effect(verb, reason, signal), re-check, commit +
+ *                     `controller.transition`, free the slot, resolve with the snapshot.
  *
- * One verb runs at a time per controller: a verb called while another is in
- * flight rejects `invalid-transition` at once and never runs its effect.
+ * start, pause and resume are mutually exclusive: one called while another (or
+ * a cancel) is in flight rejects `invalid-transition` at once and never runs
+ * its effect.
+ *
+ * Cancel always wins. cancel during an in-flight start/pause/resume aborts that
+ * verb's AbortSignal and waits for its effect to settle (promptly if the effect
+ * honours the signal); the preempted verb rejects ControllerError("cancelled")
+ * and commits nothing. cancel then cascades to live children (each preempted
+ * the same way; all settle; failures are reported in the commit's `error`,
+ * code "cascade"), runs effect("cancel") and commits `cancelled`. A second
+ * cancel while one is in flight returns the same promise.
  *
  * Work that ends on its own (a process exits, a request completes) calls
  * `finish`. Detail changes go through `update`. Both commit through RuntimeState.
@@ -46,8 +53,10 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
   readonly observe: (listener: Listener<Snapshot<K>>) => Unsubscribe;
   protected readonly state: StateWriter;
   #snapshot: Snapshot<K>;
-  /** The verb whose effect is running, if any. */
-  #inflight: Verb | null = null;
+  /** The start/pause/resume whose effect is running, if any. `settled` never rejects. */
+  #inflight: { readonly verb: Verb; readonly abort: AbortController; readonly settled: Promise<void> } | null = null;
+  /** The cancel in flight, if any; concurrent cancels share it. */
+  #cancelling: Promise<Snapshot<K>> | null = null;
 
   constructor(state: StateWriter, init: MachineInit<K>) {
     this.state = state;
@@ -57,7 +66,7 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
     this.start = this.#verb("start") as Controller<K>["start"];
     this.pause = this.#verb("pause") as Controller<K>["pause"];
     this.resume = this.#verb("resume") as Controller<K>["resume"];
-    this.cancel = this.#verb("cancel") as Controller<K>["cancel"];
+    this.cancel = ((reason?: string) => this.#cancel(reason)) as Controller<K>["cancel"];
     this.inspect = () => this.#snapshot;
     this.observe = (listener) => state.observe(this.id, listener);
     this.#snapshot = state.register<K>(this, {
@@ -75,9 +84,10 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
   /**
    * The kind-specific work behind a verb (spawn, SIGSTOP, arm...). It runs after
    * the transition is checked and before it is committed; if it throws, the verb
-   * rejects with that error and nothing is committed.
+   * rejects with that error and nothing is committed. `signal` aborts when a
+   * cancel preempts the verb: stop the work and settle (throwing is fine).
    */
-  protected abstract effect(verb: Verb, reason: string | null): void | Promise<void>;
+  protected abstract effect(verb: Verb, reason: string | null, signal: AbortSignal): void | Promise<void>;
 
   /** Commit a change that is not a verb (detail, output counters). */
   protected update(patch: Patch<K>, events: readonly PendingEvent[]): Snapshot<K> {
@@ -100,26 +110,65 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
     ]);
   }
 
-  #verb(verb: Verb): (reason?: string) => Promise<Snapshot<K>> {
+  #verb(verb: Exclude<Verb, "cancel">): (reason?: string) => Promise<Snapshot<K>> {
     return async (reason) => {
       this.#check(verb);
-      if (this.#inflight !== null) {
-        throw new ControllerError("invalid-transition", this.id, `cannot ${verb} ${this.id}: ${this.#inflight} is in flight`);
+      const busy = this.#cancelling !== null ? "cancel" : this.#inflight?.verb;
+      if (busy !== undefined) {
+        throw new ControllerError("invalid-transition", this.id, `cannot ${verb} ${this.id}: ${busy} is in flight`);
       }
-      this.#inflight = verb;
+      const abort = new AbortController();
+      let done!: () => void;
+      const settled = new Promise<void>((resolve) => (done = resolve));
+      this.#inflight = { verb, abort, settled };
       try {
-        const error = verb === "cancel" ? await this.#cascade(reason) : null;
-        await this.effect(verb, reason ?? null);
+        try {
+          await this.effect(verb, reason ?? null, abort.signal);
+        } catch (error) {
+          if (!abort.signal.aborted) throw error;
+        }
+        if (abort.signal.aborted) {
+          throw new ControllerError("cancelled", this.id, `${verb} ${this.id} was preempted by cancel`);
+        }
         this.#check(verb);
         const from = this.#snapshot.status;
         const { to } = TRANSITIONS[verb];
-        return this.update({ status: to, error }, [
-          { type: "controller.transition", data: { verb, from, to, reason: reason ?? null, error } },
+        return this.update({ status: to, error: null }, [
+          { type: "controller.transition", data: { verb, from, to, reason: reason ?? null, error: null } },
         ]);
       } finally {
         this.#inflight = null;
+        done();
       }
     };
+  }
+
+  #cancel(reason: string | undefined): Promise<Snapshot<K>> {
+    if (this.#cancelling !== null) return this.#cancelling;
+    try {
+      this.#check("cancel");
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const run = async (): Promise<Snapshot<K>> => {
+      const preempted = this.#inflight;
+      if (preempted !== null) {
+        preempted.abort.abort(new ControllerError("cancelled", this.id, `${preempted.verb} ${this.id} was preempted by cancel`));
+        await preempted.settled;
+      }
+      const error = await this.#cascade(reason);
+      await this.effect("cancel", reason ?? null, new AbortController().signal);
+      this.#check("cancel");
+      const from = this.#snapshot.status;
+      return this.update({ status: "cancelled", error }, [
+        { type: "controller.transition", data: { verb: "cancel", from, to: "cancelled", reason: reason ?? null, error } },
+      ]);
+    };
+    const promise = run().finally(() => {
+      if (this.#cancelling === promise) this.#cancelling = null;
+    });
+    this.#cancelling = promise;
+    return promise;
   }
 
   #check(verb: Verb): void {
@@ -131,8 +180,8 @@ export abstract class ControllerMachine<K extends Kind> implements Controller<K>
   }
 
   /**
-   * Cancel every live child and wait for all of them to settle. A child that
-   * ended (or is busy) meanwhile is fine; any other failure is collected, and
+   * Cancel every live child (preempting any in-flight verb) and wait for all of
+   * them to settle. A child that ended meanwhile is fine; any other failure is collected, and
    * the parent still cancels, carrying them as one SerializedError (code "cascade").
    */
   async #cascade(reason: string | undefined): Promise<SerializedError | null> {

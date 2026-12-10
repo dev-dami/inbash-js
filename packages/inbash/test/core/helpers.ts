@@ -11,7 +11,7 @@ export class TestStore extends ControllerMachine<"store"> {
     super(state, { id: `store:${name}`, kind: "store", caps: options.caps ?? STORE_CAPS, parent: options.parent ?? null, label: name, detail });
   }
 
-  protected effect(_verb: Verb, _reason: string | null): void | Promise<void> {}
+  protected effect(_verb: Verb, _reason: string | null, _signal: AbortSignal): void | Promise<void> {}
 
   get log(): StateWriter["events"] {
     return this.state.events;
