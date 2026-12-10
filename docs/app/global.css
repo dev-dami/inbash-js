@@ -730,7 +730,6 @@ pre {
 }
 .prose th,
 .prose td {
-  overflow-wrap: anywhere;
   padding: 12px 16px !important;
   vertical-align: top;
   border: 0 !important;
@@ -752,10 +751,23 @@ pre {
 .prose td code {
   font-size: 14px;
   white-space: normal;
-  overflow-wrap: anywhere;
   border: 0 !important;
   background: transparent !important;
   padding: 0 !important;
+}
+/* first column of every docs table: identifiers never break mid-word */
+.prose th:first-child,
+.prose td:first-child,
+.prose td:first-child code {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+  width: 1%;
+}
+/* only the §5.3 cancel column cells (span.idwrap) hold long identifiers */
+.prose .idwrap,
+.prose .idwrap code {
+  overflow-wrap: anywhere;
 }
 /* code inside a header cell takes the header's mono size, not body code size */
 .prose thead th code {
