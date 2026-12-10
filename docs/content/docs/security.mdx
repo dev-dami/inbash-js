@@ -95,6 +95,8 @@ Every agent call spends a token from both buckets, denied calls included, so a l
 
 v86 is the sandbox between the guest and the host page. The tables below are about agent runs inside one guest, attacking each other or the host's policy.
 
+### Defended
+
 <div className="ib-stack ib-plain">
 
 | an agent run tries to | defended by |
@@ -115,6 +117,8 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 
 </div>
 
+### Not defended
+
 <div className="ib-stack ib-plain">
 
 | not defended | what it means |
@@ -129,6 +133,8 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | kernel exploits | a root escape inside the guest defeats every row above |
 | CPU | a run can keep all 128 of its processes busy |
 | app-trust code | it is root and can do anything in the guest |
+| an escape from the v86 emulator into the page | the page's own JS sandbox is the next boundary |
+| enabling a guest NIC (`guestNetwork` `fetch` or `wisp`) | guest processes can open sockets directly, bypassing net grants and policy. Keep the default `gateway` mode for agent workloads |
 
 </div>
 

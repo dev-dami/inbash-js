@@ -29,7 +29,7 @@ An adapter declares what it can do as a plain object, `Capabilities`. The runtim
 | `snapshots` | every boot is cold; no session restore | `true` |
 | `posix` | no shell: commands must be `argv` | `true` |
 | `users` | one identity for every process; [agent trust](/docs/security) rejects | `true` |
-| `networking` | the guest NIC modes it offers, a list | `gateway`, `fetch`, `wisp` |
+| `networking` | the guest NIC modes it offers, a list | `gateway` (default, no NIC), `fetch`, `wisp`; the last two give the guest a NIC that bypasses net policy, see [security](/docs/security#not-defended) |
 | `bulk` | no bulk byte channel on the adapter; files and big replies go over the control line | `false`: the v86 guest link uses its bridge v2 port internally ([measured](/docs/browser-limits#measured)) |
 
 The process controller reads these at verb time. Until the machine reports its capabilities, a process advertises the most restrictive set.

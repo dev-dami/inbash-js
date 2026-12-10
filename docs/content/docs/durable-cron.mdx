@@ -57,11 +57,17 @@ The rows are typed as `JobRow` and `RunRow`. `job.history()` returns `RunRow`s; 
 
 ## What survives a reload
 
-| survives | does not survive |
-|---|---|
-| job rows: spec, status, `next_run`, counters | running guest processes |
-| run rows: attempts, leases, exit codes, pending `retry_at` | the guest file system (survives a snapshot restore, not a cold boot) |
-| [store](/docs/store) namespaces | timers armed by the old tab |
+**Survives a reload**
+
+- job rows: spec, status, `next_run`, counters
+- run rows: attempts, leases, exit codes, pending `retry_at`
+- [store](/docs/store) namespaces
+
+**Does not survive**
+
+- running guest processes
+- the guest file system (survives a snapshot restore, not a cold boot)
+- timers armed by the old tab
 
 A process does not survive a reload because the VM it ran in is gone. Its run row survives with `status = running` and a lease that is about to expire. That is how the next tab to open the scope knows the run was interrupted.
 
