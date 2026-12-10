@@ -26,6 +26,15 @@
  *   K1 additions: PUT takes an optional 6th field `<mode octal>` (applied on the last
  *   chunk) and an empty chunk is sent as `-`; SIG, PUT (every chunk) and REAP are
  *   answered with `ACK <id>` (REAP: `ACK reap`) or `ERR <id> ...`.
+ *   K-RPC addition: replies longer than RES_INLINE base64 chars go as chunks
+ *     RESC <n> <len> <last:0|1>\n<len base64 bytes>\n
+ *                                            the agent reads exactly <len> bytes with
+ *                                            `dd iflag=fullblock` (not sh `read`), appends
+ *                                            to rpc/<n>.part, answers `ACK r<n>`; on last=1
+ *                                            it renames the file to rpc/<n>.res. One chunk
+ *                                            (<= RES_CHUNK) in flight per n, so the guest tty
+ *                                            backlog stays bounded. Concatenated chunks are
+ *                                            the base64 of the reply JSON (<= MAX_RPC_BYTES).
  *
  *   guest -> host (prefix "\x1eINB1 "; one writer: the agent's emitter loop, fed by a
  *   FIFO; every producer writes one line < PIPE_BUF so FIFO writes are atomic)
@@ -35,8 +44,9 @@
  *     PID <id> <pid>
  *     OUT (bulk channel, see below)
  *     EXIT <id> <code>                      after the final OUT flush; code = $? (128+n on signal n)
- *     RPC <n> <b64 json>                    a call from the in-guest `inbash` CLI;
- *                                            JSON = GuestRpc plus `from` (INBASH_PROC or null)
+ *     RPC <n> <b64 json>                    legacy serial form of an RPC (still accepted;
+ *                                            capped at one PIPE_BUF line). The CLI now sends
+ *                                            RPCs on the bulk channel, see below.
  *     ERR <id|-> <b64 message>
  *
  *   guest -> host on the bulk channel (binary; writers serialize on a flock so a
@@ -53,6 +63,14 @@
  *                                            the bulk lock before killing watchers, and the host
  *                                            resets its bulk parser on `ACK reap` and on
  *                                            handshake, so a cut frame cannot stall later output.
+ *     "\x1eINB1 RPC <n> <len>\n" then <len> bytes of JSON   (K-RPC) a call from the
+ *                                            in-guest `inbash` CLI; n = its pid; JSON = GuestRpc
+ *                                            plus `from` (INBASH_PROC or null). Written under the
+ *                                            bulk lock, so concurrent callers never interleave and
+ *                                            the host assembles each frame whole. <len> <=
+ *                                            MAX_RPC_BYTES (8 MiB): the CLI refuses larger
+ *                                            requests (exit 2); the host answers a larger header
+ *                                            with a `too-large` error and resyncs as for OUT.
  *
  * stdout and stderr are separate files in guest tmpfs, so streams never merge
  * (the spike's tty capture merged them). Order *between* the two streams is only
@@ -73,6 +91,12 @@ export const AGENT_PROTOCOL = 1;
 export const CHUNK_BYTES = 2048;
 /** Max payload bytes of one bulk OUT frame; a longer header is treated as a desync. */
 export const MAX_FRAME_BYTES: number = 1024 * 1024;
+/** Max bytes of one RPC request JSON (bulk `RPC` frame) and of one reply JSON. Both sides enforce it. */
+export const MAX_RPC_BYTES: number = 8 * 1024 * 1024;
+/** Base64 chars per `RESC` reply chunk; the guest tty backlog stays below this (one chunk in flight). */
+export const RES_CHUNK: number = 32 * 1024;
+/** Replies up to this many base64 chars go as one `RES` line (sh `read` handles short lines fast). */
+const RES_INLINE = 3000;
 /** Max bytes of a bulk header line kept while scanning for a newline. */
 const MAX_HEADER_BYTES = 512;
 
@@ -220,16 +244,31 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       send(line);
     });
 
-  const answerRpc = async (n: string, payload: string): Promise<void> => {
+  // Short replies: one RES line. Long ones: RESC chunks, each acked (`ACK r<n>`) before the next.
+  const reply = async (n: string, result: GuestRpcResult): Promise<void> => {
+    let bytes = utf8.encode(JSON.stringify(result));
+    if (bytes.length > MAX_RPC_BYTES) {
+      const tooLarge: GuestRpcResult = { ok: false, code: "too-large", message: `reply of ${bytes.length} bytes exceeds ${MAX_RPC_BYTES}` };
+      bytes = utf8.encode(JSON.stringify(tooLarge));
+    }
+    const b64 = bytesToB64(bytes);
+    if (b64.length <= RES_INLINE) return send(`RES ${n} ${b64}`);
+    for (let o = 0; o < b64.length; o += RES_CHUNK) {
+      const part = b64.slice(o, o + RES_CHUNK);
+      await expectAck(`r${n}`, `RESC ${n} ${part.length} ${o + RES_CHUNK >= b64.length ? 1 : 0}\n${part}`);
+    }
+  };
+
+  const answerRpc = async (n: string, json: () => string): Promise<void> => {
     let result: GuestRpcResult;
     try {
-      const { from, ...rpc } = JSON.parse(b64ToStr(payload)) as GuestRpc & { from?: string | null };
+      const { from, ...rpc } = JSON.parse(json()) as GuestRpc & { from?: string | null };
       const call: GuestRpcCall = { n: Number(n), from: from ?? null, rpc: rpc as GuestRpc };
       result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
     } catch (e) {
       result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
     }
-    send(`RES ${n} ${strToB64(JSON.stringify(result))}`);
+    await reply(n, result);
   };
 
   const onFrame = (f: readonly string[]): void => {
@@ -275,7 +314,8 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
         return;
       }
       case "RPC":
-        void answerRpc(a, b);
+        // Protocol v1 serial form (one line, < PIPE_BUF); the CLI now sends RPCs on the bulk channel.
+        answerRpc(a, () => b64ToStr(b)).catch(() => {});
         return;
       default:
         noise++;
@@ -307,11 +347,14 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
 
   // Bulk channel: "<prefix>OUT <id> <1|2> <offset> <len>\n" then <len> raw bytes.
   // Payload pieces are delivered as they arrive, with their own offsets.
+  // "<prefix>RPC <n> <len>\n" then <len> bytes of request JSON, assembled whole.
   let head = "";
   let body: { id: string; stream: "stdout" | "stderr"; offset: number; left: number } | null = null;
+  let rpcBody: { n: string; bytes: Uint8Array; got: number } | null = null;
   function resetBulk(): void {
     head = "";
     body = null;
+    rpcBody = null;
   }
   const isCount = (s: string | undefined): boolean => s !== undefined && /^[0-9]{1,10}$/.test(s);
   const deliver = (id: string, stream: "stdout" | "stderr", bytes: Uint8Array, offset: number): void => {
@@ -332,6 +375,18 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
         if (body.left === 0) body = null;
         continue;
       }
+      if (rpcBody) {
+        const r = rpcBody;
+        const n = Math.min(r.bytes.length - r.got, bytes.length - i);
+        r.bytes.set(bytes.subarray(i, i + n), r.got);
+        r.got += n;
+        i += n;
+        if (r.got === r.bytes.length) {
+          rpcBody = null;
+          answerRpc(r.n, () => utf8d.decode(r.bytes)).catch(() => {});
+        }
+        continue;
+      }
       const nl = bytes.indexOf(10, i);
       const end = nl < 0 ? bytes.length : nl;
       for (let k = i; k < end; k++) head += String.fromCharCode(bytes[k] as number);
@@ -347,6 +402,22 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       const at = line.indexOf(FRAME_PREFIX);
       const [kind, id = "", stream, offset, len] = at < 0 ? [] : line.slice(at + FRAME_PREFIX.length).split(" ");
       const left = Number(len);
+      if (kind === "RPC" && isCount(id) && isCount(stream) && offset === undefined) {
+        const size = Number(stream);
+        if (size > MAX_RPC_BYTES) {
+          // Refuse without reading: the payload is scanned as noise until the next header.
+          noise++;
+          reply(id, { ok: false, code: "too-large", message: `request of ${size} bytes exceeds ${MAX_RPC_BYTES}` }).catch(() => {});
+          continue;
+        }
+        frames++;
+        rpcBody = { n: id, bytes: new Uint8Array(size), got: 0 };
+        if (size === 0) {
+          rpcBody = null;
+          answerRpc(id, () => "").catch(() => {});
+        }
+        continue;
+      }
       if (kind !== "OUT" || (stream !== "1" && stream !== "2") || !isCount(offset) || !isCount(len) || left > MAX_FRAME_BYTES) {
         // Noise, or a forged/cut header: drop it and resync on the next header line.
         noise++;
