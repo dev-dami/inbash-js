@@ -89,6 +89,11 @@ export function createV86Driver(options: {
    * `import("v86")` so the app's bundler puts v86 in the worker bundle only.
    */
   readonly loadV86?: () => Promise<V86Module>;
+  /**
+   * Install the receive-queue notify hook (default true). false, or env
+   * INBASH_NO_KICK_HOOK=1, leaves bulkWrite on its fallback: one macrotask poll per wait.
+   */
+  readonly kickHook?: boolean;
 }): KernelDriver & { readonly bulkStats: () => BulkStats } {
   let emulator: V86Instance | null = null;
   let destroyed = false;
@@ -139,6 +144,8 @@ export function createV86Driver(options: {
   // write to the notify BAR at offset 0, where v86 0.5.494 runs an empty handler for
   // every receive queue). The hook wraps that io-port entry's write16 to wake writers.
   const stats = { hooked: false, kicks: 0, waits: 0, port1Generic: false };
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const kickHook = options.kickHook ?? env?.INBASH_NO_KICK_HOOK !== "1";
   let kickWaiters: (() => void)[] = [];
   const kicked = (): void => {
     stats.kicks++;
@@ -160,6 +167,7 @@ export function createV86Driver(options: {
       };
       stats.port1Generic = true;
     }
+    if (!kickHook) return;
     const entry = vc?.virtio?.pci_bars?.[1]?.entries?.[0];
     if (entry === undefined || typeof entry.write16 !== "function") return;
     const original = entry.write16;

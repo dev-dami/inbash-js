@@ -42,6 +42,7 @@ F=$D/out.fifo
 H=/dev/hvc0
 B=/dev/vport0p1
 Q=$D/rpcq.fifo
+MAX=8388608   # RPC request/reply limit (MAX_RPC_BYTES)
 PFX="$(printf '\036')INB1"
 
 stty raw -echo 2>/dev/null
@@ -142,7 +143,13 @@ do_put() {
 }
 
 # Port 1 reader: every host->guest INB2 frame. A header that does not parse
-# (never expected: only the host writes here) is logged and skipped.
+# (never expected: only the host writes here) is logged and skipped, and so is a
+# length over the 8 MiB limit (+ the RPCR "<exit>" line), before any dd.
+# The CLI wake is a signal to pid <tag>, so it is sent only to a live inbash CLI
+# with a request pending: $R/<tag>.q non-empty (the CLI empties it as soon as it
+# wakes; its error exits remove it) and /proc/<tag>/cmdline naming /usr/bin/inbash
+# (`read` drops the NULs: "/bin/sh/usr/bin/inbashstoreget..."). A pid that died or
+# was reused by another program gets files only; the writer's prune removes them.
 reader() {
   exec 0<&8 3>&- 5>&-
   while :; do
@@ -150,15 +157,23 @@ reader() {
     set -f; set -- $h; set +f
     if [ "$1" != INB2 ] || [ $# -ne 4 ] || [ ${#h} -ne 31 ]; then echo "port1: bad header [$h]" >&2; continue; fi
     case $3:$4 in *[!0-9:]*) echo "port1: bad header [$h]" >&2; continue;; esac
+    if [ "$4" -gt $((MAX + 16)) ]; then echo "port1: frame too long [$h]" >&2; continue; fi
     # The waiter opens .res only after the wake, so no .part + mv (one fork less).
     t=$R/$3.res
-    if [ "$2" = RPCR ] && [ "$4" -gt 0 ]; then
-      IFS= read -r st
-      left=$(($4 - ${#st} - 1))
-      [ $left -gt 0 ] && dd of="$t" bs=65536 iflag=fullblock,count_bytes count=$left 2>/dev/null
+    if [ "$2" = RPCR ]; then
+      # An empty RPCR (no "<exit>" line) still answers the CLI: "-" is a bad reply.
+      st=- left=0
+      if [ "$4" -gt 0 ]; then
+        IFS= read -r st
+        left=$(($4 - ${#st} - 1))
+        [ $left -gt $MAX ] && left=0 st=-
+        [ $left -gt 0 ] && dd of="$t" bs=65536 iflag=fullblock,count_bytes count=$left 2>/dev/null
+      fi
       echo "$st $left" > "$R/$3.n"
-      # No .q: the CLI exited on an error path (its trap removed them); the pid may be reused.
-      [ -e "$R/$3.q" ] && kill -USR1 "$3" 2>/dev/null
+      if [ -s "$R/$3.q" ]; then
+        c=; IFS= read -r c < "/proc/$3/cmdline" 2>/dev/null
+        case $c in */usr/bin/inbash*) kill -USR1 "$3" 2>/dev/null;; esac
+      fi
       continue
     fi
     if [ "$4" -gt 0 ]; then dd of="$t" bs=65536 iflag=fullblock,count_bytes count="$4" 2>/dev/null; else : > "$t"; fi
@@ -169,8 +184,9 @@ reader() {
 # Port 1 writer: one RPCQ frame per "<pid> <size>" line on $Q. The CLI counts
 # the size as it writes $R/<pid>.q (no stat fork here); a missing file is skipped
 # (a `{ } 4<` redirect failure does not exit ash, an `exec 4<` one would).
-# Every 64 frames it also removes the empty files the CLI leaves behind (.q, .n,
-# .res, .q.dd) once their pid is gone: one rm for the batch.
+# Every 64 lines it also removes the files the CLI leaves behind (.q, .n, .res,
+# .q.dd) once their pid is gone, found by .n or .q (a CLI killed before any reply
+# has no .n): one rm for the batch.
 writer() {
   exec 0<>"$Q" 1>&8 3>&- 5>&- 8>&-
   i=0
@@ -185,9 +201,9 @@ writer() {
 }
 prune() {
   set --
-  for f in "$R"/*.n; do
+  for f in "$R"/*.n "$R"/*.q; do
     [ -f "$f" ] || continue
-    p=${f##*/}; p=${p%.n}
+    p=${f##*/}; p=${p%.?}
     [ -d "/proc/$p" ] || set -- "$@" "$R/$p.n" "$R/$p.q" "$R/$p.res" "$R/$p.q.dd"
   done
   [ $# -eq 0 ] || rm -f "$@"

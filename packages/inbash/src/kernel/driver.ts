@@ -97,7 +97,12 @@ export { createV86Driver, opaqueImport };
  * Worker). `wasmUrl` (v86's `build/v86.wasm`, served by the app) is required in
  * browsers; relative URLs resolve against the page.
  */
-export function v86Driver(options?: { readonly wasmUrl?: string; readonly worker?: boolean }): KernelDriverFactory {
+export function v86Driver(options?: {
+  readonly wasmUrl?: string;
+  readonly worker?: boolean;
+  /** In-process driver only: false disables the bulkWrite notify hook (tests; default true). */
+  readonly kickHook?: boolean;
+}): KernelDriverFactory {
   const o = options ?? {};
   return () => ((o.worker ?? !isNode()) ? createWorkerDriver(o) : createV86Driver(o));
 }
