@@ -5,6 +5,7 @@ import { startServer, type TestServer } from "./server.ts";
 
 interface BootReport {
   readonly bootMs: number;
+  readonly restoreMs: number | null;
   readonly phases: readonly string[];
   readonly maxBytesFetched: number;
   readonly bytesTotal: number | null;
@@ -124,7 +125,8 @@ describe("browser: built package in Chromium", () => {
     expect(r.phases).not.toContain("booting");
     expect(r.restoreMs).not.toBeNull();
     expect((await h((x) => x.exec("cat /root/session.txt"))).stdout.trim()).toBe("b2b-session");
-    console.log(`bootMs: first=${bootMs[0]} second=${bootMs[1]}; browser restoreMs=${r.restoreMs}`);
+    // stdout, not console.log: the reporter drops console output of passing tests.
+    process.stdout.write(`[snapshot] bootMs: first=${bootMs[0]} second=${bootMs[1]}; browser restoreMs=${r.restoreMs}\n`);
   });
 
   it("reload: event seq continues above the previous session, history spans both", async () => {
