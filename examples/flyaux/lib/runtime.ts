@@ -130,9 +130,11 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
   const store = useMemo<Store | null>(() => (runtime ? runtime.store(STORE_NS) : null), [runtime]);
   const ready = setup === "done" && store !== null;
 
-  // The runtime as `window.__flyaux`, for devtools and e2e.test.mjs (it seeds the store and runs the cron job).
+  // The runtime as `window.__flyaux`, for the Playwright e2e only (it seeds the store and
+  // runs the cron job). Test builds set NEXT_PUBLIC_FLYAUX_E2E=1; a production build
+  // exposes no runtime on window.
   useEffect(() => {
-    if (runtime) (window as { __flyaux?: Runtime }).__flyaux = runtime;
+    if (runtime && process.env.NEXT_PUBLIC_FLYAUX_E2E === "1") (window as { __flyaux?: Runtime }).__flyaux = runtime;
   }, [runtime]);
 
   // Setup once per runtime, after the machine is ready.

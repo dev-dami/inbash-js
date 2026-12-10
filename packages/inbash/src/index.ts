@@ -46,7 +46,7 @@ export type { ExecSpec, JobSpec, Json, Op, OpEnvelope, OpName, OpResult, Origin,
 
 export { ExecError } from "./runtime/process.ts";
 export type { ExecController, ExecOptions, ExecResult, Process } from "./runtime/process.ts";
-export { nextFires, catchUpCount } from "./runtime/cron.ts";
+export { nextFires, catchUpCount, ScheduleError } from "./runtime/cron.ts";
 export type { CronController, Job, JobInput, JobRow, ReportOptions, RunRow } from "./runtime/cron.ts";
 export type { OutboxRow } from "./runtime/db/types.ts";
 export { StoreError } from "./runtime/storage.ts";

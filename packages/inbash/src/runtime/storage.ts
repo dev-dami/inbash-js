@@ -60,7 +60,7 @@ export interface StoreController {
   readonly estimate: () => Promise<{ readonly usage: number; readonly quota: number; readonly persisted: boolean }>;
 }
 
-export type StoreErrorCode = "frozen" | "closed" | "conflict" | "not-json" | "quota" | "evicted";
+export type StoreErrorCode = "frozen" | "closed" | "conflict" | "not-json";
 
 export class StoreError extends Error {
   readonly code: StoreErrorCode;

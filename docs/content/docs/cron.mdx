@@ -47,7 +47,7 @@ The command is stored as canonical JSON, never as a glued string. That is why a 
 | nickname | `@hourly`, `@daily` | croner's nicknames |
 | `@every` | `@every 30s`, `@every 15m` | a fixed interval for while-open refresh loops; units `s`, `m` or `h`, epoch-aligned; minimum 10 s |
 
-A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every` under 10 s, rejects `register`.
+A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every` under 10 s, rejects `register` with a `ScheduleError`, which is also exported so a schedule can be checked before it is registered.
 
 Two pure helpers let you preview a schedule without a runtime:
 

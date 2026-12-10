@@ -1,6 +1,6 @@
 // End-to-end: Flyaux on the real Inbash runtime, in headless Chromium.
 //   node e2e.test.mjs            build, start, test, stop
-//   E2E_SKIP_BUILD=1 node e2e.test.mjs   reuse an existing .next build
+//   E2E_SKIP_BUILD=1 node e2e.test.mjs   reuse a .next build made with NEXT_PUBLIC_FLYAUX_E2E=1
 //   E2E_SHOTS=<dir>              also write 1440/390 x light/dark full-page shots
 //
 // Flow: build + `next start` (bounded) -> wait for the machine (cold boot,
@@ -30,14 +30,17 @@ const check = (ok, what) => {
   if (!ok) failures.push(what);
 };
 
+// The test hook (window.__flyaux) is compiled in only for test builds; see lib/runtime.ts.
+const env = { ...process.env, NEXT_PUBLIC_FLYAUX_E2E: "1" };
+
 if (process.env.E2E_SKIP_BUILD !== "1") {
   log("build");
-  const b = spawnSync("pnpm", ["build"], { cwd: here, stdio: "inherit", timeout: 240_000 });
+  const b = spawnSync("pnpm", ["build"], { cwd: here, stdio: "inherit", timeout: 240_000, env });
   if (b.status !== 0) throw new Error(`build failed (status ${b.status}, signal ${b.signal})`);
 }
 
 const next = fileURLToPath(new URL("node_modules/.bin/next", import.meta.url));
-const server = spawn(next, ["start", "-p", String(PORT), "-H", "127.0.0.1"], { cwd: here, stdio: ["ignore", "pipe", "pipe"], detached: true });
+const server = spawn(next, ["start", "-p", String(PORT), "-H", "127.0.0.1"], { cwd: here, stdio: ["ignore", "pipe", "pipe"], detached: true, env });
 log("server pid", server.pid);
 let serverOut = "";
 server.stdout.on("data", (d) => (serverOut += d));
