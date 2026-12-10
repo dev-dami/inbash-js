@@ -3,4 +3,67 @@ title: Browser limits
 description: What a tab cannot do, measured where we could.
 ---
 
-Written in wave 4.
+Inbash runs a Linux machine inside a browser tab. The tab sets the limits: when it lives, how fast it runs, how much it may store and what it may reach. This page lists the limits we know of, and the numbers we measured.
+
+## The tab is the computer
+
+Close the tab and the machine stops. Every guest process, cron timer and in-flight request goes with it. Nothing runs between visits.
+
+- **Closing.** `pagehide` does not fire reliably, on mobile least of all. Save state on `visibilitychange` to `hidden`, not on unload. Better still, write to [store](/docs/store) as you go.
+- **Throttling.** Browsers throttle timers in hidden tabs, and can freeze or discard a tab entirely. A cron job in a background tab fires late, or not at all. When the tab comes back, the [cron](/docs/cron) catch-up policy decides what happens to the runs it missed.
+- **Background work.** Periodic Background Sync is experimental. It works only in Chrome, only for an installed app, and only when the browser's engagement rules allow it. Do not count on it.
+
+## Storage
+
+Store data lives in OPFS, in the page's origin. The browser decides how much the origin may keep and when to drop it.
+
+| browser | quota per origin | eviction |
+|---|---|---|
+| Chrome | up to 60% of disk | whole-origin, least recently used |
+| Firefox | best-effort: the smaller of 10% of disk and 10 GiB; persistent: 50% of disk | whole-origin, least recently used |
+| Safari | | deletes script-writable storage after 7 days of Safari use without interaction with the site |
+
+Eviction removes an origin's data whole, "all of its data, not parts of it". You never lose one namespace and keep another. Safari's 7-day rule does not name OPFS; treat OPFS as at risk.
+
+```ts
+const { persisted, usage, quota } = await runtime.persist();   // ask the browser to keep this origin's data
+const now = await runtime.store.estimate();                    // { usage, quota, persisted }
+```
+
+`runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. Anything you cannot afford to lose should also live on a server.
+
+## One tab per scope
+
+Today a storage scope is open in one tab at a time. A second tab that opens the same scope fails with:
+
+```
+scope <name> is open in another tab
+```
+
+## The guest machine
+
+- **Emulated.** The guest is an i386 machine emulated by v86 in WebAssembly. It is much slower than native code. Prefer a few large commands over many small ones.
+- **Baked tools.** The Alpine image ships with `jq`, `sqlite` and `curl`. There is no package mirror to reach at run time, so the image is what you get.
+- **No network card, no TLS.** The guest has no NIC by default and no TLS stack to the outside. `curl https://…` in the guest fails. Use `inbash fetch`, which goes through the host's [net](/docs/net) policy.
+- **8 MiB RPC limit.** Each guest RPC request and reply (`inbash store`, `inbash fetch`) is capped at 8 MiB of JSON.
+- **Slow output.** Bytes cross a serial line. Big results belong in a file or in store, not in stdout.
+
+## Snapshot restore
+
+Snapshot restore is landing in this sprint; restore times are published when measured. Until then every boot is cold and the guest filesystem does not survive a reload. Keep anything that must last in [store](/docs/store).
+
+## Measured
+
+Each number carries its label: where and how it was measured.
+
+| what | number | label |
+|---|---|---|
+| image size | 17 MB | [observed, images/alpine/dist] |
+| Node cold boot | 8-11 s | [observed, P0 spike, Node 24] |
+| browser cold boot | 15-22 s | [observed, headless Chromium, this dev host, B2a test] |
+| command round trip | ~10 ms median | [observed, P0 spike] |
+| 1 MiB of stdout | 3-5 s | [observed, kernel test] |
+| raw snapshot size | ~73 MB | [observed, B2b test] |
+| guest RPC: 300 KB `store set` | ~7.9 s, jq-bound | [observed, K-RPC test] |
+
+Your numbers will differ with the machine, the browser and the guest RAM. Measure on the devices your users have.
