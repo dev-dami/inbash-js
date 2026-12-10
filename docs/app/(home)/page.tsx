@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { codeToHtml } from "shiki";
 import { Ledger } from "@/components/ledger";
-import { Mark } from "@/components/mark";
+import { Mark, Status } from "@/components/mark";
+import { inbashDark, inbashLight } from "@/lib/shiki-theme";
 
 const SNIPPET = `import { Inbash, sh } from "inbash";
 
@@ -57,7 +58,7 @@ const LIMITS = [
 export default async function HomePage() {
   const code = await codeToHtml(SNIPPET, {
     lang: "ts",
-    themes: { light: "github-light", dark: "vesper" },
+    themes: { light: inbashLight, dark: inbashDark },
     defaultColor: false,
   });
 
@@ -99,6 +100,12 @@ export default async function HomePage() {
               A cron job fires a process, the process is paused, the job is cancelled, and the cancel cascades. Event
               shapes from <code>core/events.ts</code>.
             </p>
+            <div className="ib-legend" aria-label="The six statuses">
+              <span className="ib-legend-label">status</span>
+              {(["idle", "running", "paused", "succeeded", "failed", "cancelled"] as const).map((s) => (
+                <Status key={s} s={s} />
+              ))}
+            </div>
           </div>
         </section>
 

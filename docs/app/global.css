@@ -41,8 +41,24 @@
   --color-fd-accent: var(--ib-paper-2);
   --color-fd-accent-foreground: var(--ib-ink);
   --color-fd-ring: var(--ib-paused);
-  --fd-sidebar-width: 248px;
-  --fd-toc-width: 300px;
+}
+
+/* Grid columns. Fumadocs writes these onto the layout from its own slots;
+   ours set them the same way (unlayered, so they win). */
+@media (min-width: 768px) {
+  #nd-docs-layout:has(> #nd-sidebar) {
+    --fd-sidebar-width: 248px;
+  }
+}
+@media (min-width: 1280px) {
+  #nd-docs-layout:has(> .ib-toc) {
+    --fd-toc-width: 300px;
+  }
+}
+@media (max-width: 1279.98px) {
+  #nd-docs-layout:has(> .ib-tocbar) {
+    --fd-toc-popover-height: 41px;
+  }
 }
 
 .dark {
@@ -201,8 +217,8 @@ pre {
 }
 .ib-ledger-line {
   display: grid;
-  grid-template-columns: 4ch 11ch 1fr;
-  grid-template-areas: "seq src type" ". . data";
+  grid-template-columns: 4ch 11ch minmax(0, 1fr);
+  grid-template-areas: "seq src type" ". data data";
   column-gap: 12px;
   padding: 4px 12px;
   margin: 0 !important;
@@ -235,7 +251,13 @@ pre {
 .ib-l-data {
   grid-area: data;
   color: var(--ib-ink);
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ib-l-type {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ib-ledger-line[data-to] .ib-l-data {
   color: var(--c);
@@ -245,22 +267,23 @@ pre {
   color: var(--ib-ink-2);
 }
 
-/* rail ledger (~270px): source, type and data each get a row */
-#nd-toc .ib-ledger {
+/* rail ledger (300px rail): source, type and data each get a row, and long
+   data wraps instead of truncating */
+.ib-toc .ib-ledger {
   font-size: 11px;
   line-height: 1.45;
 }
-#nd-toc .ib-ledger-line {
+.ib-toc .ib-ledger-line {
   grid-template-columns: 4ch minmax(0, 1fr);
   grid-template-areas: "seq src" ". type" ". data";
   column-gap: 8px;
   padding: 3px 10px;
 }
-#nd-toc .ib-l-type,
-#nd-toc .ib-l-data {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.ib-toc .ib-l-type,
+.ib-toc .ib-l-data {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
 }
 
 /* wide ledger (home): one row per event */
@@ -374,22 +397,187 @@ pre {
   border-bottom: 1px solid var(--ib-rule);
 }
 
-#nd-toc {
+/* sidebar footer: `light / dark` as text, pinned to the bottom */
+.ib-theme {
+  display: flex;
+  align-items: baseline;
+  gap: 0;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--ib-rule);
   font-family: var(--font-mono);
-  font-size: 12px;
-}
-#nd-toc > div {
-  gap: 16px;
-}
-#nd-toc-title {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--ib-ink-2);
 }
-#nd-toc a[data-active="true"] {
+.ib-theme button {
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  color: var(--ib-ink-2);
+  padding: 2px 0;
+  cursor: pointer;
+}
+.ib-theme button:hover {
   color: var(--ib-paused);
+}
+.ib-theme button[data-on="true"] {
+  color: var(--ib-ink);
+  text-decoration: underline;
+  text-decoration-color: var(--ib-paused);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 4px;
+}
+.ib-theme-sep {
+  margin: 0 8px;
+  color: var(--ib-rule);
+}
+
+/* mobile header: the word `menu` instead of an icon */
+.ib-menu {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ib-ink);
+  padding: 8px 4px 8px 12px;
+  cursor: pointer;
+}
+.ib-menu:hover {
+  color: var(--ib-paused);
+}
+
+/* right rail: ledger, then the numbered contents */
+.ib-toc {
+  grid-area: toc;
+  position: sticky;
+  top: var(--fd-docs-row-1);
+  height: calc(var(--fd-docs-height) - var(--fd-docs-row-1));
+  width: var(--fd-toc-width);
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 48px 20px 16px 0;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+@media (max-width: 1279.98px) {
+  .ib-toc {
+    display: none;
+  }
+}
+.ib-toc-title {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ib-ink-2);
+  margin: 0 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ib-rule);
+}
+.ib-toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.ib-toc-list a {
+  display: grid;
+  grid-template-columns: 5ch minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ib-ink-2);
+}
+.ib-toc-list li[data-depth="3"] a,
+.ib-toc-list li[data-depth="4"] a {
+  padding-left: calc(5ch + 8px);
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 12px;
+}
+.ib-toc-list a:hover {
+  color: var(--ib-ink);
+}
+.ib-toc-list a[data-active="true"] {
+  color: var(--ib-ink);
+}
+.ib-toc-num {
+  color: var(--ib-paused);
+  font-variant-numeric: tabular-nums;
+}
+
+/* mobile contents row: `§5.1 The interface ▾`, no progress ring */
+.ib-tocbar {
+  grid-area: toc-popover;
+  position: sticky;
+  top: var(--fd-docs-row-2);
+  z-index: 10;
+  height: var(--fd-toc-popover-height);
+  font-family: var(--font-mono);
+}
+@media (min-width: 1280px) {
+  .ib-tocbar {
+    display: none;
+  }
+}
+.ib-tocbar-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 41px;
+  padding: 0 16px;
+  background: var(--ib-paper);
+  border-bottom: 1px solid var(--ib-rule);
+  font-size: 12.5px;
+  color: var(--ib-ink);
+  text-align: left;
+  cursor: pointer;
+}
+@media (min-width: 768px) {
+  .ib-tocbar-row {
+    padding: 0 24px;
+  }
+}
+.ib-tocbar-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ib-tocbar-caret {
+  color: var(--ib-ink-2);
+}
+.ib-tocbar-list {
+  background: var(--ib-paper);
+  border-bottom: 1px solid var(--ib-rule);
+  padding: 8px 16px 12px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+/* previous / next: two hairline rows */
+.ib-pagenav {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  margin-top: 64px;
+  border-top: 1px solid var(--ib-rule);
+  border-bottom: 1px solid var(--ib-rule);
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+.ib-pagenav-row {
+  padding: 16px 0;
+  color: var(--ib-ink);
+}
+.ib-pagenav-row:hover {
+  color: var(--ib-paused);
+}
+.ib-pagenav-next {
+  text-align: right;
 }
 
 #nd-page h1 {
@@ -428,11 +616,30 @@ pre {
 .prose :where(h2) {
   font-family: var(--font-mono);
   font-weight: 500;
-  font-size: 22px;
+  font-size: 24px;
+  line-height: 1.25;
   letter-spacing: -0.01em;
   border-top: 1px solid var(--ib-rule);
   padding-top: 28px;
   margin-top: 52px;
+}
+/* section numbers: §5.1, §5.2 ... from the page's --ib-sec */
+#nd-page[data-numbered] .prose {
+  counter-reset: ib-h2;
+}
+#nd-page[data-numbered] .prose h2 {
+  counter-increment: ib-h2;
+}
+#nd-page[data-numbered] .prose h2::before {
+  content: "§" var(--ib-sec) "." counter(ib-h2);
+  color: var(--ib-paused);
+  margin-right: 12px;
+}
+/* heading anchors are not links to read: no underline, no hover accent */
+.prose :where(h1, h2, h3, h4) a,
+.prose :where(h1, h2, h3, h4) a:hover {
+  text-decoration: none !important;
+  color: inherit !important;
 }
 .prose :where(h3) {
   font-family: var(--font-mono);
@@ -462,43 +669,92 @@ pre {
   border: 1px solid var(--ib-rule);
   padding: 0.08em 0.32em;
 }
-.prose :where(table) {
-  font-size: 14px;
-  line-height: 1.5;
-  border: 1px solid var(--ib-rule);
+/* tables: paper body, paper-2 head, rules between rows only */
+.prose table {
+  display: table;
+  width: 100%;
   max-width: none;
+  border-collapse: collapse !important;
+  border-spacing: 0;
+  border: 0 !important;
+  border-top: 1px solid var(--ib-ink) !important;
+  font-size: 15px;
+  line-height: 1.5;
+  background: var(--ib-paper) !important;
 }
-.prose :where(thead th) {
+.prose thead th {
   font-family: var(--font-mono);
   font-weight: 500;
   font-size: 11.5px;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
   color: var(--ib-ink-2);
-  background: var(--ib-paper-2);
+  background: var(--ib-paper-2) !important;
+  text-align: left;
 }
-.prose :where(th, td) {
-  padding: 10px 12px !important;
+.prose th,
+.prose td {
+  padding: 12px 16px !important;
   vertical-align: top;
+  border: 0 !important;
+  border-bottom: 1px solid var(--ib-rule) !important;
+  background: var(--ib-paper);
 }
-.prose :where(td code) {
+.prose thead th {
+  background: var(--ib-paper-2) !important;
+}
+.prose tr {
+  background: transparent !important;
+  border: 0 !important;
+}
+.prose th:first-child,
+.prose td:first-child {
+  padding-left: 0 !important;
+}
+.prose thead th:first-child {
+  padding-left: 12px !important;
+}
+.prose td code,
+.prose th code {
+  font-size: 14px;
   white-space: nowrap;
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
 }
-.prose :where(table) {
-  display: table;
+.prose td .ib-status {
+  font-size: 14px;
 }
 .prose :where(.ib-ledger, .ib-sd) {
   max-width: none;
 }
+/* the wrapper Fumadocs puts around tables carries its own card styling */
+.prose div:has(> table) {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
 
-/* code blocks */
+/* code blocks: 14px, token colours from lib/shiki-theme.ts */
 figure.shiki,
 .prose pre,
 .ib-code pre {
   background: var(--ib-paper-2) !important;
   border: 1px solid var(--ib-rule) !important;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.6;
+}
+.prose pre code,
+.ib-code pre code {
+  font-size: 14px;
+}
+/* the copy button sat on line 1 at phone width: hide it there */
+@media (max-width: 639.98px) {
+  figure.shiki button,
+  figure.shiki [data-copy],
+  .prose figure button {
+    display: none !important;
+  }
 }
 .shiki span {
   color: var(--shiki-light);
@@ -562,6 +818,35 @@ figure.shiki,
     padding: 96px 0 88px;
     align-items: start;
   }
+}
+.ib-hero > * {
+  min-width: 0;
+}
+.ib-hero .ib-ledger {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.ib-hero-ledger {
+  display: flex;
+  flex-direction: column;
+}
+.ib-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 4px;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--ib-rule);
+  font-size: 15px;
+}
+.ib-legend-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ib-ink-2);
+  margin-right: 12px;
 }
 .ib-hero h1 {
   font-family: var(--font-mono);
@@ -654,7 +939,7 @@ figure.shiki,
 }
 @media (min-width: 700px) {
   .ib-prim {
-    padding: 20px 22px 24px;
+    padding: 20px 24px 24px;
     border-right: 1px solid var(--ib-rule);
   }
   .ib-prim:nth-child(2n) {
@@ -668,12 +953,8 @@ figure.shiki,
   .ib-prim:nth-child(2n) {
     border-right: 1px solid var(--ib-rule);
   }
-  .ib-prim:first-child {
-    padding-left: 0;
-  }
   .ib-prim:last-child {
     border-right: 0;
-    padding-right: 0;
   }
 }
 .ib-prim:hover .ib-prim-name {
@@ -751,7 +1032,7 @@ figure.shiki,
   padding: 0;
   margin: 0 0 24px;
   display: grid;
-  border-left: 3px solid var(--ib-paused);
+  gap: 16px 32px;
 }
 @media (min-width: 900px) {
   .ib-limits ul {
@@ -759,7 +1040,8 @@ figure.shiki,
   }
 }
 .ib-limits li {
-  padding: 12px 20px;
+  padding: 4px 0 4px 20px;
+  border-left: 2px solid var(--ib-paused);
   font-size: 16px;
   line-height: 1.55;
   color: var(--ib-ink-2);
