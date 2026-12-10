@@ -11,6 +11,17 @@ Paths are absolute guest paths. Every call runs as root in the guest, so it sees
 const fs = runtime.fs;
 ```
 
+| method | signature | returns |
+|---|---|---|
+| `readFile` | `(path, { encoding? })` | `Uint8Array`, or `string` with `encoding: "utf8"` |
+| `writeFile` | `(path, data, { mode?, mkdirp? })` | `{ size, sha256 }` |
+| `list` | `(path)` | `FsStat[]` |
+| `stat` | `(path)` | `FsStat`, or `null` when missing |
+| `mkdir` | `(path, { recursive?, mode? })` | `void` |
+| `rename` | `(from, to)` | `void` |
+| `rm` | `(path, { recursive?, force? })` | `void` |
+| `watch` | `(path, (event) => void)` | `stop()` |
+
 ## Reading
 
 ```ts
@@ -41,6 +52,10 @@ await fs.writeFile("/data/dump.bin", (await fetch(url)).body!);
 The write is atomic. The guest writes a temp file in the target's directory, then renames it over the target, so a reader sees the old file or the new one, never half of it. The temp name is `.inbash-w<tag>.<6 random chars>`, made with `mktemp`, so an agent that plants links under `/tmp` cannot steer root's write. If the write fails, for example `ENOSPC`, the target is untouched; a crash can leave a temp file behind.
 
 The host emits `fs.write { path, size, sha256 }` for every write. The event never carries the content.
+
+<div className="ib-inline-only">
+  <PageLedger page="fs" />
+</div>
 
 A symlink at the target path is replaced, not followed: the rename lands on the link itself.
 

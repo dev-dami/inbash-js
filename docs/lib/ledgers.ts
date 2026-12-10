@@ -59,6 +59,12 @@ export const PAGE_LEDGERS: Record<string, PageLedgerSpec> = {
       { seq: 36, source: "store:flights", type: "store.written", data: "key=LOS-LHR op=expire rev=3" },
     ],
   },
+  fs: {
+    title: "ledger · one write",
+    lines: [
+      { seq: 40, source: "fs", type: "fs.write", data: "path=/data/in.json size=1048576 sha256=9f2c…e41a" },
+    ],
+  },
   net: {
     title: "ledger · one request",
     lines: [
