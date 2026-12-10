@@ -248,8 +248,9 @@ export class SqliteDb implements DbApi {
   }
 
   /** Deletes a visible row. Expired rows are left for `kvSweep` to report. */
-  kvDelete(ns: string, key: string): boolean {
-    return this.#run("DELETE FROM kv WHERE ns = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)", [ns, key, this.#now()]) > 0;
+  kvDelete(ns: string, key: string): { deleted: boolean; rev: number } {
+    const row = this.#all("DELETE FROM kv WHERE ns = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?) RETURNING rev", [ns, key, this.#now()])[0];
+    return row === undefined ? { deleted: false, rev: 0 } : { deleted: true, rev: num(row, "rev") };
   }
 
   kvList(ns: string, options: { readonly prefix?: string; readonly limit?: number } = {}): readonly Entry[] {
@@ -392,8 +393,11 @@ export class SqliteDb implements DbApi {
     const cols = RUN_COLS.split(", ").map((c) => `r.${c}`).join(", ");
     return this.#all(
       `SELECT ${cols} FROM runs r JOIN jobs j ON j.id = r.job_id
-       WHERE r.status IN ('failed', 'interrupted') AND r.attempt < j.max_retries
-         AND (r.retry_at IS NULL OR r.retry_at <= ?1)
+       WHERE r.status IN ('failed', 'interrupted') AND r.attempt < j.max_retries AND j.status = 'active'
+         AND (
+           r.retry_at <= ?1
+           OR (r.retry_at IS NULL AND r.status = 'interrupted' AND coalesce(r.ended_at, r.started_at) >= ?1 - 86400000)
+         )
          AND NOT EXISTS (SELECT 1 FROM runs l WHERE l.job_id = r.job_id AND l.scheduled_for = r.scheduled_for AND l.attempt > r.attempt)
        ORDER BY coalesce(r.retry_at, r.ended_at, 0), r.job_id, r.scheduled_for, r.attempt`,
       [now],

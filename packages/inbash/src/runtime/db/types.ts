@@ -59,7 +59,8 @@ export interface DbApi {
   readonly kvGet: (ns: string, key: string) => Entry | undefined;
   /** Throws DbError "not-json" for values JSON cannot represent exactly. */
   readonly kvSet: (ns: string, key: string, value: Json, options?: SetOptions) => KvSetResult;
-  readonly kvDelete: (ns: string, key: string) => boolean;
+  /** `rev` is the revision of the deleted visible row, 0 when nothing was deleted. */
+  readonly kvDelete: (ns: string, key: string) => { readonly deleted: boolean; readonly rev: number };
   readonly kvList: (ns: string, options?: { readonly prefix?: string; readonly limit?: number }) => readonly Entry[];
   readonly kvClear: (ns: string) => number;
   /** Delete expired rows; returns what was deleted. */
@@ -86,9 +87,12 @@ export interface DbApi {
   /** Record the process of a running run; false if it is not running. */
   readonly runSetProcess: (key: RunKey, processId: string) => boolean;
   /**
-   * Durable retry queue: failed/interrupted runs with `attempt < jobs.max_retries`,
-   * no later attempt row for the same fire, and `retry_at` null or <= `now`.
-   * Ordered by due time. Job status is not filtered; the caller decides.
+   * Durable retry queue: failed/interrupted runs of `active` jobs with `attempt < jobs.max_retries`,
+   * no later attempt row for the same fire, and `retry_at` not null and <= `now`.
+   * Contract: callers must pass `retryAt` on every settle that wants a retry; a null
+   * `retry_at` is never due (v1-upgrade rows stay out). Exception: an `interrupted` run with
+   * null `retry_at` is due at once if it ended (else started) within the last 24 h.
+   * Ordered by due time.
    */
   readonly runsPendingRetry: (now: number) => readonly RunRow[];
   /** Running runs whose lease_until < now, oldest first. */

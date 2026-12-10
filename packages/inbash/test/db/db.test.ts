@@ -86,8 +86,8 @@ describe("kv", () => {
     await db.kvSet("ns", "b", 4);
     expect((await db.kvList("ns", { prefix: "a/" })).map((e) => e.key)).toEqual(["a/1", "a/2"]);
     expect((await db.kvList("ns", { prefix: "a", limit: 2 })).length).toBe(2);
-    expect(await db.kvDelete("ns", "b")).toBe(true);
-    expect(await db.kvDelete("ns", "b")).toBe(false);
+    expect(await db.kvDelete("ns", "b")).toEqual({ deleted: true, rev: 1 });
+    expect(await db.kvDelete("ns", "b")).toEqual({ deleted: false, rev: 0 });
     expect(await db.kvClear("ns")).toBe(3);
   });
 
@@ -97,7 +97,7 @@ describe("kv", () => {
     await db.kvSet("ns", "live", 2);
     await db.kvSet("ns", "live2", 2, { ttl: 10 });
     clock += 1_000;
-    expect(await db.kvDelete("ns", "gone")).toBe(false);
+    expect(await db.kvDelete("ns", "gone")).toEqual({ deleted: false, rev: 0 });
     expect(await db.kvClear("ns")).toBe(2);
     expect(await db.kvSweep()).toEqual([
       { ns: "ns", key: "gone", rev: 1 },
@@ -275,11 +275,29 @@ describe("cron amendments", () => {
     expect(await pending(clock + 60_000)).toEqual([["r", 2, 0]]);
   });
 
-  it("a settled run with no retry_at is due at once (recovered interrupt)", async () => {
+  it("an interrupted run with no retry_at is due at once, within a 24 h cap", async () => {
     await db.jobUpsert(job("n"));
     await db.runClaim({ job_id: "n", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
     await db.runSettle({ job_id: "n", scheduled_for: 5, attempt: 0 }, { status: "interrupted" });
     expect((await db.runsPendingRetry(clock)).map((x) => x.retry_at)).toEqual([null]);
+    expect(await db.runsPendingRetry(clock + 86_400_000)).toHaveLength(1);
+    expect(await db.runsPendingRetry(clock + 86_400_001)).toEqual([]);
+  });
+
+  it("a failed run with no retry_at is never pending (v1-upgrade rows)", async () => {
+    await db.jobUpsert(job("v"));
+    await db.runClaim({ job_id: "v", scheduled_for: 5, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.runSettle({ job_id: "v", scheduled_for: 5, attempt: 0 }, { status: "failed", exit_code: 1 });
+    expect(await db.runsPendingRetry(clock + 1_000_000)).toEqual([]);
+  });
+
+  it("only active jobs have pending retries", async () => {
+    for (const status of ["paused", "cancelled", "idle", "active"] as const) {
+      await db.jobUpsert({ ...job(status), status });
+      await db.runClaim({ job_id: status, scheduled_for: 1, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+      await db.runSettle({ job_id: status, scheduled_for: 1, attempt: 0 }, { status: "failed", exit_code: 1 }, clock);
+    }
+    expect((await db.runsPendingRetry(clock)).map((x) => x.job_id)).toEqual(["active"]);
   });
 
   it("runSettle rejects a bad retryAt", async () => {
@@ -311,7 +329,7 @@ describe("events", () => {
     at: 10 + seq,
     source: "store:flights",
     type: "store.written",
-    data: { key: `k${seq}`, op: "set", rev: seq },
+    data: { ns: "flights", key: `k${seq}`, op: "set", rev: seq },
   });
 
   it("appends and reads a range by seq", async () => {

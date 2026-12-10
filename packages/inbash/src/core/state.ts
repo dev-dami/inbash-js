@@ -196,7 +196,10 @@ export function createState(options: StateOptions = {}): StateWriter {
     register<K extends Kind>(controller: Controller<K>, initial: Omit<Snapshot<K>, "rev" | "seq" | "since">) {
       const old = entries.get(controller.id);
       if (old && !isTerminal(old.snapshot.status)) throw new Error(`${controller.id} is already registered`);
-      if (old) link(old.snapshot.parent, controller.id, false);
+      if (old) {
+        link(old.snapshot.parent, controller.id, false);
+        kids.delete(controller.id);
+      }
       const snapshot = Object.freeze({ ...initial, rev: (old?.snapshot.rev ?? 0) + 1, seq: seq + 1, since: now() }) as Snapshot<K>;
       const entry: Entry = { controller: controller as unknown as AnyController, snapshot: snapshot as AnySnapshot, observers: old?.observers ?? new Set() };
       entries.set(controller.id, entry);

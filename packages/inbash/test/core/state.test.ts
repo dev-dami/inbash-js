@@ -24,6 +24,21 @@ describe("RuntimeState", () => {
     for (const s of stores) expect(s.inspect().detail.keys).toBe(1000);
   });
 
+  it("re-registering a terminal id starts a new lifetime with no children", async () => {
+    const state = createState();
+    const parent = new TestStore(state, "p");
+    const child = new TestStore(state, "c", { parent: "store:p" });
+    await parent.start();
+    await child.start();
+    expect(state.children("store:p").map((c) => c.id)).toEqual(["store:c"]);
+    parent.succeed();
+    const again = new TestStore(state, "p");
+    expect(state.children("store:p")).toEqual([]);
+    await again.start();
+    await again.cancel("stop");
+    expect(child.inspect().status).toBe("running");
+  });
+
   it("snapshot identity is stable until rev changes", () => {
     const state = createState();
     const s = new TestStore(state, "a");
