@@ -7,7 +7,7 @@ description: What happens to fires that came due while the tab was closed, pause
 
 ## The jobs table
 
-The spec's tables, as shipped in schema version 1:
+The spec's tables, as shipped in schema version 1 (versions 1-3 in all; v3 adds the outbox table):
 
 ```sql
 CREATE TABLE jobs (
@@ -42,7 +42,7 @@ CREATE TABLE runs (
 ) WITHOUT ROWID;
 ```
 
-Schema version 2 adds three columns. They are bookkeeping, not part of the original spec:
+Schema version 2 adds three columns (version 3 adds the outbox table). They are bookkeeping, not part of the original spec:
 
 ```sql
 -- fires due while closed and not run
@@ -125,8 +125,8 @@ The sender is built so that many tabs cannot hurt the server, and a server in tr
 - **Jitter on open.** The first send after open or after the browser comes `online` waits a random 0 to `jitterMs`, 30 s by default, so clients that reconnect together spread out.
 - **Full-jitter backoff** per failed send, from 5 s up to 15 min.
 - **Retry-After** on 429 and 503, as a header or `retryAfter` in the body. It is saved on the rows, so a reload cannot skip it.
-- **401 and 403 pause reporting** until you call `report` again with new options.
-- **413 halves the batch** and retries with the smaller one.
+- **401 and 403 pause reporting** until you call `report(options)` again or the browser fires `online`.
+- **413 halves the batch** once, and only when the batch has more than one row, then retries with the smaller one. A repeated or single-row 413 backs off 15 min. Other 4xx responses except 408 also back off 15 min. A 2xx that acks nothing counts as a failure.
 
 The queue is bounded. Above `maxQueue` (1000) succeeded runs fold into one summary row per job, with a count and the first and last fire. Failures are kept. Above twice `maxQueue` the oldest rows are dropped, and the tab emits `job.report-dropped`. The other events are `job.reported` and `job.report-failed`.
 

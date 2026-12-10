@@ -49,10 +49,10 @@ scope <name> is open in another tab
 ## The guest machine
 
 - **Emulated.** The guest is an i386 machine emulated by v86 in WebAssembly. It is much slower than native code. Prefer a few large commands over many small ones.
-- **Baked tools.** The Alpine image ships with `jq`, `sqlite` and `curl`. There is no package mirror to reach at run time, so the image is what you get.
+- **Baked tools.** The Alpine image ships with `jq`, `sqlite` and `curl`. `apk add curl jq sqlite` works offline because those packages are baked into the image; other packages need a network.
 - **No network card, no TLS.** The guest has no NIC by default and no TLS stack to the outside. `curl https://…` in the guest fails. Use `inbash fetch`, which goes through the host's [net](/docs/net) policy.
 - **8 MiB RPC limit.** Each guest RPC request and reply (`inbash store`, `inbash fetch`) is capped at 8 MiB of JSON.
-- **Slow output.** Bytes cross a serial line. Big results belong in a file or in store, not in stdout.
+- **Slow output.** Bytes cross the bulk virtio path (hvc0 for output, vport0p1 for RPC). Big results belong in a file or in store, not in stdout.
 
 ## Snapshot restore
 
@@ -74,10 +74,10 @@ Each number carries its label: where and how it was measured.
 | raw snapshot size | ~73 MB | [observed, B2b test] |
 | browser reload restore | 1.65 s | [observed, headless Chromium, this dev host, snapshot-boot test] |
 | Node clean restore | 1.3-1.9 s | [observed] |
-| bridge v2: 1 MiB `store get` | ~0.46 s | [observed, dev host, idle-ish] |
-| bridge v2: 300 KB `store set` | ~0.32 s | [observed, dev host, idle-ish] |
-| bridge v2: raw 1 MiB host to guest | 75 ms | [observed, dev host, idle-ish] |
-| bridge v2: raw 1 MiB guest to host | 286 ms | [observed, dev host, idle-ish] |
+| bridge v2: 1 MiB `store get` | 460-590 ms | [observed, dev host under load 5-12] |
+| bridge v2: 300 KB `store set` | ~320 ms | [observed, dev host under load 5-12] |
+| bridge v2: raw 1 MiB host to guest | 75-489 ms | [observed, dev host under load 5-12] |
+| bridge v2: raw 1 MiB guest to host | 286-383 ms | [observed, dev host under load 5-12] |
 
 </div>
 

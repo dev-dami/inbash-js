@@ -22,7 +22,7 @@ await runtime.exec("apk add curl jq sqlite", { trust: "app" });
 
 Ops from the host (your code, another tab, a replay) are trusted. An op that comes from the guest gets the trust of the process that made it. The host looks that trust up in its spawn table by process id; it never reads it from the frame.
 
-A kernel whose capabilities say `users: false` has one identity for every process, and agent trust rejects on it. See [kernels](/docs/kernels).
+A kernel whose capabilities say `users: false` has one identity for every process: spawning with trust "agent" rejects `unsupported` when the kernel adapter declares `users: false`. See [kernels](/docs/kernels).
 
 ## Grants
 
@@ -48,9 +48,9 @@ await runtime.exec(
 
 An absent field grants nothing, so an agent process with no grants can reach nothing. Grants are ignored for `app` processes. Cron jobs take the same `trust` and `grants` fields; each fire's process gets them.
 
-Namespaces that start with `__` are reserved for the runtime (the `__net` cache, the report outbox) and are never grantable: `isOp` rejects an op whose grants name one.
+Namespaces that start with `__` are reserved for the runtime (the `__net` cache) and are never grantable: `isOp` rejects an op whose grants name one.
 
-A `net` grant is an exact origin, `https://host[:port]`, exactly as `new URL(x).origin` prints it. `https://api.example.com` does not cover `http://api.example.com`, `https://www.api.example.com` or port 8443. There are no wildcards and no paths.
+A `net` grant is an exact `http:` or `https:` origin, `https://host[:port]`, exactly as `new URL(x).origin` prints it. `https://api.example.com` does not cover `http://api.example.com`, `https://www.api.example.com` or port 8443. There are no wildcards and no paths.
 
 ## What an agent run can and cannot do
 
@@ -70,7 +70,7 @@ A `net` grant is an exact origin, `https://host[:port]`, exactly as `new URL(x).
 
 ### How guest calls are attributed
 
-Each agent run gets a channel dir, mode 0700 and owned by its uid, with a request FIFO. The `inbash` CLI writes `<pid> <size>` and the payload into it. A root relay in the guest agent reads exactly that many bytes, stamps the run's process id on the frame and forwards it to the host. The host looks up trust and grants by the stamped id. Replies go back into the run's own dir only.
+Each agent run gets a channel dir on a per-run tmpfs, owned by root:inbN with mode 2750, with a request FIFO. Only its `tmp/` and `t/` subdirs are mode 0700 and owned by the run's uid. The `inbash` CLI writes `<pid> <size>` and the payload into it. A root relay in the guest agent reads exactly that many bytes, stamps the run's process id on the frame and forwards it to the host. The host looks up trust and grants by the stamped id. Replies go back into the run's own dir only.
 
 An agent process cannot open the serial line, the bulk port or the agent's FIFOs. A forged frame, one that names another run or claims to be root, never reaches the host as anything but a call from the run that wrote it.
 
@@ -89,7 +89,7 @@ const runtime = await Inbash.boot({
 });
 ```
 
-Every agent call spends a token from both buckets, denied calls included, so a looping agent is throttled whatever it asks for. A throttled call answers `rate-limited`; the CLI prints `inbash: rate-limited: <message>` and exits 1. Each denial commits `op.rejected` with origin `guest:<processId>`, coalesced per run per second into one event with a `count`.
+Every agent call spends a token from the run's own bucket first. The global token is spent only after the run's own token is granted, so a call denied by the per-run bucket does not spend a global token. Denied calls still count against the run, so a looping agent is throttled whatever it asks for. A throttled call answers `rate-limited`; the CLI prints `inbash: rate-limited: <message>` and exits 1. Each denial commits `op.rejected` with origin `guest:<processId>`, coalesced per run per second into one event with a `count`.
 
 ## Threat model
 
@@ -102,7 +102,7 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | an agent run tries to | defended by |
 |---|---|
 | forge EXIT, OUT or RPC frames for another run | the root relay stamps the run's id; the host never trusts a frame's `from` |
-| read another run's replies, channel files or `TMPDIR` | 0700 dirs owned by that run's uid |
+| read another run's replies, channel files or `TMPDIR` | the channel dir is root:inbN mode 2750; its `tmp/` and `t/` subdirs are 0700 and owned by that run's uid |
 | read a concurrent run's files in `/tmp` | `umask 077` |
 | read files a previous run of the same uid left in `/tmp`, `/var/tmp` or `/dev/shm` | the uid sweep at run end |
 | list other runs' pids, command lines or environments | `/proc` mounted `hidepid=2` |
@@ -132,6 +132,7 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | processes inside one run | they share a uid and can interfere with each other |
 | kernel exploits | a root escape inside the guest defeats every row above |
 | CPU | a run can keep all 128 of its processes busy |
+| uid pool size | the pool has 16 uids (inb1..inb16): a 17th concurrent agent run fails with "no free user". A quarantined uid is unavailable until the machine restarts |
 | app-trust code | it is root and can do anything in the guest |
 | an escape from the v86 emulator into the page | the page's own JS sandbox is the next boundary |
 | enabling a guest NIC (`guestNetwork` `fetch` or `wisp`) | guest processes can open sockets directly, bypassing net grants and policy. Keep the default `gateway` mode for agent workloads |

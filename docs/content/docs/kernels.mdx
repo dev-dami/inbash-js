@@ -28,7 +28,7 @@ An adapter declares what it can do as a plain object, `Capabilities`. The runtim
 | `signals` | `pause` and `resume` reject `unsupported` | `true` |
 | `snapshots` | every boot is cold; no session restore | `true` |
 | `posix` | no shell: commands must be `argv` | `true` |
-| `users` | one identity for every process; [agent trust](/docs/security) rejects | `true` |
+| `users` | one identity for every process; spawning with trust "agent" rejects `unsupported` when the adapter declares `users: false` ([security](/docs/security)) | `true` |
 | `networking` | the guest NIC modes it offers, a list | `gateway` (default, no NIC), `fetch`, `wisp`; the last two give the guest a NIC that bypasses net policy, see [security](/docs/security#not-defended) |
 | `bulk` | no bulk byte channel on the adapter; files and big replies go over the control line | `false`: the v86 guest link uses its bridge v2 port internally ([measured](/docs/browser-limits#measured)) |
 
@@ -60,4 +60,4 @@ Each capability group boots its own machine and runs only when the adapter decla
 
 ## Unikernels and WASI
 
-Not shipped. The adapter seam and the capability flags exist so a one-shot kernel can plug in: a unikernel or a WASI runtime would declare `processes: false`, `signals: false` and `users: false`, and the runtime would refuse the verbs and the trust level it cannot back. No such adapter exists today, and none has passed `runConformance`.
+Not shipped. The adapter seam and the capability flags exist so a one-shot kernel can plug in: a unikernel or a WASI runtime would declare `processes: false`, `signals: false` and `users: false`, and the runtime would refuse the verbs it cannot back; spawning with trust "agent" rejects `unsupported` when the kernel adapter declares `users: false`. No such adapter exists today, and none has passed `runConformance`.
