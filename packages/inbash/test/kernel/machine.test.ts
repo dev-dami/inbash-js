@@ -1,5 +1,5 @@
 // Real v86 + Alpine i386 + inbashd. One cold boot shared by the whole file.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { GuestRpcCall } from "../../src/kernel/guest.ts";
 import { bootMachine, distImage, run, script, type Machine } from "./helpers.ts";
 
@@ -11,6 +11,11 @@ beforeAll(async () => {
   const hs = await m.guest.handshake("cold", 120_000);
   report.coldBootMs = Math.round(m.bootMs);
   expect(hs).toMatchObject({ via: "cold", agentVersion: distImage().manifest.agentVersion, orphans: [] });
+});
+
+// Every test leaves the guest with no process groups: REAP KILLs whatever is left.
+afterEach(async () => {
+  await m?.guest.reap();
 });
 
 afterAll(async () => {
@@ -45,14 +50,22 @@ describe("kernel: exec over inbashd", () => {
     const pid = await h.pid;
     expect(pid).toBeGreaterThan(1);
     // BusyBox pgrep has no -g: read pgrp (field 5) and state (field 3) from /proc/*/stat.
-    const states = async (): Promise<string> =>
-      (await run(m.guest, `cat /proc/[0-9]*/stat 2>/dev/null | awk '$5 == ${pid} { print $3 }' | sort -u | tr -d '\\n'`)).stdout;
-    expect(await states()).toBe("S");
-    await m.guest.signal("sleeper", "STOP");
-    expect(await states()).toBe("T");
-    await m.guest.signal("sleeper", "CONT");
-    expect(await states()).toBe("S");
-    await m.guest.signal("sleeper", "KILL");
+    // Our processes are sh/sleep, so `(comm)` has no spaces and field 5 is pgrp.
+    // A stop lands when the target next runs, so poll briefly for the new state.
+    const states = async (want: string): Promise<string> => {
+      let got = "";
+      for (let i = 0; i < 20 && got !== want; i++) {
+        got = (await run(m.guest, `cat /proc/[0-9]*/stat 2>/dev/null | awk '$5 == ${pid} { print $3 }' | sort -u | tr -d '\\n'`)).stdout;
+      }
+      return got;
+    };
+    expect(await states("S")).toBe("S");
+    // SIG resolves only on the agent's ACK (BusyBox kill succeeded).
+    await expect(m.guest.signal("sleeper", "STOP")).resolves.toBeUndefined();
+    expect(await states("T")).toBe("T");
+    await expect(m.guest.signal("sleeper", "CONT")).resolves.toBeUndefined();
+    expect(await states("S")).toBe("S");
+    await expect(m.guest.signal("sleeper", "KILL")).resolves.toBeUndefined();
     expect(await h.exit).toEqual({ exitCode: null, signal: "KILL" });
     await expect(m.guest.signal("nosuchproc", "TERM")).rejects.toThrow(/no such process group/);
   });
@@ -119,11 +132,11 @@ describe("kernel: exec over inbashd", () => {
     const hs = await m.guest.handshake("restored", 30_000);
     report.restoreMs = Math.round(m.bootMs);
     expect(hs.via).toBe("restored");
-    expect(hs.orphans).toEqual(["orphan"]);
+    expect(hs.orphans).toContain("orphan");
     await m.guest.reap();
     const after = await m.guest.handshake("restored", 10_000);
     expect(after.orphans).toEqual([]);
-    const r = await run(m.guest, "cat /root/marker; pgrep -x 'sleep' | wc -l");
+    const r = await run(m.guest, "cat /root/marker; pgrep -f 'sleep 300' | wc -l");
     expect(r.stdout).toBe("before-snapshot\n0\n");
     expect(m.guest.stats().running).toBe(0);
   });

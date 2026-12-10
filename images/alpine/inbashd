@@ -87,9 +87,10 @@ do_run() {
   echo $! > "$d/watcher"
 }
 
+# BusyBox kill takes no `--` ("invalid number '--'"): `kill -SIG -PGID` only.
 do_sig() {
   pg=$(cat "$P/$1/pid" 2>/dev/null)
-  if [ -n "$pg" ] && kill -"$2" -- -"$pg" 2>/dev/null; then emit ACK "$1"; else emit ERR "$1" "$(b64 "no such process group for $1")"; fi
+  if [ -n "$pg" ] && kill -"$2" -"$pg" 2>/dev/null; then emit ACK "$1"; else emit ERR "$1" "$(b64 "no such process group for $1")"; fi
 }
 
 do_put() {
@@ -107,8 +108,11 @@ do_put() {
 do_reap() {
   for x in "$P"/*; do
     [ -d "$x" ] || continue
-    [ -s "$x/watcher" ] && kill -KILL "$(cat "$x/watcher")" 2>/dev/null
-    [ -s "$x/pid" ] && kill -KILL -- -"$(cat "$x/pid")" 2>/dev/null
+    # Freeze the watcher, kill its children (its `sleep`), then the watcher itself.
+    if [ -s "$x/watcher" ]; then
+      w=$(cat "$x/watcher"); kill -STOP "$w" 2>/dev/null; pkill -KILL -P "$w" 2>/dev/null; kill -KILL "$w" 2>/dev/null
+    fi
+    [ -s "$x/pid" ] && kill -KILL -"$(cat "$x/pid")" 2>/dev/null
   done
   rm -rf "$P"/* "$R"/* "$D"/put/*
   emit ACK reap
