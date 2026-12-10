@@ -13,11 +13,13 @@
  * Snapshots (rootfs/snapshot.ts), unless mode "off": start keys them by image +
  * driver + memory + network mode and restores the best one (session, else
  * golden): boot({ state }) -> handshake("restored") within 5 s -> REAP ->
- * cron.open({ restored }). A snapshot that fails is rejected and the next is
+ * cron.open({ restored }). REAP is skipped when the snapshot index says no process
+ * was live and the agent's PONG lists none. A snapshot that fails is rejected and the next is
  * tried on a fresh driver; cold boot is last. After a cold boot the golden
  * state is taken before the gate opens and written in idle time. Mode
- * "session" also saves 30 s after the last process event, when the page is
- * hidden, and on shutdown (into the inactive A/B slot).
+ * "session" also saves 30 s after the last process event if none is live, when
+ * the page is hidden (live processes possible; recorded in the index), and on
+ * shutdown after processes are cancelled (into the inactive A/B slot).
  *
  * @internal
  */
@@ -163,9 +165,10 @@ export class MachineController extends ControllerMachine<"machine"> {
             try {
               await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, state: best.state, signal });
               signal.throwIfAborted();
-              await guest.handshake("restored", RESTORE_HANDSHAKE_MS);
+              const { orphans } = await guest.handshake("restored", RESTORE_HANDSHAKE_MS);
               // Restore never resurrects processes: kill what the snapshot was running.
-              await guest.reap();
+              // A clean snapshot (no live process at save, none in PONG) needs no REAP.
+              if (best.info.live !== false || orphans.length > 0) await guest.reap();
               restored = true;
               break;
             } catch (error) {
@@ -186,7 +189,7 @@ export class MachineController extends ControllerMachine<"machine"> {
           // The golden state: taken before anything runs, written when the page is idle.
           if (snaps !== null) {
             const state = await driver.saveState().catch((error: unknown) => (deps.onError(error), null));
-            if (state !== null) idle(() => void this.#save("golden", state));
+            if (state !== null) idle(() => void this.#save("golden", state, false));
           }
         }
       }
@@ -218,25 +221,35 @@ export class MachineController extends ControllerMachine<"machine"> {
   }
 
   /** Write a snapshot after the ones already queued. Never rejects. */
-  #save(kind: "golden" | "session", state: ArrayBuffer): Promise<void> {
+  #save(kind: "golden" | "session", state: ArrayBuffer, live: boolean): Promise<void> {
     const { snapshots, onError } = this.#deps;
     const key = this.#key;
     if (snapshots === undefined || key === null) return Promise.resolve();
     this.#saving = this.#saving.then(async () => {
-      await snapshots.store.save(kind, key, state, this.#deps.state.events.seq());
+      await snapshots.store.save(kind, key, state, this.#deps.state.events.seq(), live);
       if (kind === "golden") await snapshots.store.prune(key);
     }).catch(onError);
     return this.#saving;
   }
 
-  /** Session snapshot of the running machine; concurrent requests share one save. */
-  async saveSession(): Promise<void> {
+  /** Guest processes this runtime still tracks as running. */
+  #liveProcesses(): number {
+    return this.#deps.state.list("process").filter((p) => !isTerminal(p.inspect().status)).length;
+  }
+
+  /**
+   * Session snapshot of the running machine; concurrent requests share one save.
+   * `idleOnly`: skip it while any process is live (the idle save is a clean snapshot).
+   */
+  async saveSession(idleOnly = false): Promise<void> {
     const driver = this.#driver;
     if (this.#deps.snapshots?.mode !== "session" || this.#key === null || driver === null || this.#sessionInFlight) return this.#saving;
+    const live = this.#liveProcesses() > 0;
+    if (idleOnly && live) return this.#saving;
     this.#sessionInFlight = true;
     try {
       const state = await driver.saveState();
-      await this.#save("session", state);
+      await this.#save("session", state, live);
     } catch (error) {
       this.#deps.onError(error);
     } finally {
@@ -251,7 +264,7 @@ export class MachineController extends ControllerMachine<"machine"> {
     const unsubscribe = this.#deps.state.events.subscribe((event) => {
       if (!event.type.startsWith("process.")) return;
       clearTimeout(timer);
-      timer = setTimeout(() => void this.saveSession(), idleMs);
+      timer = setTimeout(() => void this.saveSession(true), idleMs);
     });
     const doc = (globalThis as { document?: Document }).document;
     const onVisibility = (): void => {
@@ -270,9 +283,6 @@ export class MachineController extends ControllerMachine<"machine"> {
     deps.cron.close();
     this.#stopSession?.();
     this.#stopSession = null;
-    // Before processes are cancelled: a restore REAPs whatever this snapshot was running.
-    await this.saveSession();
-    await this.#saving;
     if (this.#halted && this.#driver !== null) {
       // Live processes can only answer TERM with a running CPU.
       await this.#driver.run().catch(deps.onError);
@@ -284,6 +294,10 @@ export class MachineController extends ControllerMachine<"machine"> {
     const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, PROCESS_CANCEL_MS)));
     await Promise.race([Promise.all(live.map((p) => p.cancel("machine shutdown").catch(() => undefined))), late]);
     clearTimeout(timer);
+    // After the cancels: a clean snapshot restores without REAP. A process that
+    // outlived PROCESS_CANCEL_MS marks it live, and the restore REAPs it.
+    await this.saveSession();
+    await this.#saving;
     deps.exec.machineDown("the machine shut down");
     deps.gate.close("shutdown");
     await this.#teardown();

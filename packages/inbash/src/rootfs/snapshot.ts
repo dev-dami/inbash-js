@@ -63,6 +63,11 @@ export interface SnapshotInfo {
   readonly seq: number;
   /** Blob file name in the snapshot directory. */
   readonly file: string;
+  /**
+   * Whether guest processes were running when the state was taken. False lets a restore
+   * skip REAP (when the agent also reports none). Absent in older indexes: treat as true.
+   */
+  readonly live?: boolean;
 }
 
 export interface SnapshotStore {
@@ -70,7 +75,7 @@ export interface SnapshotStore {
   /** The best valid snapshot for `key` under `mode` (session, else golden), or null. Stale blobs are deleted on the way. */
   readonly loadBest: (key: string, mode: SnapshotMode) => Promise<{ readonly info: SnapshotInfo; readonly state: ArrayBuffer } | null>;
   /** Session: into the inactive A/B slot, then index.json flips. Golden: golden-<key>.v86, then index.json. */
-  readonly save: (kind: "golden" | "session", key: string, state: ArrayBuffer | Uint8Array, seq: number) => Promise<SnapshotInfo>;
+  readonly save: (kind: "golden" | "session", key: string, state: ArrayBuffer | Uint8Array, seq: number, live?: boolean) => Promise<SnapshotInfo>;
   /** Delete the blob and its index pointer (it failed to restore). */
   readonly reject: (info: SnapshotInfo) => Promise<void>;
   /** Delete every blob whose key differs from `keep`; returns how many. */
@@ -185,7 +190,7 @@ export function snapshotStore(options: SnapshotStoreOptions): SnapshotStore {
       });
     },
 
-    save: (kind, key, state, seq) =>
+    save: (kind, key, state, seq, live = true) =>
       serial(async () => {
         const index = await readIndex();
         const raw = state instanceof Uint8Array ? state : new Uint8Array(state);
@@ -193,7 +198,7 @@ export function snapshotStore(options: SnapshotStoreOptions): SnapshotStore {
         const data = zipped ? await gzip(raw) : raw;
         const file = kind === "golden" ? `golden-${key}.v86` : index.session?.file === SLOTS[0] ? SLOTS[1] : SLOTS[0];
         await blobs.write(file, data);
-        const info: SnapshotInfo = { kind, key, savedAt: Date.now(), bytes: raw.byteLength, stored: data.byteLength, gzip: zipped, seq, file };
+        const info: SnapshotInfo = { kind, key, savedAt: Date.now(), bytes: raw.byteLength, stored: data.byteLength, gzip: zipped, seq, file, live };
         const previous = index[kind];
         await writeIndex({ ...index, [kind]: info });
         // A golden for another key is dead weight; the inactive session slot is kept for the next save.
