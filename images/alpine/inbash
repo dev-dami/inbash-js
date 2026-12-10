@@ -2,7 +2,7 @@
 # inbash: in-guest CLI. Each call becomes an RPC frame to the host (via inbashd's
 # FIFO); the host turns it into an Op (policy, event stream) and answers with RES.
 #   inbash store get <ns> <key>
-#   inbash store set <ns> <key> <value> [--ttl <seconds>]   value: JSON if it parses, else a string
+#   inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string
 #   inbash store delete <ns> <key>
 #   inbash store list <ns> [prefix]
 #   inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
@@ -54,9 +54,10 @@ case $cmd in
         finish "$(call "$(jq -cn --arg ns "$1" --arg key "$2" '{call:"store.delete",ns:$ns,key:$key}')")" none ;;
       list) [ $# -ge 1 ] && [ $# -le 2 ] || usage
         finish "$(call "$(jq -cn --arg ns "$1" --arg p "${2-}" --argjson hp $# '{call:"store.list",ns:$ns} + (if $hp == 2 then {prefix:$p} else {} end)')")" value ;;
-      set) [ $# -ge 3 ] || usage
-        ns=$1; key=$2; val=$3; shift 3; ttl=
-        [ "${1-}" = --ttl ] && { ttl=$2; case $ttl in ''|*[!0-9]*) usage;; esac; }
+      set) [ $# -ge 2 ] || usage
+        ns=$1; key=$2; shift 2; ttl=
+        if [ $# -gt 0 ] && [ "$1" != --ttl ]; then val=$1; shift; else val=$(cat); fi
+        [ "${1-}" = --ttl ] && { ttl=${2-}; case $ttl in ''|*[!0-9]*) usage;; esac; }
         if v=$(printf '%s' "$val" | jq -c . 2>/dev/null) && [ -n "$v" ]; then :; else v=$(jq -cn --arg s "$val" '$s'); fi
         finish "$(call "$(jq -cn --arg ns "$ns" --arg key "$key" --argjson v "$v" --arg ttl "$ttl" \
           '{call:"store.set",ns:$ns,key:$key,value:$v} + (if $ttl == "" then {} else {ttl:($ttl|tonumber)} end)')")" none ;;
