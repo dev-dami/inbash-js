@@ -5,3 +5,7 @@ dist/
 coverage/
 *.log
 .bench/
+next-env.d.ts
+*.tsbuildinfo
+docs/.source/
+docs/screenshots/
