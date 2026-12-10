@@ -14,7 +14,7 @@
 # validates argv and formats the output (exit 0 stdout, 1 op error, 2 usage).
 # Request payload: NUL-terminated INBASH_PROC, argc, argv..., then the store set value.
 # Forks per call (each ~20-80 ms on v86): cat (only for a non-empty reply) and dd
-# (only for a stdin value). Sizes are counted with ${#v} (bytes under LC_ALL=C) and
+# (only for a stdin value); agent trust adds flock, and cat for a stdin value. Sizes are counted with ${#v} (bytes under LC_ALL=C) and
 # dd's byte count, so there is no stat; the wait is a `read -t` on a FIFO nobody
 # writes, cut short by the wake signal, so there is no mkfifo. On success the files
 # are truncated with the `:` builtin and kept; inbashd's writer prunes the files of
@@ -27,8 +27,11 @@ MAX=8388608
 
 die() { echo "inbash: $*" >&2; exit 2; }
 # Agent trust (card SEC): the run's channel INBASH_CHAN=/tmp/inbash/c/<id>. The
-# payload goes to $c/t/<pid>.q, held open on fd 7 (the run's root relay copies it
-# from /proc/<pid>/fd/7), "<pid> <size>" to $c/q; replies are root-owned
+# request goes in-band into the run's FIFO $c/q (0620 root:inbN: write-only here):
+# one "<pid> <size>" line, then exactly <size> payload bytes. The run's root relay
+# reads it from the FIFO it opened itself (root never opens an fd the agent holds).
+# Concurrent CLIs of one run serialise on flock($c/w). A stdin value is staged in
+# $c/t/<pid>.q first (its size must precede it). Replies are root-owned
 # $c/<pid>.n/.res (read-only here: never truncated or removed by the CLI).
 c=${INBASH_CHAN:-}
 if [ -n "$c" ]; then
@@ -48,33 +51,35 @@ else
   trap 'rm -f "$q" "$res" "$nf" "$q.dd"' EXIT
 fi
 
-# NUL-terminated fields to stdout; n counts their bytes (a function call with a
-# redirect runs in this shell, so n survives).
+# NUL-terminated fields: count adds their bytes to n, fields prints them.
 n=0
-fields() { for f; do n=$((n + ${#f} + 1)); done; printf '%s\0' "$@"; }
+count() { for f; do n=$((n + ${#f} + 1)); done; }
+fields() { printf '%s\0' "$@"; }
 
-# store set: the value (arg, else stdin) leaves argv and becomes the body.
+# store set: the value (arg v, else stdin staged in a file, vf) leaves argv and becomes the body.
+v= vf=
 if [ "$1" = store ] && [ "$2" = set ] && [ $# -ge 4 ]; then
   ns=$3 key=$4
   shift 4
   if [ $# -gt 0 ] && [ "$1" != --ttl ]; then
     v=$1
     shift
-    set -- store set "$ns" "$key" "$@"
-    { fields "${INBASH_PROC:-}" $# "$@"; printf '%s' "$v"; } > "$q" || die "cannot write $q"
-    n=$((n + ${#v}))
+    n=${#v}
   else
-    set -- store set "$ns" "$key" "$@"
-    fields "${INBASH_PROC:-}" $# "$@" > "$q" || die "cannot write $q"
+    vf=1
     # dd's third stderr line is "<bytes> bytes (...) copied".
-    dd bs=65536 2> "$q.dd" >> "$q" || die "cannot write $q"
-    { read -r _; read -r _; read -r b _; } < "$q.dd"
-    n=$((n + b))
+    if [ -n "$c" ]; then dd bs=65536 2> "$q.dd" > "$q" || die "cannot write $q"
+    else { fields "${INBASH_PROC:-}" $(($# + 4)) store set "$ns" "$key" "$@"; dd bs=65536 2> "$q.dd"; } > "$q" || die "cannot write $q"
+    fi
+    { read -r _; read -r _; read -r n _; } < "$q.dd"
   fi
-else
-  fields "${INBASH_PROC:-}" $# "$@" > "$q" || die "cannot write $q"
+  set -- store set "$ns" "$key" "$@"
 fi
+count "${INBASH_PROC:-}" $# "$@"
 [ "$n" -gt $MAX ] && die "request too large ($n > $MAX bytes)"
+if [ -z "$c" ] && [ -z "$vf" ]; then
+  { fields "${INBASH_PROC:-}" $# "$@"; printf '%s' "$v"; } > "$q" || die "cannot write $q"
+fi
 
 # Wake: the reader sends SIGUSR1 once $nf and $res are complete. busybox `read`
 # polls, so the signal ends the wait; a signal that lands between the check and
@@ -82,9 +87,15 @@ fi
 woke=
 trap 'woke=1' USR1
 exec 9<>"$sleep" || die "agent not running"
-if [ -n "$c" ]; then exec 7<"$q" || die "cannot read $q"; fi
-# One short line: an atomic FIFO write; 1<> never blocks on a missing reader.
-echo "$$ $n" 1<>"$Q" || die "cannot write $Q"
+if [ -n "$c" ]; then
+  flock 9 || die "cannot lock $sleep"
+  { echo "$$ $n"; fields "${INBASH_PROC:-}" $# "$@"
+    if [ -n "$vf" ]; then cat "$q"; else printf '%s' "$v"; fi; } > "$Q" || die "cannot write $Q"
+  flock -u 9
+else
+  # One short line: an atomic FIFO write; 1<> never blocks on a missing reader.
+  echo "$$ $n" 1<>"$Q" || die "cannot write $Q"
+fi
 t=0
 until [ -n "$woke" ]; do
   [ $t -ge 120 ] && die "timeout waiting for host"

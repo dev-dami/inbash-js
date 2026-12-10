@@ -48,9 +48,10 @@ PFX="$(printf '\036')INB1"
 # Everything under $D is root-only except the per-run channel $C/<id>
 # (root:inbN 2750: the run's user can read replies and write its request FIFO,
 # nothing else; root-owned, so no symlink the agent plants is ever followed).
-#   $C/<id>/q    FIFO 0660: the CLI writes "<pid> <size>"; the run's root relay reads it
-#   $C/<id>/w    FIFO 0660: the CLI's sleep FIFO (never written)
-#   $C/<id>/t/   inbN 0700: the CLI's request payloads (read back via /proc/<pid>/fd/7)
+#   $C/<id>/q    FIFO 0620: the CLI writes "<pid> <size>\n" + <size> payload bytes
+#                (write-only for inbN); the run's root relay holds it open and reads it
+#   $C/<id>/w    FIFO 0660: the CLI's sleep FIFO (never written) and its flock
+#   $C/<id>/t/   inbN 0700: the CLI's staged stdin values
 #   $C/<id>/tmp/ inbN 0700: the run's private TMPDIR (agent umask is 077; /proc is hidepid=2)
 #   $C/<id>/<pid>.n|.res   replies, root:inbN 0640
 # The relay stages each request in $S/<id>.<pid> and hands "<pid> <size> <id> <uid>"
@@ -177,22 +178,23 @@ owner() {
 }
 
 # Per-run RPC relay (root). $1 = run id, $2 = its uid. Reads "<pid> <size>" lines
-# from the run's request FIFO; the pid must belong to the run's uid (a forged pid of
-# another run is dropped). The request is copied from the CLI's fd 7 (its own open
-# payload file, so no path the agent controls is opened as root), bounded to MAX+1
-# bytes; the real size comes from dd, never from the line, so a lying size cannot
-# desync port 1. The uid is checked again after the copy (pid reuse).
+# from the run's request FIFO, each followed by <size> payload bytes (CLIs of one run
+# serialise on flock). Root never opens anything the agent holds: the payload is
+# dd'd from the FIFO the relay opened itself, exactly <size> (<= MAX) bytes, and a
+# short copy is dropped. The pid must belong to the run's uid (it names the reply
+# files and the wake signal), checked before and after the copy (pid reuse). A
+# malformed line only garbles this run's own requests (attribution is by channel).
 relay() {
   exec 0<>"$C/$1/q" 3>&- 4>&- 5>&- 8>&-
   while read -r t n x; do
     case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
-    [ -z "$x" ] || continue
+    [ -z "$x" ] && [ ${#n} -le 8 ] && [ "$n" -le $MAX ] && [ "$n" -gt 0 ] || continue
     owner "$t"; [ "$ou" = "$2" ] || continue
     s=$S/$1.$t
-    dd if="/proc/$t/fd/7" of="$s" bs=65536 iflag=count_bytes count=$((MAX + 1)) 2>"$s.dd" || { rm -f "$s" "$s.dd"; continue; }
+    dd of="$s" bs=65536 iflag=fullblock,count_bytes count="$n" 2>"$s.dd" || { rm -f "$s" "$s.dd"; continue; }
     b=; { read -r _; read -r _; read -r b _; } < "$s.dd"
     owner "$t"
-    if [ "$ou" != "$2" ] || [ -z "$b" ] || [ "$b" -gt $MAX ]; then rm -f "$s" "$s.dd"; continue; fi
+    if [ "$ou" != "$2" ] || [ "$b" != "$n" ]; then rm -f "$s" "$s.dd"; continue; fi
     echo "$t $b $1 $2" 1<>"$Q"
   done
 }
@@ -226,7 +228,7 @@ do_run() {
     pick "$1" || { emit ERR "$1" "$(b64 'no free user')"; return; }
     c=$C/$1
     rm -rf "$c"
-    if ! { mkdir -m 750 "$c" && chgrp "$u" "$c" && chmod 2750 "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 660 "$c/q" "$c/w"; }; then
+    if ! { mkdir -m 750 "$c" && chgrp "$u" "$c" && chmod 2750 "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 620 "$c/q" && mkfifo -m 660 "$c/w"; }; then
       emit ERR "$1" "$(b64 'cannot make channel')"; rm -rf "$c" "$U/$u"; return
     fi
     s=$c/cmd.sh

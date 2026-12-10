@@ -2,6 +2,7 @@
 // An agent run executes as a pool user inbN; its RPCs reach the host only through its
 // own root relay, which stamps the true run id (RPCA). These tests act as a hostile
 // process inside run A and check it cannot reach run B or the shared channels.
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { GuestRpcCall, GuestRpcResult } from "../../src/kernel/guest.ts";
 import { bootMachine, run, script, type Machine } from "./helpers.ts";
@@ -20,7 +21,13 @@ beforeAll(async () => {
     await gates.get(key);
     return { ok: true, value: `run=${call.run ?? "-"} from=${call.from ?? "-"} key=${key}` };
   });
-});
+  // The native helper (fixtures/sechelper.c): O_PATH fds and SysV/POSIX IPC objects.
+  const b64 = readFileSync(new URL("./fixtures/sechelper.b64", import.meta.url), "utf8").replace(/\s/g, "");
+  const h = await run(m.guest, `base64 -d > ${HELPER} && chmod 755 ${HELPER} && echo ok`, b64, "app");
+  expect(h.stdout.trim()).toBe("ok");
+}, 180_000);
+
+const HELPER = "/usr/local/bin/sechelper";
 
 afterAll(async () => {
   await m?.driver.destroy();
@@ -190,6 +197,33 @@ describe("SEC-a2: /tmp and /proc isolation", () => {
     // Both runs ended: their /tmp files and private TMPDIRs are gone.
     const after = await app(`ls /tmp/secb2.x /tmp/seca2.x 2>/dev/null | wc -l; [ -e ${tmpB} ]; echo tmpB:$?; rm -f /tmp/secgo`);
     expect(after.stdout.trim().split("\n")).toEqual(["0", "tmpB:1"]);
+  }, 120_000);
+});
+
+describe("SEC-a3: the relay never opens an agent fd", () => {
+  it("O_PATH on /dev/ttyS0 at fd 7 + a forged header: root never reads serial; control lines still reach the main loop", async () => {
+    calls.length = 0;
+    // The old relay dd'd /proc/<pid>/fd/7 as root: this would reopen ttyS0 and eat host lines.
+    const atk = m.guest.spawn({
+      id: "secop",
+      trust: "agent",
+      command: script(`${HELPER} opath /dev/ttyS0 /bin/sh -c 'echo "$$ 100" > "$INBASH_CHAN/q"; sleep 3'; echo atk:$?`),
+    });
+    let atkOut = "";
+    atk.onOutput((s, bytes) => {
+      if (s === "stdout") atkOut += Buffer.from(bytes).toString();
+    });
+    for (let k = 0; k < 3; k++) expect((await app(`echo alive${k}`)).stdout.trim()).toBe(`alive${k}`);
+    // A real CLI with an O_PATH fd 7 still works (its request travels in-band).
+    const a = await agent(`${HELPER} opath /dev/ttyS0 /usr/bin/inbash store get ns kop; echo rc=$?; printf 'v%.0s' $(seq 3) | inbash store set ns kin; echo set=$?`);
+    expect(a.stdout).toContain("key=kop");
+    expect(a.stdout).toContain("rc=0");
+    expect(a.stdout).toContain("set=0");
+    const e = await atk.exit;
+    expect(e.exitCode).toBe(0);
+    expect(atkOut).toContain("atk:0");
+    expect((await app("echo after")).stdout.trim()).toBe("after");
+    expect(calls.filter((c) => c.run === "secop")).toEqual([]);
   }, 120_000);
 });
 
