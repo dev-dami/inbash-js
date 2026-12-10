@@ -49,7 +49,10 @@ const misses = [];
 let blocks = 0;
 let checked = 0;
 
-for (const file of mdxFiles(join(docs, "content"))) {
+// README samples are checked too: they are what a package page shows first.
+const readmes = ["README.md", "packages/inbash/README.md", "packages/react/README.md"].map((f) => join(root, f));
+
+for (const file of [...mdxFiles(join(docs, "content")), ...readmes]) {
   const text = readFileSync(file, "utf8");
   for (const block of text.matchAll(/^```(?:ts|tsx)\b[^\n]*\n([\s\S]*?)^```/gm)) {
     blocks += 1;
@@ -60,7 +63,7 @@ for (const file of mdxFiles(join(docs, "content"))) {
         const name = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim();
         if (!name) continue;
         checked += 1;
-        if (!exported[pkg].has(name)) misses.push(`${relative(docs, file)}: "${name}" is not exported by ${pkg} (${ENTRIES[pkg]})`);
+        if (!exported[pkg].has(name)) misses.push(`${relative(root, file)}: "${name}" is not exported by ${pkg} (${ENTRIES[pkg]})`);
       }
     }
   }

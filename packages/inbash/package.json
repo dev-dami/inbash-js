@@ -1,7 +1,23 @@
 {
   "name": "inbash",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Local-first compute runtime for agentic web applications: real Linux processes, durable cron, a persistent store and a policy gateway, inside the browser.",
+  "keywords": [
+    "local-first",
+    "agents",
+    "browser",
+    "linux",
+    "wasm",
+    "v86",
+    "sandbox",
+    "cron",
+    "sqlite",
+    "opfs"
+  ],
+  "homepage": "https://github.com/dev-dami/inbash-js/tree/main/packages/inbash#readme",
+  "bugs": {
+    "url": "https://github.com/dev-dami/inbash-js/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,6 +32,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
@@ -49,6 +66,37 @@
       "default": "./dist/db.worker.js"
     },
     "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./command": {
+        "types": "./dist/command.d.ts",
+        "default": "./dist/command.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "./server": {
+        "types": "./dist/server.d.ts",
+        "default": "./dist/server.js"
+      },
+      "./v86.worker": {
+        "types": "./dist/v86.worker.d.ts",
+        "default": "./dist/v86.worker.js"
+      },
+      "./db.worker": {
+        "types": "./dist/db.worker.d.ts",
+        "default": "./dist/db.worker.js"
+      },
+      "./package.json": "./package.json"
+    }
   },
   "scripts": {
     "build": "tsdown",
