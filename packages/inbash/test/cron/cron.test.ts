@@ -90,6 +90,12 @@ describe("runtime.cron", () => {
     expect(runs.every((id) => t.state.get(id as never)!.inspect().parent === "job:flight-search")).toBe(true);
   });
 
+  it("rejects a job whose grants name a reserved `__` store namespace", async () => {
+    const t = await tab("a");
+    await expect(t.cron.controller.register({ id: "bad", schedule: "*/5 * * * *", command: SEARCH, grants: { store: ["__outbox"] } })).rejects.toThrow();
+    expect(t.cron.controller.get("bad")).toBeUndefined();
+  });
+
   it("SEC-b: fires run with the job's trust and grants (default agent, none), persisted and exported", async () => {
     const t = await tab("a");
     const grants = { store: ["flights"], net: ["https://api.example.com"] };
