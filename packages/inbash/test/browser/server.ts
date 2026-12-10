@@ -22,7 +22,22 @@ const TYPES: Record<string, string> = {
   ".json": "application/json",
 };
 
-const PAGE = `<!doctype html><meta charset="utf-8"><title>inbash browser test</title><script type="module" src="/page.js"></script>`;
+/** The slice of rolldown's API used here (rolldown is tsdown's dependency, not ours). */
+interface RolldownLog {
+  readonly code?: string;
+  readonly message: string;
+}
+type Rolldown = (options: {
+  input: string;
+  platform: "browser";
+  external: RegExp[];
+  onLog: (level: string, log: RolldownLog, fallback: (level: string, log: RolldownLog) => void) => void;
+}) => Promise<{
+  write(options: Record<string, unknown>): Promise<unknown>;
+  close(): Promise<void>;
+}>;
+
+const PAGE =`<!doctype html><meta charset="utf-8"><title>inbash browser test</title><script type="module" src="/page.js"></script>`;
 
 /**
  * The page bundle lands at /page.js, so the runtime's
@@ -34,7 +49,7 @@ async function bundle(out: string): Promise<void> {
   if (!existsSync(join(dist, "index.js"))) throw new Error("browser test: packages/inbash/dist is missing; run `pnpm build` first");
   const fromPkg = createRequire(join(pkg, "package.json"));
   const fromTsdown = createRequire(fromPkg.resolve("tsdown/package.json"));
-  const { rolldown } = (await import(pathToFileURL(fromTsdown.resolve("rolldown")).href)) as typeof import("rolldown");
+  const { rolldown } = (await import(pathToFileURL(fromTsdown.resolve("rolldown")).href)) as { rolldown: Rolldown };
   const entries: Record<string, string> = {
     page: join(here, "page.ts"),
     "v86.worker": join(dist, "v86.worker.js"),
