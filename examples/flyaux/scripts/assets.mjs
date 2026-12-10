@@ -1,6 +1,7 @@
 // Copies the Inbash machine's binary assets into public/inbash/ and the guest
 // scripts into lib/guest-scripts.gen.ts. Runs before dev, build and typecheck.
 //   public/inbash/v86.wasm          v86's emulator (from the v86 package inbash depends on)
+//   public/inbash/sqlite3.wasm      SQLite for the store worker (inbash's dist/, passed as sqliteWasmUrl)
 //   public/inbash/manifest.json …   the Alpine image (images/alpine/dist; run images/alpine/build.sh)
 // A real deployment would serve the image from a CDN; the URL is the only thing that changes.
 import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -30,6 +31,10 @@ function place(src, dest) {
 
 const fromInbash = createRequire(join(repo, "packages/inbash/package.json"));
 place(fromInbash.resolve("v86/build/v86.wasm"), join(out, "v86.wasm"));
+const sqliteWasm = join(repo, "packages/inbash/dist/sqlite3.wasm");
+if (!existsSync(sqliteWasm)) throw new Error(`assets: ${sqliteWasm} is missing; run \`pnpm --filter inbash build\`.`);
+place(sqliteWasm, join(out, "sqlite3.wasm"));
+const OWN = new Set(["v86.wasm", "sqlite3.wasm"]);
 
 const image = join(repo, "images/alpine/dist");
 if (!existsSync(join(image, "manifest.json"))) {
@@ -39,7 +44,7 @@ if (!existsSync(join(image, "manifest.json"))) {
   const files = ["manifest.json", manifest.kernel.path, manifest.initrd.path, manifest.bios.seabios.path, manifest.bios.vgabios.path];
   for (const f of files) place(join(image, f), join(out, f));
   // Drop artifacts of an older image build.
-  for (const f of readdirSync(out)) if (f !== "v86.wasm" && !files.includes(f)) rmSync(join(out, f));
+  for (const f of readdirSync(out)) if (!OWN.has(f) && !files.includes(f)) rmSync(join(out, f));
 }
 
 // Guest scripts as string constants: the page writes them into the guest's /app at boot.

@@ -13,7 +13,7 @@
  * the guest, which fetches, dedups, converts, sorts and writes the result to the
  * store. The page renders what the store holds; it never recomputes the list.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useBoot, useController } from "@inbash/react";
 import type { Boot } from "@inbash/react";
 import { sh, v86Driver, withOptions } from "inbash";
@@ -22,6 +22,10 @@ import { GUEST_SCRIPTS } from "./guest-scripts.gen.ts";
 import type { GuestResult, Query } from "./types.ts";
 
 export const STORE_NS = "flights";
+
+/** A store entry holding a guest result. The store is typed `Json`; search.sh writes this shape. */
+export type GuestEntry = Omit<Entry, "value"> & { readonly value: GuestResult };
+const asGuest = (e: Entry | undefined): GuestEntry | undefined => e as GuestEntry | undefined;
 export const RESULT_TTL_S = 300;
 
 /** The spec's job, with `sh` instead of `node` (node is too heavy for the i386 guest). */
@@ -37,6 +41,7 @@ const BOOT: BootOptions = {
   scope: "flyaux",
   image: { url: "/inbash/manifest.json" },
   kernel: v86Driver({ wasmUrl: "/inbash/v86.wasm" }),
+  sqliteWasmUrl: "/inbash/sqlite3.wasm",
   // Host requests: this origin. Guest `inbash fetch`: this origin only.
   net: { allow: ["self"], guest: ["self"] },
 };
@@ -74,9 +79,8 @@ export interface FlyauxRuntime {
   readonly jobSnapshot: Snapshot<"job"> | undefined;
   readonly run: Run | null;
   /** The store entry for the current query, as the guest wrote it. */
-  readonly entry: Entry<GuestResult> | undefined;
+  readonly entry: GuestEntry | undefined;
   readonly keys: readonly KeyInfo[];
-  readonly search: (q: Query) => void;
 }
 
 function message(error: unknown): string {
@@ -103,10 +107,13 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
   const [setupError, setSetupError] = useState<string | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [run, setRun] = useState<Run | null>(null);
-  const [entry, setEntry] = useState<Entry<GuestResult> | undefined>(undefined);
+  const [entry, setEntry] = useState<GuestEntry | undefined>(undefined);
   const [keys, setKeys] = useState<readonly KeyInfo[]>([]);
-  const [wanted, setWanted] = useState<Query>(query);
-  const store = useMemo<Store<GuestResult> | null>(() => (runtime ? (runtime.store(STORE_NS) as Store<GuestResult>) : null), [runtime]);
+  // Follow the query prop by value: a new object with the same key is the same search.
+  const wantedKey = searchKey(query);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const wanted = useMemo<Query>(() => query, [wantedKey]);
+  const store = useMemo<Store | null>(() => (runtime ? runtime.store(STORE_NS) : null), [runtime]);
   const ready = setup === "done" && store !== null;
 
   // Setup once per runtime, after the machine is ready.
@@ -139,7 +146,7 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     (async () => {
       const cached = await store.entry(key);
       if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) {
-        setEntry(cached);
+        setEntry(asGuest(cached));
         setRun({ key, phase: "done", via: "cache", ms: Math.round(performance.now() - t0), summary: null, error: null });
         return;
       }
@@ -148,7 +155,7 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
       });
       const result = await runtime.exec(cmd, { label: `search ${wanted.from}-${wanted.to}`, timeoutMs: 120_000 });
       const fresh = await store.entry(key);
-      if (runFor.current === key) setEntry(fresh);
+      if (runFor.current === key) setEntry(asGuest(fresh));
       setRun({ key, phase: "done", via: "guest", ms: Math.round(performance.now() - t0), summary: result.stdout.trim(), error: null });
     })().catch((error: unknown) => {
       runFor.current = null;
@@ -161,7 +168,7 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
     if (!store) return;
     const key = searchKey(wanted);
     return store.watch(key, (next) => {
-      if (next) setEntry(next);
+      if (next) setEntry(asGuest(next));
     });
   }, [store, wanted]);
 
@@ -186,7 +193,6 @@ export function useFlyauxRuntime(query: Query): FlyauxRuntime {
   }, [runtime, store, ready]);
 
   const jobSnapshot = useController(job);
-  const search = useCallback((q: Query) => setWanted(q), []);
   const current = entry && entry.key === searchKey(wanted) ? entry : undefined;
-  return { boot, runtime, setup, setupError, ready, job, jobSnapshot, run, entry: current, keys, search };
+  return { boot, runtime, setup, setupError, ready, job, jobSnapshot, run, entry: current, keys };
 }

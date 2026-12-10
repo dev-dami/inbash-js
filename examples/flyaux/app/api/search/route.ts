@@ -13,5 +13,5 @@ export function GET(request: Request): Response {
     return Response.json({ error: "from and to must be two different 3-letter IATA codes" }, { status: 400 });
   }
   if (!DATE.test(date)) return Response.json({ error: "date must be YYYY-MM-DD" }, { status: 400 });
-  return Response.json(sampleSearch(from, to, date), { headers: { "cache-control": "public, max-age=60" } });
+  return Response.json(sampleSearch(from, to, date), { headers: { "cache-control": "no-store" } });
 }
