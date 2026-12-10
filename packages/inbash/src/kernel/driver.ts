@@ -12,6 +12,9 @@
  *  - memory must exceed 64 MB + initrd size (initrd is loaded at a fixed 64 MB).
  *  - serial round trip median 10 ms; stop()/run() of the whole VM works.
  *  - guest HTTP works via relay "fetch" after `modprobe virtio_net` + static IP; DHCP fails.
+ *  - K1: v86's UART has no baud throttle, but serial carries only ~136 KiB/s of payload
+ *    (guest 8250 driver cost; host per-byte events ~1% of host CPU). virtio-console port 0
+ *    (guest /dev/hvc0, `virtio_console.ko`) carries ~1.2 MiB/s with 64 KiB writes: `onBulk`.
  */
 import type { Unsubscribe } from "../core/controller.ts";
 import type { ResolvedImage } from "../rootfs/image.ts";
@@ -52,6 +55,12 @@ export interface KernelDriver {
   readonly serialWrite: (data: string) => void;
   /** Bytes from serial0, in order, latin1-decoded chunks. */
   readonly onSerial: (listener: (chunk: string) => void) => Unsubscribe;
+  /**
+   * Bytes from the bulk channel (virtio-console port 0, guest /dev/hvc0), in order.
+   * Delivery is ordered with `onSerial` by arrival: bytes the guest wrote to hvc0
+   * before a serial line are delivered before that line.
+   */
+  readonly onBulk: (listener: (bytes: Uint8Array) => void) => Unsubscribe;
   /** v86 `save_state()`: whole machine, RAM and initramfs included (~56 MB @128 MB). */
   readonly saveState: () => Promise<ArrayBuffer>;
 }
@@ -103,20 +112,36 @@ function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?:
   let emulator: V86Instance | null = null;
   let destroyed = false;
   const listeners = new Set<(chunk: string) => void>();
-  // Serial bytes arrive one event per byte; batch them into latin1 chunks per macrotask.
-  let pending: number[] = [];
+  const bulkListeners = new Set<(bytes: Uint8Array) => void>();
+  // Serial bytes arrive one event per byte, bulk bytes one event per virtqueue buffer.
+  // Both go into one queue in arrival order and are delivered per macrotask, serial
+  // runs batched into latin1 chunks.
+  let queue: (number | Uint8Array)[] = [];
   let scheduled = false;
   const flush = (): void => {
     scheduled = false;
-    if (pending.length === 0) return;
-    const bytes = pending;
-    pending = [];
-    let chunk = "";
-    for (let i = 0; i < bytes.length; i += 8192) chunk += String.fromCharCode(...bytes.slice(i, i + 8192));
-    for (const listener of listeners) listener(chunk);
+    const items = queue;
+    queue = [];
+    let run: number[] = [];
+    const emitSerial = (): void => {
+      if (run.length === 0) return;
+      let chunk = "";
+      for (let i = 0; i < run.length; i += 8192) chunk += String.fromCharCode(...run.slice(i, i + 8192));
+      run = [];
+      for (const listener of listeners) listener(chunk);
+    };
+    for (const item of items) {
+      if (typeof item === "number") {
+        run.push(item);
+        continue;
+      }
+      emitSerial();
+      for (const listener of bulkListeners) listener(item);
+    }
+    emitSerial();
   };
-  const onByte = (byte: number): void => {
-    pending.push(byte);
+  const enqueue = (item: number | Uint8Array): void => {
+    queue.push(item);
     if (!scheduled) {
       scheduled = true;
       setTimeout(flush, 0);
@@ -168,11 +193,14 @@ function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?:
       disable_keyboard: true,
       disable_mouse: true,
       disable_speaker: true,
+      // Bulk channel (onBulk). v86 0.5.494 exposes 4 console ports; inbashd uses port 0.
+      virtio_console: { type: "none" },
       ...(o.state ? { initial_state: { buffer: o.state } } : {}),
       ...net,
     } as ConstructorParameters<typeof V86>[0]);
     emulator = emu;
-    emu.add_listener("serial0-output-byte", onByte);
+    emu.add_listener("serial0-output-byte", enqueue);
+    emu.add_listener("virtio-console0-output-bytes", enqueue);
     await new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
         void destroy();
@@ -190,6 +218,7 @@ function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?:
     if (destroyed) return;
     destroyed = true;
     listeners.clear();
+    bulkListeners.clear();
     const emu = emulator;
     emulator = null;
     if (emu !== null) await emu.destroy();
@@ -212,6 +241,12 @@ function createV86Driver(options: { readonly wasmUrl?: string; readonly worker?:
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    onBulk: (listener) => {
+      bulkListeners.add(listener);
+      return () => {
+        bulkListeners.delete(listener);
       };
     },
     saveState: async () => live().save_state(),

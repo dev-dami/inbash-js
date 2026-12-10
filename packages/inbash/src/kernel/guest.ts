@@ -5,9 +5,14 @@
  *    started by inittab on ttyS0 (replaces the spike's getty autologin).
  *  - `TestGuest` (inbash/testing): a scripted test double for controller unit tests.
  *
- * Wire protocol v1. Everything travels on ttyS0 (no 9p in the image). The tty is
- * put in `stty -echo -onlcr` (proven in the spike). Payloads are base64 so no
- * quoting, newline or control byte ever reaches the line discipline raw.
+ * Wire protocol v1. Control frames travel on ttyS0 (serial0); process output
+ * travels on the bulk channel, virtio-console port 0 (guest /dev/hvc0, host
+ * `KernelDriver.onBulk`). Both ttys are `stty raw -echo`. Control payloads are
+ * base64 so no quoting, newline or control byte reaches the line discipline raw.
+ * Why two channels [observed, v86 0.5.494, K1]: serial tops out at ~136 KiB/s of
+ * payload (guest 8250 driver cost; host event cost ~1%), and a sh `read` loop
+ * framing base64 lines managed ~4 KiB/s. hvc0 with 64 KiB dd writes moves
+ * 1 MiB in ~0.85 s of guest time.
  *
  *   host -> guest (one line each)
  *     RUN <id> <b64 script> [<b64 stdin>]   write /tmp/inbash/p/<id>/cmd.sh, then
@@ -27,11 +32,19 @@
  *     PONG <nonce> <running ids, comma sep or -> <agentVersion>
  *     ACK <id>                              SIG/PUT/REAP done (K1 addition)
  *     PID <id> <pid>
- *     OUT <id> <1|2> <offset> <b64 chunk>   new bytes of out/err; tailer polls every 50 ms
+ *     OUT (bulk channel, see below)
  *     EXIT <id> <code>                      after the final OUT flush; code = $? (128+n on signal n)
  *     RPC <n> <b64 json>                    a call from the in-guest `inbash` CLI;
  *                                            JSON = GuestRpc plus `from` (INBASH_PROC or null)
  *     ERR <id|-> <b64 message>
+ *
+ *   guest -> host on the bulk channel (binary; writers serialize on a flock so a
+ *   header and its payload are contiguous)
+ *     "\x1eINB1 OUT <id> <1|2> <offset> <len>\n" then <len> raw bytes
+ *                                            new bytes of out/err; tailer polls every 50 ms.
+ *                                            Every OUT of a process is written before its
+ *                                            EXIT, and the driver delivers both channels in
+ *                                            arrival order, so OUT always precedes EXIT.
  *
  * stdout and stderr are separate files in guest tmpfs, so streams never merge
  * (the spike's tty capture merged them). Order *between* the two streams is only
@@ -48,7 +61,7 @@ import type { KernelDriver } from "./driver.ts";
 
 export const FRAME_PREFIX = "\x1eINB1 ";
 export const AGENT_PROTOCOL = 1;
-/** Max raw bytes per OUT/PUT chunk (base64 line stays < PIPE_BUF = 4096). */
+/** Max raw bytes per PUT chunk (base64 line stays < PIPE_BUF = 4096). */
 export const CHUNK_BYTES = 2048;
 
 export interface SpawnRequest {
@@ -222,16 +235,6 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       case "PID":
         procs.get(a)?.resolvePid(Number(b));
         return;
-      case "OUT": {
-        const p = procs.get(a);
-        if (!p) return;
-        const stream = b === "2" ? "stderr" : "stdout";
-        const bytes = b64ToBytes(d);
-        const offset = Number(c);
-        if (p.backlog) p.backlog.push([stream, bytes, offset]);
-        else for (const l of p.listeners) l(stream, bytes, offset);
-        return;
-      }
       case "EXIT": {
         const p = procs.get(a);
         if (!p) return;
@@ -274,6 +277,47 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
         continue;
       }
       onFrame(line.slice(at + FRAME_PREFIX.length).split(" "));
+    }
+  });
+
+  // Bulk channel: "<prefix>OUT <id> <1|2> <offset> <len>\n" then <len> raw bytes.
+  // Payload pieces are delivered as they arrive, with their own offsets.
+  let head = "";
+  let body: { id: string; stream: "stdout" | "stderr"; offset: number; left: number } | null = null;
+  const deliver = (id: string, stream: "stdout" | "stderr", bytes: Uint8Array, offset: number): void => {
+    const p = procs.get(id);
+    if (!p) return;
+    if (p.backlog) p.backlog.push([stream, bytes, offset]);
+    else for (const l of p.listeners) l(stream, bytes, offset);
+  };
+  driver.onBulk((bytes) => {
+    let i = 0;
+    while (i < bytes.length) {
+      if (body) {
+        const n = Math.min(body.left, bytes.length - i);
+        deliver(body.id, body.stream, bytes.subarray(i, i + n), body.offset);
+        body.offset += n;
+        body.left -= n;
+        i += n;
+        if (body.left === 0) body = null;
+        continue;
+      }
+      const nl = bytes.indexOf(10, i);
+      const end = nl < 0 ? bytes.length : nl;
+      for (let k = i; k < end; k++) head += String.fromCharCode(bytes[k] as number);
+      if (nl < 0) return;
+      i = nl + 1;
+      const line = head;
+      head = "";
+      const at = line.indexOf(FRAME_PREFIX);
+      const [kind, id = "", stream, offset, len] = at < 0 ? [] : line.slice(at + FRAME_PREFIX.length).split(" ");
+      if (kind !== "OUT") {
+        noise++;
+        continue;
+      }
+      frames++;
+      const left = Number(len);
+      if (left > 0) body = { id, stream: stream === "2" ? "stderr" : "stdout", offset: Number(offset), left };
     }
   });
 

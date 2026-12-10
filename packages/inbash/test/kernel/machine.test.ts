@@ -44,8 +44,9 @@ describe("kernel: exec over inbashd", () => {
     const h = m.guest.spawn({ id: "sleeper", command: script("sleep 300 & sleep 300") });
     const pid = await h.pid;
     expect(pid).toBeGreaterThan(1);
+    // BusyBox pgrep has no -g: read pgrp (field 5) and state (field 3) from /proc/*/stat.
     const states = async (): Promise<string> =>
-      (await run(m.guest, `for p in $(pgrep -g ${pid}); do sed -n 's/^State:\\s*\\(.\\).*/\\1/p' /proc/$p/status; done | sort -u | tr -d '\\n'`)).stdout;
+      (await run(m.guest, `cat /proc/[0-9]*/stat 2>/dev/null | awk '$5 == ${pid} { print $3 }' | sort -u | tr -d '\\n'`)).stdout;
     expect(await states()).toBe("S");
     await m.guest.signal("sleeper", "STOP");
     expect(await states()).toBe("T");
@@ -53,6 +54,7 @@ describe("kernel: exec over inbashd", () => {
     expect(await states()).toBe("S");
     await m.guest.signal("sleeper", "KILL");
     expect(await h.exit).toEqual({ exitCode: null, signal: "KILL" });
+    await expect(m.guest.signal("nosuchproc", "TERM")).rejects.toThrow(/no such process group/);
   });
 
   it("guest `inbash store get ns k` produces an RPC frame the host answers", async () => {
@@ -94,11 +96,14 @@ describe("kernel: exec over inbashd", () => {
 
   it("1 MB stdout transfer completes; throughput reported", async () => {
     const n = 1024 * 1024;
-    const r = await run(m.guest, `head -c ${n} /dev/zero | tr '\\0' x`);
+    const r = await run(m.guest, `echo start >&2; head -c ${n} /dev/zero | tr '\\0' x; echo end >&2`);
+    report.stdout1MB = { ms: Math.round(r.ms), kibPerSec: Math.round(n / 1024 / (r.ms / 1000)) };
     expect(r.exitCode).toBe(0);
     expect(r.stdoutBytes).toBe(n);
     expect(r.stdout).toBe("x".repeat(n));
-    report.stdout1MB = { ms: Math.round(r.ms), kibPerSec: Math.round(n / 1024 / (r.ms / 1000)) };
+    expect(r.stderr).toBe("start\nend\n");
+    // Serial + base64 line loop managed ~4-10 KiB/s (>120 s); the hvc0 bulk channel ~5 s.
+    expect(r.ms).toBeLessThan(15_000);
   });
 
   it("golden save_state + restore into a fresh emulator + REAP", async () => {

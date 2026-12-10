@@ -7,45 +7,53 @@
 # producer (this loop, per-process watchers, the `inbash` CLI) writes whole
 # frames with the `echo` builtin, which issues one write(2) per line; lines stay
 # under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
+#
+# Bulk channel: process output (OUT) goes raw over virtio-console port 0
+# (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
+# of payload at best (guest 8250 driver cost); hvc0 carries MiB/s. A frame is a
+# header line followed by <len> raw bytes; writers hold $D/bulk.lock so header
+# and payload stay contiguous. The agent keeps hvc0 open on fd 5 (hvc resets
+# termios on last close).
 VERSION=1
 D=/tmp/inbash
 P=$D/p
 R=$D/rpc
 F=$D/out.fifo
+H=/dev/hvc0
 PFX="$(printf '\036')INB1"
-CH=2046            # raw bytes per OUT chunk: 682 base64 groups, no padding mid-stream
-SLAB=65472         # 32 chunks per tail|base64 pipeline
 
 stty raw -echo 2>/dev/null
 mkdir -p "$P" "$R" "$D/put"
 [ -p "$F" ] || mkfifo "$F"
 cat 0<>"$F" &      # the emitter; stdout is ttyS0
 exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
+modprobe virtio_pci; modprobe virtio_console
+i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+exec 5<>"$H"; stty raw -echo <&5
 
 emit() { echo "$PFX $*" >&3; }
 b64() { printf '%s' "$1" | base64 -w0; }
 
-# Send new bytes of one stream. $1=stream(1|2) $2=file $3=offset $4=size. Prints new offset.
+# Send bytes [$3, $4) of one stream on the bulk channel. $1=stream(1|2) $2=file.
+# hvc0 cost is per write(2), so dd with 64 KiB blocks (1 MiB: 0.85 s guest time;
+# `tail|head`: 2.5 s; base64 -w76 lines: 10.5 s).
 send() {
-  n=$(( $4 - $3 )); [ "$n" -gt "$SLAB" ] && n=$SLAB
-  tail -c +$(( $3 + 1 )) "$2" | head -c "$n" | base64 -w $(( CH / 3 * 4 )) | {
-    o=$3
-    while IFS= read -r c; do echo "$PFX OUT $id $1 $o $c" >&4; o=$(( o + CH )); done
-  }
-  echo $(( $3 + n ))
+  { flock 6; echo "$PFX OUT $id $1 $3 $(( $4 - $3 ))"
+    dd if="$2" bs=65536 iflag=skip_bytes,count_bytes skip="$3" count=$(( $4 - $3 )) 2>/dev/null
+  } >&5 6>"$D/bulk.lock"
 }
 
 flush() {
   set -- $(stat -c %s "$d/out" "$d/err" 2>/dev/null)
-  while [ "${1:-0}" -gt "$o1" ]; do o1=$(send 1 "$d/out" "$o1" "$1"); done
-  while [ "${2:-0}" -gt "$o2" ]; do o2=$(send 2 "$d/err" "$o2" "$2"); done
+  if [ "${1:-0}" -gt "$o1" ]; then send 1 "$d/out" "$o1" "$1"; o1=$1; fi
+  if [ "${2:-0}" -gt "$o2" ]; then send 2 "$d/err" "$o2" "$2"; o2=$2; fi
 }
 
 # Per-process watcher: start the process in its own session, stream, report exit.
 watch() {
   id=$1; d=$P/$id; o1=0; o2=0
   exec 4>"$F"
-  ( exec 3>&- 4>&-
+  ( exec 3>&- 4>&- 5>&-
     INBASH_PROC=$id setsid sh -c 'echo $$ > "$0/pid"; cd /root 2>/dev/null; exec sh "$0/cmd.sh"' "$d" \
       <"$d/in" >"$d/out" 2>"$d/err"
     echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
