@@ -198,7 +198,9 @@ describe("SEC-a: cleanup and cost", () => {
     const a = await agent("setsid sh -c 'sleep 300' </dev/null >/dev/null 2>&1 & (sleep 301 </dev/null >/dev/null 2>&1 &); sleep 0.3; id -un");
     const u = a.stdout.trim();
     expect(u).toMatch(/^inb[0-9]+$/);
-    const r = await app(`ps -o user | grep -cx ${u}; ls /tmp/inbash/uid | grep -cx ${u}`);
+    // Processes are swept before EXIT; the uid is freed just after it (once the run's
+    // temp files are deleted), so wait a bounded moment for the uid file.
+    const r = await app(`ps -o user | grep -cx ${u}; i=0; while [ -e /tmp/inbash/uid/${u} ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; ls /tmp/inbash/uid | grep -cx ${u}`);
     expect(r.stdout.trim().split("\n")).toEqual(["0", "0"]);
   });
 
