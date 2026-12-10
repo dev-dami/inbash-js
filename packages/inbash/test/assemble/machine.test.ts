@@ -4,13 +4,15 @@
  * that dies after boot (not while restoring, not once terminal) crashes the runtime.
  */
 import { rm } from "node:fs/promises";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { script } from "../../src/core/command.ts";
 import { createState } from "../../src/core/state.ts";
 import { V86_CAPS } from "../../src/kernel/adapter.ts";
 import { createMachine, type Machine } from "../../src/runtime/assemble/machine.ts";
 import type { KernelSource } from "../../src/runtime/assemble/kernel.ts";
 import type { GuestGate } from "../../src/runtime/machine/gate.ts";
+import type { MachineSnapshots } from "../../src/runtime/machine/controller.ts";
+import type { SnapshotInfo, SnapshotStore } from "../../src/rootfs/snapshot.ts";
 import { createTestGuest, testAdapter, type TestAdapter } from "../../src/testing/index.ts";
 import { imageDir } from "./helpers.ts";
 
@@ -22,7 +24,7 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const harness = (kernel: KernelSource | undefined) => {
+const harness = (kernel: KernelSource | undefined, snapshots?: MachineSnapshots) => {
   const order: string[] = [];
   const crashes: Error[] = [];
   const errors: unknown[] = [];
@@ -51,6 +53,7 @@ const harness = (kernel: KernelSource | undefined) => {
       wake: () => void order.push("cron.wake"),
       close: () => void order.push("cron.close"),
     },
+    ...(snapshots === undefined ? {} : { snapshots }),
     onError: (error) => errors.push(error),
     onCrash: (error) => crashes.push(error),
   });
@@ -132,5 +135,68 @@ describe("createMachine", () => {
     expect(made[0]!.calls().destroy).toBe(1);
     expect(machine.inspect()).toMatchObject({ status: "failed", detail: { phase: "down" } });
     expect(state.list("machine")).toHaveLength(1);
+  });
+
+  describe("snapshot fallbacks and failed saves are visible", () => {
+    const info = (kind: "session" | "golden"): SnapshotInfo => ({ kind, key: "k", savedAt: 1, bytes: 4, stored: 4, gzip: false, seq: 0, file: `${kind}.v86`, live: false });
+    /** A store that serves `candidates` in order (each is rejected after a failed restore) and whose saves fail with ENOSPC. */
+    const failingStore = (candidates: ("session" | "golden")[]): SnapshotStore & { readonly rejected: string[] } => {
+      const queue = [...candidates];
+      const rejected: string[] = [];
+      return {
+        rejected,
+        key: async () => "k",
+        // Not a testAdapter snapshot: restore throws state-mismatch.
+        loadBest: async () => {
+          const kind = queue.shift();
+          return kind === undefined ? null : { info: info(kind), state: new TextEncoder().encode("junk").buffer as ArrayBuffer };
+        },
+        save: async () => {
+          throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+        },
+        reject: async (i) => void rejected.push(i.kind),
+        prune: async () => 0,
+        usage: async () => 0,
+        list: async () => [],
+        clear: async () => {},
+      };
+    };
+    it("a candidate that fails to restore: restoreFallback names it and the reason, in the detail and a machine.phase event", async () => {
+      const store = failingStore(["session", "golden"]);
+      const { machine, state, errors } = harness(() => testAdapter(), { store, mode: "session" });
+      const seen: { phase: string; detail: string | null }[] = [];
+      state.events.subscribe((e) => {
+        if (e.type === "machine.phase") seen.push(e.data as { phase: string; detail: string | null });
+      });
+      await machine.start();
+      expect(store.rejected).toEqual(["session", "golden"]);
+      const detail = machine.inspect().detail;
+      expect(detail.restoreMs).toBeNull();
+      expect(detail.phase).toBe("ready");
+      // The last candidate to fall back is the one recorded.
+      expect(detail.restoreFallback).toMatchObject({ candidate: "golden" });
+      expect(detail.restoreFallback!.reason).toMatch(/restore failed: .*not a testAdapter snapshot/);
+      expect(seen.filter((p) => p.detail?.includes("snapshot restore failed")).map((p) => p.detail!.split(" ")[0])).toEqual(["session", "golden"]);
+      expect(errors.length).toBeGreaterThanOrEqual(2);
+      await machine.cancel("test");
+    });
+
+    it("a failed save (ENOSPC) is recorded in detail.saveError and as a machine.phase event", async () => {
+      const store = failingStore([]);
+      const { machine, state } = harness(() => testAdapter(), { store, mode: "session" });
+      const seen: string[] = [];
+      state.events.subscribe((e) => {
+        if (e.type === "machine.phase" && (e.data as { detail: string | null }).detail?.includes("save failed")) seen.push((e.data as { detail: string }).detail);
+      });
+      await machine.start();
+      // The golden write runs in idle time after the cold boot.
+      await vi.waitFor(() => expect(machine.inspect().detail.saveError).toMatchObject({ kind: "golden" }));
+      await machine.cancel("test");
+      // Shutdown's session save fails the same way.
+      expect(machine.inspect().detail.saveError).toMatchObject({ kind: "session" });
+      expect(machine.inspect().detail.saveError!.reason).toContain("ENOSPC");
+      expect(seen.some((d) => d.startsWith("golden snapshot save failed: ENOSPC"))).toBe(true);
+      expect(seen.some((d) => d.startsWith("session snapshot save failed: ENOSPC"))).toBe(true);
+    });
   });
 });

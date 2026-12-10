@@ -64,6 +64,8 @@ const keyParts = (m: ImageManifest, driver: string, memoryBytes: number, network
   network,
 });
 
+const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 const idle = (work: () => void): void => {
   const ric = (globalThis as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
   if (typeof ric === "function") ric(work, { timeout: 10_000 });
@@ -165,7 +167,11 @@ export class MachineController extends ControllerMachine<"machine"> {
           const key = await snaps.store.key(keyParts(image.manifest, adapter.name, deps.memoryBytes, deps.network.mode));
           this.#key = key;
           for (;;) {
-            const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => (deps.onError(error), null));
+            const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => {
+              deps.onError(error);
+              this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: snaps.mode === "session" ? "session" : "golden", reason: `load failed: ${reasonOf(error)}` } }, "snapshot load failed; cold boot");
+              return null;
+            });
             signal.throwIfAborted();
             if (best === null) break;
             this.#phase("restoring", { image: imageDetail }, `${best.info.kind} snapshot`);
@@ -180,7 +186,9 @@ export class MachineController extends ControllerMachine<"machine"> {
               break;
             } catch (error) {
               if (signal.aborted) throw error;
-              deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${error instanceof Error ? error.message : String(error)}); trying the next`));
+              const reason = `restore failed: ${reasonOf(error)}`;
+              deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${reasonOf(error)}); trying the next`));
+              this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: best.info.kind, reason } }, `${best.info.kind} snapshot ${reason}; trying the next`);
               await snaps.store.reject(best.info).catch(deps.onError);
               await this.#teardown();
               adapter = await this.#newAdapter();
@@ -193,7 +201,7 @@ export class MachineController extends ControllerMachine<"machine"> {
           signal.throwIfAborted();
           // The golden state: taken before anything runs, written when the page is idle.
           if (snaps !== null) {
-            const state = await adapter.save().catch((error: unknown) => (deps.onError(error), null));
+            const state = await adapter.save().catch((error: unknown) => (this.#saveFailed("golden", error), null));
             if (state !== null) idle(() => void this.#save("golden", state, false));
           }
         }
@@ -247,14 +255,24 @@ export class MachineController extends ControllerMachine<"machine"> {
 
   /** Write a snapshot after the ones already queued. Never rejects. */
   #save(kind: "golden" | "session", state: ArrayBuffer, live: boolean): Promise<void> {
-    const { snapshots, onError } = this.#deps;
+    const { snapshots } = this.#deps;
     const key = this.#key;
     if (snapshots === undefined || key === null) return Promise.resolve();
     this.#saving = this.#saving.then(async () => {
       await snapshots.store.save(kind, key, state, this.#deps.state.events.seq(), live);
       if (kind === "golden") await snapshots.store.prune(key);
-    }).catch(onError);
+    }).catch((error: unknown) => this.#saveFailed(kind, error));
     return this.#saving;
+  }
+
+  /** A snapshot capture or write failed: report it, and make it visible in the detail and as a machine.phase event. */
+  #saveFailed(kind: "golden" | "session", error: unknown): void {
+    this.#deps.onError(error);
+    try {
+      this.#phase(this.inspect().detail.phase, { saveError: { kind, reason: reasonOf(error) } }, `${kind} snapshot save failed: ${reasonOf(error)}`);
+    } catch {
+      // The machine is already gone; onError has it.
+    }
   }
 
   /** Guest processes this runtime still tracks as running. */
@@ -288,7 +306,7 @@ export class MachineController extends ControllerMachine<"machine"> {
       const state = await adapter.save();
       await this.#save("session", state, live);
     } catch (error) {
-      this.#deps.onError(error);
+      this.#saveFailed("session", error);
     }
   }
 
