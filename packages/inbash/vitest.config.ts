@@ -1,4 +1,5 @@
 import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
 
 export default defineConfig({
   test: {
@@ -23,6 +24,20 @@ export default defineConfig({
           fileParallelism: false,
           testTimeout: 120_000,
           hookTimeout: 180_000,
+        },
+      },
+      {
+        test: {
+          name: "e2e",
+          include: ["test/e2e/**/*.test.ts"],
+          environment: "node",
+          // One real runtime boot per file; serial, tests in order.
+          fileParallelism: false,
+          sequence: { concurrent: false },
+          testTimeout: 180_000,
+          hookTimeout: 180_000,
+          // The default image for Inbash.boot() in Node: the local build.sh output.
+          env: { INBASH_IMAGE: fileURLToPath(new URL("../../images/alpine/dist", import.meta.url)) },
         },
       },
     ],
