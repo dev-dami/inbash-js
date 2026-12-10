@@ -124,7 +124,7 @@ export function createStoreRuntime(options: StoreRuntimeOptions): StoreRuntime {
       }
       const past: ControllerId = `store:${row.ns}`;
       const source = state.get(past) ? past : options.source;
-      if (source !== undefined) state.commit(source, {}, [{ type: "store.written", data: { key: row.key, op: "expire", rev: row.rev } }]);
+      if (source !== undefined) state.commit(source, {}, [{ type: "store.written", data: { ns: row.ns, key: row.key, op: "expire", rev: row.rev } }]);
     }
     return expired.length;
   };
