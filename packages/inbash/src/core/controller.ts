@@ -23,7 +23,7 @@
  *    concurrent second cancel returns the same promise.
  *  - cancel cascades to children (structured, like an Effect fiber); pause and
  *    resume never cascade. Pausing a cron job does not pause its running process.
- *  - Terminal statuses (succeeded, failed, cancelled) are final for that id.
+ *  - Terminal statuses (succeeded, failed, cancelled) are final for that lifetime; a terminal id may be re-registered as a new lifetime.
  *  - `inspect` and `observe` are bound, so `useSyncExternalStore(c.observe, c.inspect)` works.
  */
 import type { Command } from "./command.ts";

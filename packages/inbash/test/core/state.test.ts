@@ -213,4 +213,43 @@ describe("RuntimeState", () => {
     s.write("x");
     expect(sunk).toEqual([1, 2]);
   });
+  it("a terminal id may be re-registered: rev continues, one ordered stream", async () => {
+    const state = createState();
+    const runtime: number[] = [];
+    state.subscribe((r) => runtime.push(r.seq));
+    const first = new TestStore(state, "a");
+    await first.start();
+    await first.cancel();
+    const old = first.inspect();
+    expect(old.status).toBe("cancelled");
+    const second = new TestStore(state, "a");
+    const snap = second.inspect();
+    expect(snap.status).toBe("idle");
+    expect(snap.rev).toBe(old.rev + 1);
+    expect(state.get("store:a")).toBe(second);
+    expect(state.getSnapshot().controllers.get("store:a")).toBe(snap);
+    expect(state.list("store")).toHaveLength(1);
+    const events = state.events.tail(20, { source: "store:a" });
+    expect(events.map((e) => e.type).at(-1)).toBe("controller.registered");
+    events.forEach((e, i) => i > 0 && expect(e.seq).toBeGreaterThan(events[i - 1]!.seq));
+    second.write("k");
+    expect(second.inspect().rev).toBe(snap.rev + 1);
+    runtime.forEach((seq, i) => i > 0 && expect(seq).toBeGreaterThanOrEqual(runtime[i - 1]!));
+  });
+
+  it("re-registering a non-terminal id still throws", async () => {
+    const state = createState();
+    const a = new TestStore(state, "a");
+    expect(() => new TestStore(state, "a")).toThrow(/already registered/);
+    await a.start();
+    expect(() => new TestStore(state, "a")).toThrow(/already registered/);
+    expect(state.get("store:a")).toBe(a);
+  });
+
+  it("store.opened is a committable event", () => {
+    const state = createState();
+    const s = new TestStore(state, "a");
+    s.opened(3, 12);
+    expect(state.events.tail(1)[0]).toMatchObject({ type: "store.opened", source: "store:a", data: { ns: "a", keys: 3, bytes: 12 } });
+  });
 });

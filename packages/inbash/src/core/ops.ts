@@ -64,7 +64,7 @@ export type Op =
   | { readonly op: "exec"; readonly spec: ExecSpec }
   | { readonly op: "cron.register"; readonly spec: JobSpec }
   | { readonly op: "cron.run"; readonly id: string }
-  | { readonly op: "store.set"; readonly ns: string; readonly key: string; readonly value: Json; readonly ttl?: number }
+  | { readonly op: "store.set"; readonly ns: string; readonly key: string; readonly value: Json; readonly ttl?: number; readonly ifRev?: number }
   | { readonly op: "store.delete"; readonly ns: string; readonly key: string }
   | { readonly op: "store.clear"; readonly ns: string }
   | { readonly op: "net.fetch"; readonly spec: RequestSpec }
@@ -226,7 +226,7 @@ const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
       }) === null,
   },
   "cron.run": { id: str },
-  "store.set": { ns: str, key: str, value: (v) => isJson(v), "ttl?": ms },
+  "store.set": { ns: str, key: str, value: (v) => isJson(v), "ttl?": ms, "ifRev?": int },
   "store.delete": { ns: str, key: str },
   "store.clear": { ns: str },
   "net.fetch": {
