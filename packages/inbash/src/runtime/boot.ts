@@ -29,7 +29,7 @@ import { MachineController } from "./machine/controller.ts";
 import { createGuestGate } from "./machine/gate.ts";
 import { createNet } from "./net/index.ts";
 import { createStoreRuntime, isStoreRpc } from "./store/index.ts";
-import type { SnapshotMode } from "../rootfs/snapshot.ts";
+import { snapshotStore, type SnapshotMode } from "../rootfs/snapshot.ts";
 import type { CronController } from "./cron.ts";
 import type { NetController, NetPolicy } from "./network.ts";
 import type { ExecController } from "./process.ts";
@@ -200,14 +200,27 @@ export function create(options: BootOptions = {}): Runtime {
 
   // Pieces are late-bound into the machine and the handlers: the machine is the dispatch source, so it comes first.
   const gate = createGuestGate();
-  const late: { machineUp: () => void; machineDown: (m?: string) => void; open: () => Promise<void>; wake: () => void; close: () => void } = {
+  const late: {
+    machineUp: () => void;
+    machineDown: (m?: string) => void;
+    open: (o?: { readonly restored?: boolean }) => Promise<void>;
+    wake: () => void;
+    close: () => void;
+  } = {
     machineUp: () => exec.machineUp(),
     machineDown: (m) => exec.machineDown(m),
-    open: () => cron.open(),
+    open: (o) => cron.open(o),
     wake: () => cron.wake(),
     close: () => cron.close(),
   };
   const { guestNetwork, ...policy } = options.net ?? { allow: [] };
+  // Session snapshots keep the guest filesystem across reloads; golden ones only skip the cold boot.
+  const snapshotMode: SnapshotMode = options.snapshot ?? (storage === "persistent" ? "session" : "golden");
+  const hasOpfs = typeof (globalThis as { navigator?: { storage?: { getDirectory?: unknown } } }).navigator?.storage?.getDirectory === "function";
+  const snapshots =
+    snapshotMode === "off"
+      ? undefined
+      : { store: snapshotStore({ scope, backend: isNode() ? "fs" : hasOpfs ? "opfs" : "memory" }), mode: snapshotMode };
   const machine: Machine = new Machine({
     state,
     memoryBytes: options.memory ?? DEFAULT_MEMORY,
@@ -221,6 +234,7 @@ export function create(options: BootOptions = {}): Runtime {
     },
     exec: { machineUp: late.machineUp, machineDown: late.machineDown },
     cron: { open: late.open, wake: late.wake, close: late.close },
+    ...(snapshots === undefined ? {} : { snapshots }),
     onError,
   });
 
@@ -231,7 +245,8 @@ export function create(options: BootOptions = {}): Runtime {
     return async () => {
       const driver = await kernel();
       driver.onDown?.((error) => {
-        if (isTerminal(machine.inspect().status)) return;
+        // A snapshot that kills the emulator fails its restore; start tries the next on a fresh driver.
+        if (isTerminal(machine.inspect().status) || machine.inspect().detail.phase === "restoring") return;
         exec.machineDown(`the machine is down: ${error.message}`);
         cron.close();
         gate.close("shutdown");

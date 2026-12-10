@@ -98,8 +98,9 @@ describe("browser: built package in Chromium", () => {
     expect({ exitCode: r.exitCode, stderr: r.exitCode === 0 ? "" : r.stderr }).toEqual({ exitCode: 0, stderr: "" });
   });
 
-  it("store set, shutdown, reload, boot again from the OPFS image cache, get", async () => {
+  it("store set, shutdown, reload, boot again from the OPFS image cache and session snapshot, get", async () => {
     await h((x) => x.storeSet("flights", "k", { v: 1 }));
+    expect((await h((x) => x.exec("echo b2b-session > /root/session.txt && sync"))).exitCode).toBe(0);
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
     firstSeqs = await h((x) => x.historySeqs());
     expect(firstSeqs.length).toBeGreaterThan(0);
@@ -118,7 +119,12 @@ describe("browser: built package in Chromium", () => {
     expect(server.hits.get("/image/vmlinuz")).toBe(1);
     expect(server.hits.get("/image/initrd.gz")).toBe(1);
     expect(await h((x) => x.storeGet("flights", "k"))).toEqual({ v: 1 });
-    console.log(`bootMs: first=${bootMs[0]} second=${bootMs[1]}`);
+    // Restored from the OPFS session snapshot written at shutdown: the guest file is back.
+    expect(r.phases).toContain("restoring");
+    expect(r.phases).not.toContain("booting");
+    expect(r.restoreMs).not.toBeNull();
+    expect((await h((x) => x.exec("cat /root/session.txt"))).stdout.trim()).toBe("b2b-session");
+    console.log(`bootMs: first=${bootMs[0]} second=${bootMs[1]}; browser restoreMs=${r.restoreMs}`);
   });
 
   it("reload: event seq continues above the previous session, history spans both", async () => {

@@ -6,8 +6,18 @@
  *           gate.open(), exec.machineUp(), cron.open().
  *   pause:  driver.halt(), gate.close() (spawns queue until resume).
  *   resume: driver.run(), gate.open(), cron.wake().
- *   cancel: cron.close(), cancel live processes (they have no parent, so the
- *           cascade does not reach them), exec.machineDown(), driver.destroy().
+ *   cancel: cron.close(), save the session snapshot, cancel live processes (they
+ *           have no parent, so the cascade does not reach them), exec.machineDown(),
+ *           driver.destroy().
+ *
+ * Snapshots (rootfs/snapshot.ts), unless mode "off": start keys them by image +
+ * driver + memory + network mode and restores the best one (session, else
+ * golden): boot({ state }) -> handshake("restored") within 5 s -> REAP ->
+ * cron.open({ restored }). A snapshot that fails is rejected and the next is
+ * tried on a fresh driver; cold boot is last. After a cold boot the golden
+ * state is taken before the gate opens and written in idle time. Mode
+ * "session" also saves 30 s after the last process event, when the page is
+ * hidden, and on shutdown (into the inactive A/B slot).
  *
  * @internal
  */
@@ -17,7 +27,8 @@ import type { Caps, MachineDetail, MachinePhase, Verb } from "../../core/control
 import type { StateWriter } from "../../core/state.ts";
 import type { GuestNetwork, KernelDriver, KernelDriverFactory } from "../../kernel/driver.ts";
 import { agentGuest, type Guest } from "../../kernel/guest.ts";
-import type { ResolvedImage } from "../../rootfs/image.ts";
+import type { ImageManifest, ResolvedImage } from "../../rootfs/image.ts";
+import type { SnapshotKeyParts, SnapshotMode, SnapshotStore } from "../../rootfs/snapshot.ts";
 import type { CronRuntime } from "../cron/controller.ts";
 import type { ExecRuntime } from "../exec/index.ts";
 import type { GuestGate } from "./gate.ts";
@@ -25,6 +36,34 @@ import type { GuestGate } from "./gate.ts";
 const MACHINE_CAPS: Caps<"machine"> = { start: "boot", pause: "halt-cpu", resume: "run-cpu", cancel: "shutdown" };
 /** How long shutdown waits for a live process to honour TERM/KILL before settling it machine-down. */
 const PROCESS_CANCEL_MS = 5_000;
+/** A restored guest answers PING at once; longer means the snapshot is bad. */
+const RESTORE_HANDSHAKE_MS = 5_000;
+/** Session saves this long after the last process event. */
+const SESSION_IDLE_MS = 30_000;
+
+export interface MachineSnapshots {
+  readonly store: SnapshotStore;
+  readonly mode: SnapshotMode;
+  /** Default 30 s. */
+  readonly idleMs?: number;
+}
+
+const keyParts = (m: ImageManifest, driver: string, memoryBytes: number, network: GuestNetwork["mode"]): SnapshotKeyParts => ({
+  driver,
+  imageId: m.id,
+  kernelSha256: m.kernel.sha256,
+  initrdSha256: m.initrd.sha256,
+  biosSha256: `${m.bios.seabios.sha256}:${m.bios.vgabios.sha256}`,
+  agentVersion: m.agentVersion,
+  memoryBytes,
+  network,
+});
+
+const idle = (work: () => void): void => {
+  const ric = (globalThis as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+  if (typeof ric === "function") ric(work, { timeout: 10_000 });
+  else setTimeout(work, 0);
+};
 
 export interface MachineDeps {
   readonly state: StateWriter;
@@ -41,6 +80,8 @@ export interface MachineDeps {
   readonly exec: Pick<ExecRuntime, "machineUp" | "machineDown">;
   readonly cron: Pick<CronRuntime, "open" | "wake" | "close">;
   readonly handshakeMs?: number;
+  /** Absent: always cold boot. */
+  readonly snapshots?: MachineSnapshots;
   readonly onError: (error: unknown) => void;
 }
 
@@ -48,6 +89,12 @@ export class MachineController extends ControllerMachine<"machine"> {
   readonly #deps: MachineDeps;
   #driver: KernelDriver | null = null;
   #halted = false;
+  /** Snapshot key of the running machine (null: snapshots off or not up yet). */
+  #key: string | null = null;
+  /** Snapshot writes, one at a time; shutdown waits for them. */
+  #saving: Promise<void> = Promise.resolve();
+  #sessionInFlight = false;
+  #stopSession: (() => void) | null = null;
 
   constructor(deps: MachineDeps) {
     const detail: MachineDetail = {
@@ -55,6 +102,7 @@ export class MachineController extends ControllerMachine<"machine"> {
       memoryBytes: deps.memoryBytes,
       image: { id: "", bytesFetched: 0, bytesTotal: null },
       bootMs: null,
+      restoreMs: null,
       role: deps.role,
     };
     super(deps.state, { id: "machine:main", kind: "machine", caps: MACHINE_CAPS, label: "main", detail });
@@ -91,6 +139,7 @@ export class MachineController extends ControllerMachine<"machine"> {
     try {
       await deps.prepare?.();
       signal.throwIfAborted();
+      let restored = false;
       if ("guest" in deps.kernel) {
         deps.gate.attach(deps.kernel.guest);
         this.#phase("booting", { image: { id: "injected", bytesFetched: 0, bytesTotal: null } });
@@ -100,20 +149,54 @@ export class MachineController extends ControllerMachine<"machine"> {
         const image = await deps.image(signal);
         const bytes = image.manifest.kernel.bytes + image.manifest.initrd.bytes;
         signal.throwIfAborted();
-        this.#phase("booting", { image: { id: image.manifest.id, bytesFetched: bytes, bytesTotal: bytes } });
-        const driver = await deps.kernel();
-        this.#driver = driver;
-        const guest = agentGuest(driver);
-        deps.gate.attach(guest);
-        await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, signal });
-        signal.throwIfAborted();
-        await guest.handshake("cold", deps.handshakeMs ?? 120_000);
+        const imageDetail = { id: image.manifest.id, bytesFetched: bytes, bytesTotal: bytes };
+        const snaps = deps.snapshots !== undefined && deps.snapshots.mode !== "off" ? deps.snapshots : null;
+        let { driver, guest } = await this.#newDriver();
+        if (snaps !== null) {
+          const key = await snaps.store.key(keyParts(image.manifest, driver.name, deps.memoryBytes, deps.network.mode));
+          this.#key = key;
+          for (;;) {
+            const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => (deps.onError(error), null));
+            signal.throwIfAborted();
+            if (best === null) break;
+            this.#phase("restoring", { image: imageDetail }, `${best.info.kind} snapshot`);
+            try {
+              await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, state: best.state, signal });
+              signal.throwIfAborted();
+              await guest.handshake("restored", RESTORE_HANDSHAKE_MS);
+              // Restore never resurrects processes: kill what the snapshot was running.
+              await guest.reap();
+              restored = true;
+              break;
+            } catch (error) {
+              if (signal.aborted) throw error;
+              deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${error instanceof Error ? error.message : String(error)}); trying the next`));
+              await snaps.store.reject(best.info).catch(deps.onError);
+              await this.#teardown();
+              ({ driver, guest } = await this.#newDriver());
+            }
+          }
+        }
+        if (!restored) {
+          this.#phase("booting", { image: imageDetail });
+          await driver.boot({ image, memoryBytes: deps.memoryBytes, network: deps.network, signal });
+          signal.throwIfAborted();
+          await guest.handshake("cold", deps.handshakeMs ?? 120_000);
+          signal.throwIfAborted();
+          // The golden state: taken before anything runs, written when the page is idle.
+          if (snaps !== null) {
+            const state = await driver.saveState().catch((error: unknown) => (deps.onError(error), null));
+            if (state !== null) idle(() => void this.#save("golden", state));
+          }
+        }
       }
       signal.throwIfAborted();
-      this.#phase("ready", { bootMs: Math.round(performance.now() - t0) });
+      const ms = Math.round(performance.now() - t0);
+      this.#phase("ready", restored ? { bootMs: ms, restoreMs: ms } : { bootMs: ms, restoreMs: null }, restored ? "restored" : null);
+      if (deps.snapshots?.mode === "session" && this.#key !== null) this.#watchSession(deps.snapshots);
       deps.gate.open();
       deps.exec.machineUp();
-      await deps.cron.open();
+      await deps.cron.open(restored ? { restored: true } : undefined);
     } catch (error) {
       if (signal.aborted) throw error;
       // Leave nothing half-up: the start rejects and the machine is failed.
@@ -125,9 +208,71 @@ export class MachineController extends ControllerMachine<"machine"> {
     }
   }
 
+  async #newDriver(): Promise<{ readonly driver: KernelDriver; readonly guest: Guest }> {
+    const kernel = this.#deps.kernel as KernelDriverFactory;
+    const driver = await kernel();
+    this.#driver = driver;
+    const guest = agentGuest(driver);
+    this.#deps.gate.attach(guest);
+    return { driver, guest };
+  }
+
+  /** Write a snapshot after the ones already queued. Never rejects. */
+  #save(kind: "golden" | "session", state: ArrayBuffer): Promise<void> {
+    const { snapshots, onError } = this.#deps;
+    const key = this.#key;
+    if (snapshots === undefined || key === null) return Promise.resolve();
+    this.#saving = this.#saving.then(async () => {
+      await snapshots.store.save(kind, key, state, this.#deps.state.events.seq());
+      if (kind === "golden") await snapshots.store.prune(key);
+    }).catch(onError);
+    return this.#saving;
+  }
+
+  /** Session snapshot of the running machine; concurrent requests share one save. */
+  async saveSession(): Promise<void> {
+    const driver = this.#driver;
+    if (this.#deps.snapshots?.mode !== "session" || this.#key === null || driver === null || this.#sessionInFlight) return this.#saving;
+    this.#sessionInFlight = true;
+    try {
+      const state = await driver.saveState();
+      await this.#save("session", state);
+    } catch (error) {
+      this.#deps.onError(error);
+    } finally {
+      this.#sessionInFlight = false;
+    }
+  }
+
+  /** Session saves: `idleMs` after the last process event, and when the page is hidden. */
+  #watchSession(snaps: MachineSnapshots): void {
+    const idleMs = snaps.idleMs ?? SESSION_IDLE_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = this.#deps.state.events.subscribe((event) => {
+      if (!event.type.startsWith("process.")) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void this.saveSession(), idleMs);
+    });
+    const doc = (globalThis as { document?: Document }).document;
+    const onVisibility = (): void => {
+      if (doc?.visibilityState === "hidden") void this.saveSession();
+    };
+    doc?.addEventListener("visibilitychange", onVisibility);
+    this.#stopSession = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      doc?.removeEventListener("visibilitychange", onVisibility);
+    };
+  }
+
   async #shutdown(): Promise<void> {
     const deps = this.#deps;
     deps.cron.close();
+    this.#stopSession?.();
+    this.#stopSession = null;
+    // Before processes are cancelled: a restore REAPs whatever this snapshot was running.
+    await this.saveSession();
+    await this.#saving;
     if (this.#halted && this.#driver !== null) {
       // Live processes can only answer TERM with a running CPU.
       await this.#driver.run().catch(deps.onError);
