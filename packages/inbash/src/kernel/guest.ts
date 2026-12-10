@@ -15,8 +15,11 @@
  * 1 MiB in ~0.85 s of guest time.
  *
  *   host -> guest (one line each)
- *     RUN <id> <b64 script> [<b64 stdin>]   write /tmp/inbash/p/<id>/cmd.sh, then
+ *     RUN <id> <b64 script> <b64 stdin|-> <app|agent>   write cmd.sh, then
  *                                            setsid sh cmd.sh <in >out 2>err &
+ *                                            agent (card SEC): as a pool user inbN via su,
+ *                                            RPCs via a per-run root relay (RPCA below);
+ *                                            every process of that uid is killed at exit
  *     SIG <id> <SIGNAL>                     kill -<SIGNAL> -<pgid> (BusyBox kill takes no `--`)
  *     PUT <id> <b64 path> <b64 chunk> <last:0|1>   write a file (chunked, <= 2 KiB raw)
  *     RES <n> <b64 json>                    reply to guest RPC n
@@ -87,6 +90,10 @@
  *        The host maps argv to a GuestRpc (`rpcFromArgv`). len <= MAX_RPC_BYTES: the CLI
  *        refuses larger requests (exit 2); a larger header gets a too-large reply and its
  *        payload is skipped without allocating.
+ *   RPCA (guest -> host, card SEC, an agent-trust run's CLI via its root relay): tag = a
+ *        relay sequence number (>= 1e9, never a pid); payload = "<run id>\0" then an RPCQ
+ *        payload. The run id is stamped by root: the call is attributed to it alone
+ *        (`GuestRpcCall.run`), never to the CLI's own INBASH_PROC field.
  *   RPCR (host -> guest, same tag): payload = "<exit>\n" then bytes for the CLI's stdout
  *        (exit 0) or stderr (exit 1: "inbash: <code>: <message>\n"; exit 2: usage).
  * A header that does not parse is dropped up to the next 'I' (resync). The port-1 parser
@@ -121,6 +128,11 @@ export interface SpawnRequest {
   readonly id: string;
   /** Rendered (quoted) by the Guest with `render()` right before RUN. */
   readonly command: Command;
+  /**
+   * "agent": run as an unprivileged pool user; its RPCs arrive as RPCA stamped with this
+   * id. "app" (default at this level): root, RPCs as RPCQ. The runtime always passes it.
+   */
+  readonly trust?: "agent" | "app";
 }
 
 export interface GuestExit {
@@ -155,6 +167,11 @@ export interface GuestRpcCall {
   readonly n: number;
   /** Process id from the CLI's INBASH_PROC env (set by the agent on RUN), else null. */
   readonly from: string | null;
+  /**
+   * Agent-trust run that made the call, stamped by the guest's root relay (RPCA); equals
+   * `from`. null or absent = the root queue (RPCQ / v1): an app-trust (root) process.
+   */
+  readonly run?: string | null;
   readonly rpc: GuestRpc;
 }
 
@@ -210,7 +227,7 @@ const utf8d = new TextDecoder();
 
 /** INB2 header bytes (protocol v2, port 1). */
 export const INB2_HEADER_BYTES = 32;
-const INB2_RPCQ = /^INB2 RPCQ ( *[0-9]{1,10}) ( *[0-9]{1,10})\n$/;
+const INB2_RPC = /^INB2 (RPCQ|RPCA) ( *[0-9]{1,10}) ( *[0-9]{1,10})\n$/;
 const USAGE = [
   "usage: inbash store get <ns> <key>",
   "usage: inbash store set <ns> <key> [value] [--ttl <seconds>]   value (else stdin): JSON if it parses, else a string",
@@ -370,7 +387,7 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     let result: GuestRpcResult;
     try {
       const { from, ...rpc } = JSON.parse(json()) as GuestRpc & { from?: string | null };
-      const call: GuestRpcCall = { n: Number(n), from: from ?? null, rpc: rpc as GuestRpc };
+      const call: GuestRpcCall = { n: Number(n), from: from ?? null, run: null, rpc: rpc as GuestRpc };
       result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
     } catch (e) {
       result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
@@ -540,9 +557,9 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
   // Port 1 (protocol v2): INB2 RPCQ frames. `q2.bytes` null = a too-large payload being skipped.
   const h2 = new Uint8Array(INB2_HEADER_BYTES);
   let h2n = 0;
-  let q2: { tag: string; bytes: Uint8Array | null; got: number; len: number } | null = null;
+  let q2: { tag: string; stamped: boolean; bytes: Uint8Array | null; got: number; len: number } | null = null;
   const sendRpcr = (tag: string, exit: number, text: string): Promise<void> => driver.bulkWrite(1, rpcrFrame(tag, exit, text));
-  const answerRpcq = async (tag: string, payload: Uint8Array): Promise<void> => {
+  const answerRpcq = async (tag: string, payload: Uint8Array, stamped: boolean): Promise<void> => {
     let p = 0;
     const field = (): string | null => {
       const z = payload.indexOf(0, p);
@@ -551,10 +568,14 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       p = z + 1;
       return f;
     };
-    const proc = field();
+    // RPCA: the root relay's run id first; the CLI's own INBASH_PROC field is ignored.
+    const run = stamped ? field() : null;
+    const procField = field();
+    const proc = stamped ? run : procField;
     const argc = field();
     const argv: string[] = [];
-    let ok = proc !== null && argc !== null && /^[0-9]{1,4}$/.test(argc);
+    let ok =
+      proc !== null && argc !== null && /^[0-9]{1,4}$/.test(argc) && (!stamped || (run !== null && /^[a-z0-9]{1,32}$/.test(run)));
     for (let k = 0; ok && k < Number(argc); k++) {
       const f = field();
       if (f === null) ok = false;
@@ -564,7 +585,9 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     if (mapped === null) return sendRpcr(tag, 2, USAGE);
     let result: GuestRpcResult;
     try {
-      const call: GuestRpcCall = { n: Number(tag), from: proc === "" ? null : proc, rpc: mapped.rpc };
+      const call: GuestRpcCall = stamped
+        ? { n: Number(tag), from: run, run, rpc: mapped.rpc }
+        : { n: Number(tag), from: proc === "" ? null : proc, run: null, rpc: mapped.rpc };
       result = rpcHandler ? await rpcHandler(call) : { ok: false, code: "no-handler", message: "no RPC handler registered" };
     } catch (e) {
       result = { ok: false, code: "host-error", message: e instanceof Error ? e.message : String(e) };
@@ -572,8 +595,8 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     const { exit, text } = formatReply(result, mapped.format);
     return sendRpcr(tag, exit, text);
   };
-  const endRpcq = (q: { tag: string; bytes: Uint8Array | null }): void => {
-    if (q.bytes !== null) answerRpcq(q.tag, q.bytes).catch(() => {});
+  const endRpcq = (q: { tag: string; stamped: boolean; bytes: Uint8Array | null }): void => {
+    if (q.bytes !== null) answerRpcq(q.tag, q.bytes, q.stamped).catch(() => {});
   };
   driver.onBulk((bytes) => {
     let i = 0;
@@ -595,7 +618,7 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       h2n += n;
       i += n;
       if (h2n < INB2_HEADER_BYTES) continue;
-      const m = INB2_RPCQ.exec(String.fromCharCode(...h2));
+      const m = INB2_RPC.exec(String.fromCharCode(...h2));
       if (m === null) {
         // Not a header: drop up to the next possible header start and keep scanning.
         noise++;
@@ -609,14 +632,15 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       }
       h2n = 0;
       frames++;
-      const tag = m[1]!.trim();
-      const len = Number(m[2]!.trim());
+      const stamped = m[1] === "RPCA";
+      const tag = m[2]!.trim();
+      const len = Number(m[3]!.trim());
       if (len > MAX_RPC_BYTES) {
         // Refuse before allocating; skip the payload.
         sendRpcr(tag, 1, `inbash: too-large: request of ${len} bytes exceeds ${MAX_RPC_BYTES}\n`).catch(() => {});
-        q2 = { tag, bytes: null, got: 0, len };
+        q2 = { tag, stamped, bytes: null, got: 0, len };
       } else {
-        q2 = { tag, bytes: new Uint8Array(len), got: 0, len };
+        q2 = { tag, stamped, bytes: new Uint8Array(len), got: 0, len };
         if (len === 0) {
           const q = q2;
           q2 = null;
@@ -654,8 +678,9 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
     });
 
   const spawn = (request: SpawnRequest): SpawnHandle => {
-    const { id, command } = request;
+    const { id, command, trust = "app" } = request;
     if (!/^[a-z0-9]{1,32}$/.test(id)) throw new Error(`spawn: bad id ${JSON.stringify(id)}`);
+    if (trust !== "app" && trust !== "agent") throw new Error(`spawn: bad trust ${JSON.stringify(trust)}`);
     if (procs.has(id)) throw new Error(`spawn: id ${id} already running`);
     const source = render(command);
     let resolvePid: (pid: number) => void = () => {};
@@ -688,8 +713,8 @@ export function agentGuest(driver: KernelDriver, options?: AgentGuestOptions): G
       backlog: [],
     };
     procs.set(id, proc);
-    const stdin = command.stdin !== undefined && command.stdin !== "" ? ` ${strToB64(command.stdin)}` : "";
-    send(`RUN ${id} ${strToB64(source)}${stdin}`);
+    const stdin = command.stdin !== undefined && command.stdin !== "" ? strToB64(command.stdin) : "-";
+    send(`RUN ${id} ${strToB64(source)} ${stdin} ${trust}`);
     return {
       id,
       pid,

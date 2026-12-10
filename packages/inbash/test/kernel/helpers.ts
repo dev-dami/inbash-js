@@ -61,9 +61,9 @@ export interface RunResult extends GuestExit {
 }
 
 let seq = 0;
-export async function run(guest: Guest, source: string, stdin?: string): Promise<RunResult> {
+export async function run(guest: Guest, source: string, stdin?: string, trust?: "agent" | "app"): Promise<RunResult> {
   const t0 = performance.now();
-  const h = guest.spawn({ id: `t${++seq}`, command: script(source, stdin) });
+  const h = guest.spawn({ id: `t${++seq}`, command: script(source, stdin), ...(trust ? { trust } : {}) });
   const out: Uint8Array[] = [];
   const err: Uint8Array[] = [];
   let next = { stdout: 0, stderr: 0 };

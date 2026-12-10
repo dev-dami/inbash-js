@@ -26,12 +26,27 @@ Q=$D/rpcq.fifo
 MAX=8388608
 
 die() { echo "inbash: $*" >&2; exit 2; }
-[ -p "$D/out.fifo" ] && [ -p "$Q" ] || die "agent not running"
-q=$R/$$.q
-w=$R/$$.w
-res=$R/$$.res
-nf=$R/$$.n
-trap 'rm -f "$q" "$res" "$nf" "$q.dd"' EXIT
+# Agent trust (card SEC): the run's channel INBASH_CHAN=/tmp/inbash/c/<id>. The
+# payload goes to $c/t/<pid>.q, held open on fd 7 (the run's root relay copies it
+# from /proc/<pid>/fd/7), "<pid> <size>" to $c/q; replies are root-owned
+# $c/<pid>.n/.res (read-only here: never truncated or removed by the CLI).
+c=${INBASH_CHAN:-}
+if [ -n "$c" ]; then
+  [ -p "$c/q" ] || die "agent not running"
+  Q=$c/q
+  q=$c/t/$$.q
+  res=$c/$$.res
+  nf=$c/$$.n
+  sleep=$c/w
+  trap 'rm -f "$q" "$q.dd"' EXIT
+else
+  [ -p "$D/out.fifo" ] && [ -p "$Q" ] || die "agent not running"
+  q=$R/$$.q
+  res=$R/$$.res
+  nf=$R/$$.n
+  sleep=$D/sleep.fifo
+  trap 'rm -f "$q" "$res" "$nf" "$q.dd"' EXIT
+fi
 
 # NUL-terminated fields to stdout; n counts their bytes (a function call with a
 # redirect runs in this shell, so n survives).
@@ -66,7 +81,8 @@ fi
 # the read costs at most one 1 s round.
 woke=
 trap 'woke=1' USR1
-exec 9<>"$D/sleep.fifo" || die "agent not running"
+exec 9<>"$sleep" || die "agent not running"
+if [ -n "$c" ]; then exec 7<"$q" || die "cannot read $q"; fi
 # One short line: an atomic FIFO write; 1<> never blocks on a missing reader.
 echo "$$ $n" 1<>"$Q" || die "cannot write $Q"
 t=0
@@ -85,6 +101,6 @@ case $st in
   *) die "bad reply" ;;
 esac
 trap - EXIT
-[ "$left" -gt 0 ] && : > "$res"
+[ -z "$c" ] && [ "$left" -gt 0 ] && : > "$res"
 [ -e "$q.dd" ] && : > "$q.dd"
 exit "$st"
