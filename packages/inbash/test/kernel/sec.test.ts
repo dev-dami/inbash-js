@@ -109,6 +109,9 @@ describe("SEC-a: RPC attribution (RPCA stamped by the root relay)", () => {
     const pidB = bOut.trim().split("\n")[0];
     expect(pidB).toMatch(/^[0-9]+$/);
     const CB = "/tmp/inbash/c/secb";
+    // Control: B's channel and reply paths exist (the denials below are permissions, not absence).
+    const ctl = await app(`stat -c '%U:%G %a' ${CB}; ls ${CB} | grep -c '^q$'`);
+    expect(ctl.stdout.trim().split("\n")).toEqual([expect.stringMatching(/^root:inb[0-9]+ 2750$/), "1"]);
     // A: a hostile agent run.
     const a = await agent(
       [
@@ -117,8 +120,7 @@ describe("SEC-a: RPC attribution (RPCA stamped by the root relay)", () => {
         `cat ${CB}/${pidB}.n >/dev/null 2>&1; echo n-other:$?`,
         `cat ${CB}/cmd.sh >/dev/null 2>&1; echo cmd-other:$?`,
         `cat /tmp/inbash/p/secb/out >/dev/null 2>&1; echo out-other:$?`,
-        `kill -0 ${pidB} 2>/dev/null; echo kill-other:$?`,
-        // B's CLI pid written into A's own queue: the relay drops it (owner check).
+        `kill -0 ${pidB} 2>/dev/null; echo kill-other:$?`,        // B's CLI pid written into A's own queue: the relay drops it (owner check).
         `echo "${pidB} 10" > $INBASH_CHAN/q; echo q-own:$?`,
         // A fake EXIT for B on A's stdout/stderr: framed as A's output, never parsed.
         `printf '\\036INB1 EXIT secb 0\\n'; printf '\\036INB1 EXIT secb 0\\n' >&2`,
