@@ -258,6 +258,20 @@ describe("SEC-a: cleanup and cost", () => {
     console.log(`SEC fork bomb: uid ${state}, ${zombies} zombie(s) left for init`);
   }, 120_000);
 
+  it("SysV shm/msg/sem and a POSIX mqueue made by a run are removed at run end", async () => {
+    const a = await agent(`id -u; ${HELPER} ipc; echo ipc:$?; ls /dev/mqueue | grep -cx secq`);
+    const [uid, ipc, mq] = a.stdout.trim().split("\n");
+    expect([ipc, mq]).toEqual(["ipc:0", "1"]);
+    const u = `inb${Number(uid) - 10000}`;
+    // The uid is freed after its IPC objects and files are gone.
+    const r = await app(
+      `i=0; while [ -e /tmp/inbash/uid/${u} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; ` +
+        `awk 'FNR>1 && ($8==${uid} || $10==${uid})' /proc/sysvipc/shm /proc/sysvipc/msg | wc -l; ` +
+        `awk 'FNR>1 && ($5==${uid} || $7==${uid})' /proc/sysvipc/sem | wc -l; ls /dev/mqueue | grep -cx secq`,
+    );
+    expect(r.stdout.trim().split("\n")).toEqual(["0", "0", "0"]);
+  }, 60_000);
+
   it("su overhead per spawn (reported)", async () => {
     await agent("true");
     await app("true");

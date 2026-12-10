@@ -154,9 +154,11 @@ watch() {
       echo "q $id" > "$U/$u"; echo "quarantine $u: processes survived run $id" >&2
       sleep 60; rm -rf "$d"; exit 0
     fi
-    # Files the run left in the shared temp dirs go before $u is reused (after EXIT:
-    # off the latency path). Its private TMPDIR is $C/<id>/tmp.
-    find /tmp /var/tmp /dev/shm -xdev -user "$((10000 + ${u#inb}))" -delete 2>/dev/null
+    # IPC objects and files the run left in the shared temp dirs (POSIX queues in
+    # /dev/mqueue) go before $u is reused (after EXIT: off the latency path). Its
+    # private TMPDIR is $C/<id>/tmp.
+    ipcclean "$((10000 + ${u#inb}))"
+    find /tmp /var/tmp /dev/shm /dev/mqueue -xdev -user "$((10000 + ${u#inb}))" -delete 2>/dev/null
     rm -rf "$C/$id" "$S/$id".* "$U/$u"
   fi
   sleep 60; rm -rf "$d"
@@ -198,6 +200,16 @@ sweep() {
     k=$((k + 1)); sleep 0.05
   done
   return 1
+}
+
+# Remove the SysV IPC objects owned or created by uid $1: a fork-free scan of
+# /proc/sysvipc (uid/cuid columns: shm and msg 8/10, sem 5/7); ipcrm only if any.
+ipcclean() {
+  iu=$1; set --
+  { read -r _; while read -r _ i _ _ _ _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -m "$i"; done; } 2>/dev/null < /proc/sysvipc/shm
+  { read -r _; while read -r _ i _ _ _ _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -q "$i"; done; } 2>/dev/null < /proc/sysvipc/msg
+  { read -r _; while read -r _ i _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -s "$i"; done; } 2>/dev/null < /proc/sysvipc/sem
+  [ $# -eq 0 ] || ipcrm "$@" 2>/dev/null
 }
 
 # Real uid of pid $1 into $ou (empty if gone).
@@ -429,7 +441,8 @@ do_reap() {
     [ -e "$x" ] || break
     if ukill "${x##*/}"; then set -- "$@" -o -user "$((10000 + ${x##*/inb}))"; else qs="$qs ${x##*/}"; fi
   done
-  if [ $# -gt 0 ]; then shift; find /tmp /var/tmp /dev/shm -xdev \( "$@" \) -delete 2>/dev/null; fi
+  for x in "$@"; do case $x in -*) ;; *) ipcclean "$x";; esac; done
+  if [ $# -gt 0 ]; then shift; find /tmp /var/tmp /dev/shm /dev/mqueue -xdev \( "$@" \) -delete 2>/dev/null; fi
   rm -rf "$P"/* "$R"/* "$D"/put/* "$C"/* "$S"/* "$T"/* "$U"/*
   for x in $qs; do echo "q reap" > "$U/$x"; echo "quarantine $x: processes survived reap" >&2; done
   emit ACK reap
