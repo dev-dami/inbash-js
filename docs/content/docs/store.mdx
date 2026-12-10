@@ -118,7 +118,7 @@ inbash store list flights [prefix]
 inbash store delete flights LOS-LHR
 ```
 
-Each call becomes a guest RPC, then an Op with origin `guest:<processId>`. Guest writes go through the same freeze, CAS and event rules as your own calls. Requests and replies are capped at 8 MiB of JSON each, and the RPC is slow: a 300 KB `set` takes about 7.9 s, most of it in `jq` [observed]. See [exec](/docs/exec#the-guest-inbash-cli) and [browser limits](/docs/browser-limits).
+Each call becomes a guest RPC, then an Op with origin `guest:<processId>`. Guest writes go through the same freeze, CAS and event rules as your own calls. Requests and replies are capped at 8 MiB of JSON each, and the bridge is fast enough for real values: a 1 MiB `get` takes about 0.46 s and a 300 KB `set` about 0.32 s [observed, dev host, idle-ish]. `pnpm perf:bridge` reproduces it. See [exec](/docs/exec#the-guest-inbash-cli) and [browser limits](/docs/browser-limits).
 
 ## How much space
 

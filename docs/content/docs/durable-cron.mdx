@@ -97,6 +97,52 @@ runtime.events.subscribe((e) => console.warn("lease lost", e.data), {
 
 The fix that always works is the one from [cron](/docs/cron#fires-are-idempotent): make the command safe to run twice.
 
+## Reporting runs to a server
+
+A server that wants a log of what ran, and when, can have the tab send it. `runtime.cron.report` is opt-in. It sends only confirmed runs, and it goes through the runtime's [net gateway](/docs/net), so the policy, credentials and redirect rules apply. The url's host must be in `allow`.
+
+```ts
+runtime.cron.report({
+  url: "https://app.example.com/api/runs",
+  headers: { authorization: `Bearer ${sessionToken}` },
+});
+
+runtime.cron.report(null); // off again
+```
+
+Each settle writes a row to an `outbox` table in the same transaction as the run's own row. A run is either settled and queued, or neither. The tab POSTs `{ "runs": [...] }` and the server answers `{ "acked": [key, ...] }`. **A row is deleted only when the server acks its key.** A lost ack resends the same keys. Keys are `job|scheduled_for|attempt`, so the server can drop the duplicates.
+
+The sender is built so that many tabs cannot hurt the server, and a server in trouble does not get more load:
+
+- **One flush in flight** per tab, and only the leader tab flushes.
+- **A token bucket**: at most one send per `minIntervalMs`, 5 s by default.
+- **Jitter on open.** The first send after open or after the browser comes `online` waits a random 0 to `jitterMs`, 30 s by default, so clients that reconnect together spread out.
+- **Full-jitter backoff** per failed send, from 5 s up to 15 min.
+- **Retry-After** on 429 and 503, as a header or `retryAfter` in the body. It is saved on the rows, so a reload cannot skip it.
+- **401 and 403 pause reporting** until you call `report` again with new options.
+- **413 halves the batch** and retries with the smaller one.
+
+The queue is bounded. Above `maxQueue` (1000) succeeded runs fold into one summary row per job, with a count and the first and last fire. Failures are kept. Above twice `maxQueue` the oldest rows are dropped, and the tab emits `job.report-dropped`. The other events are `job.reported` and `job.report-failed`.
+
+The reference receiver is `createRunsHandler` from `inbash/server`, a Web-standard `Request` to `Response` handler for Next route handlers, Hono, Deno, Bun and workers:
+
+```ts
+import { createRunsHandler, createMemoryRunsStore } from "inbash/server";
+
+export const POST = createRunsHandler({
+  authenticate: (req) => userFromSession(req), // null gives 401
+  store: createMemoryRunsStore(),              // swap for your database
+});
+```
+
+It authenticates first, applies a per-user rate limit (429 with `Retry-After`), caps the body as a stream and the row count (both 413), and validates rows. Malformed rows come back as `rejected`, so a client never resends them forever. The store dedupes on (user, key). Client fields are kept as sent, and the server adds its own `received_at`.
+
+The limits, stated plainly:
+
+- **The client clock is not trusted.** Times in a report are what the tab claims. Use `received_at` for anything that matters.
+- **A spoofed report is bounded, not prevented.** Someone with a valid session can send false runs for their own account. Authentication and the rate cap limit how many.
+- **Runs missed while every tab was closed are not reported.** Nothing ran, so there is nothing to send. The server can see the gap, but only a server-side schedule fills it. Use the `cron.export()` fallback below.
+
 ## The honest limits
 
 Durable means the schedule's *state* survives. It does not mean the schedule *runs*.
