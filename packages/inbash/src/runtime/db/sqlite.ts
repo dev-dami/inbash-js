@@ -393,14 +393,15 @@ export class SqliteDb implements DbApi {
     const cols = RUN_COLS.split(", ").map((c) => `r.${c}`).join(", ");
     return this.#all(
       `SELECT ${cols} FROM runs r JOIN jobs j ON j.id = r.job_id
-       WHERE r.status IN ('failed', 'interrupted') AND r.attempt < j.max_retries AND j.status = 'active'
+       WHERE r.status IN ('failed', 'interrupted') AND j.status = 'active'
          AND (
-           r.retry_at <= ?1
-           OR (r.retry_at IS NULL AND r.status = 'interrupted' AND coalesce(r.ended_at, r.started_at) >= ?1 - 86400000)
+           (r.attempt < j.max_retries AND coalesce(r.ended_at, r.started_at) >= ?2 - 86400000)
+           OR (r.status = 'interrupted' AND r.process_id IS NULL AND r.attempt < j.max_retries + 3 AND r.scheduled_for >= ?2 - 86400000)
          )
+         AND (r.retry_at <= ?1 OR (r.retry_at IS NULL AND r.status = 'interrupted'))
          AND NOT EXISTS (SELECT 1 FROM runs l WHERE l.job_id = r.job_id AND l.scheduled_for = r.scheduled_for AND l.attempt > r.attempt)
        ORDER BY coalesce(r.retry_at, r.ended_at, 0), r.job_id, r.scheduled_for, r.attempt`,
-      [now],
+      [now, this.#now()],
     ).map(toRun);
   }
 

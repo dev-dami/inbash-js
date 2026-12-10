@@ -65,8 +65,8 @@ const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
 class BlockedError extends NetError {
   readonly rule: string;
   readonly url: string;
-  constructor(url: string, rule: string) {
-    super("blocked", `${url} blocked by ${rule}`);
+  constructor(url: string, rule: string, message = `${url} blocked by ${rule}`) {
+    super("blocked", message);
     this.rule = rule;
     this.url = url;
   }
@@ -277,8 +277,7 @@ export function createNet(options: NetOptions): Net {
       this.#lastReport = t;
       this.#reported = this.#bytes;
       this.#detail = { ...this.#detail, bytes: this.#bytes };
-      const httpStatus = this.#detail.httpStatus ?? 0;
-      this.#each((req, cache) => req.patch({ bytes: this.#bytes }, [{ type: "request.response", data: { httpStatus, cache, bytes: this.#bytes } }]));
+      this.#each((req) => req.patch({ bytes: this.#bytes }, [{ type: "request.progress", data: { bytes: this.#bytes, phase: "body" } }]));
     }
 
     async run(): Promise<void> {
@@ -310,7 +309,7 @@ export function createNet(options: NetOptions): Net {
         const reader = res.body?.getReader();
         if (reader) {
           this.#detail = { ...this.#detail, phase: "body" };
-          this.#each((req) => req.patch({ phase: "body" }, [{ type: "request.response", data: { httpStatus: res.status, cache: this.waiters.get(req)!, bytes: 0 } }]));
+          this.#each((req) => req.patch({ phase: "body" }, [{ type: "request.progress", data: { bytes: 0, phase: "body" } }]));
           try {
             for (;;) {
               await this.#gate();
@@ -395,6 +394,9 @@ export function createNet(options: NetOptions): Net {
         }
         if (!verdict.ok) throw new BlockedError(url, `redirect ${url} -> ${location}: ${verdict.rule}`);
         const next = verdict.url;
+        if (new URL(url).protocol === "https:" && next.protocol === "http:") {
+          throw new BlockedError(url, "downgrade", `redirect ${url} -> ${next.href} blocked by downgrade: an https request may not be redirected to http`);
+        }
         if (this.origin === "guest") headers = stripHeaders(headers, guestStrip());
         if (next.origin !== new URL(url).origin) headers = stripHeaders(headers, DEFAULT_STRIP);
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {

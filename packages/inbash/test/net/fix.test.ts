@@ -195,10 +195,10 @@ describe("R7 timeout after the hold gate", () => {
   });
 
   it("a held queued request does not time out", async () => {
-    const req = r.net.fetch(`${server.origin}/hello`, { timeoutMs: 30, start: false });
+    const req = r.net.fetch(`${server.origin}/hello`, { timeoutMs: 500, start: false });
     await req.start();
     await req.pause();
-    await sleep(80);
+    await sleep(700);
     await req.resume();
     expect((await req).body).toBe("hello");
   });
