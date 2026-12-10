@@ -124,7 +124,8 @@ The entry is kept for `ttl + staleWhileRevalidate` seconds in all. A response ov
 | `cancel` | `abort` | `AbortController.abort()`; the awaited request rejects `aborted` |
 
 ```ts
-const req = runtime.net.fetch("https://api.example.com/big.json", { start: false });   // idle
+// idle
+const req = runtime.net.fetch("https://api.example.com/big.json", { start: false });
 await req.start();
 await req.pause("user scrolled away");
 await req.resume();

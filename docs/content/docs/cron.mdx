@@ -54,8 +54,10 @@ Two pure helpers let you preview a schedule without a runtime:
 ```ts
 import { nextFires, catchUpCount } from "inbash";
 
-nextFires("0 7 * * 1-5", Date.now(), 3, "Africa/Lagos");   // the next three fire times, ms epoch
-catchUpCount({ max: 3 }, 12);                               // 3: of 12 missed fires, the last 3 run
+// the next three fire times, ms epoch
+nextFires("0 7 * * 1-5", Date.now(), 3, "Africa/Lagos");
+// 3: of 12 missed fires, the last 3 run
+catchUpCount({ max: 3 }, 12);
 ```
 
 ## Catch-up
@@ -84,12 +86,15 @@ Catch-up is only for fires missed while closed. Fires missed while the job was p
 ```ts
 const job = runtime.cron.get("flight-search")!;
 
-await job.pause("maintenance");   // the search running now finishes; nothing new starts
+// the search running now finishes; nothing new starts
+await job.pause("maintenance");
 await job.resume();               // fires due in between were skipped, not queued
-await job.run();                  // fire now, outside the schedule (reason "manual")
+// fire now, outside the schedule (reason "manual")
+await job.run();
 await job.history(20);            // the last 20 runs as RunRow
 
-await job.cancel("retired");      // row and runs stay; register("flight-search") revives it
+// row and runs stay; register("flight-search") revives it
+await job.cancel("retired");
 await runtime.cron.remove("flight-search");   // deletes the row and its runs
 ```
 
@@ -98,18 +103,7 @@ Pause also drops the job's pending durable retries. Pause is disarm, not freeze.
 A paused job does not remember its fires. Each fire that comes due while paused (or while `idle`) emits `job.skipped`, adds to the job's `skipped` column, and is gone. `rearm` computes the next fire after now.
 
 <div className="ib-inline-only">
-  <Ledger
-    title="ledger · disarm, skip, rearm"
-    replay={false}
-    lines={[
-      { seq: 80, source: "job:flight-search", type: "controller.transition", data: "pause  running→paused", to: "paused" },
-      { seq: 81, source: "process:12", type: "controller.transition", data: "exit   running→succeeded", to: "succeeded" },
-      { seq: 82, source: "job:flight-search", type: "job.skipped", data: "scheduledFor=09:05" },
-      { seq: 83, source: "job:flight-search", type: "job.skipped", data: "scheduledFor=09:10" },
-      { seq: 84, source: "job:flight-search", type: "controller.transition", data: "resume paused→running", to: "running" },
-      { seq: 85, source: "job:flight-search", type: "job.fired", data: "run=process:13 reason=schedule" },
-    ]}
-  />
+  <PageLedger page="cron" />
 </div>
 
 The job is disarmed while `process:12` is still running. The process finishes on its own. The 09:05 and 09:10 fires are skipped, and after `rearm` the next fire is a normal scheduled one.
@@ -137,7 +131,9 @@ A retry is a `job.fired` with `reason: "retry"` and the next `attempt`. Each att
 ## Exporting jobs
 
 ```ts
-const specs = await runtime.cron.export();   // readonly JobSpec[]: id, schedule, tz, command, catchUp, maxRetries, backoffMs, timeoutMs
+// readonly JobSpec[]: id, schedule, tz, command, catchUp,
+// maxRetries, backoffMs, timeoutMs
+const specs = await runtime.cron.export();
 ```
 
 `export()` returns every job definition as plain data, with the command as a `Command` value. It exists for one reason: a browser tab cannot guarantee a schedule. If a job must run whether or not anyone has the page open, hand these specs to a server and let it run them. [Durable cron](/docs/durable-cron#the-honest-limits) explains why and how.

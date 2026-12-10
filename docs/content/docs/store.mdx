@@ -17,9 +17,11 @@ kv(ns, key, value JSON, expires_at, rev, updated_at, PK(ns, key))
 
 ```ts
 const flights = runtime.store("flights");
-flights === runtime.store("flights");   // true: one handle per namespace while it is open
+// true: one handle per namespace while it is open
+flights === runtime.store("flights");
 
-runtime.store.list();                   // a Snapshot<"store"> for every open namespace
+// a Snapshot<"store"> for every open namespace
+runtime.store.list();
 ```
 
 Opening is the controller's `start`. The handle comes back already running. The [net](/docs/net) cache uses the namespace `__net`.
@@ -29,13 +31,18 @@ Opening is the controller's `start`. The handle comes back already running. The 
 ```ts
 const flights = runtime.store("flights");
 
-const e = await flights.set("LOS-LHR", results, { ttl: 300 });   // ttl in seconds; resolves with the Entry
-await flights.get("LOS-LHR");                                    // the value, or undefined
-await flights.entry("LOS-LHR");                                  // { key, value, rev, updatedAt, expiresAt }
+// ttl in seconds; resolves with the Entry
+const e = await flights.set("LOS-LHR", results, { ttl: 300 });
+// the value, or undefined
+await flights.get("LOS-LHR");
+// { key, value, rev, updatedAt, expiresAt }
+await flights.entry("LOS-LHR");
 
 await flights.list({ prefix: "LOS-", limit: 50 });               // Entry[]
-await flights.delete("LOS-LHR");                                 // true if a row was removed
-await flights.clear();                                           // number of rows removed
+// true if a row was removed
+await flights.delete("LOS-LHR");
+// number of rows removed
+await flights.clear();
 ```
 
 | field of `Entry` | meaning |
@@ -104,7 +111,8 @@ Together they fit `useSyncExternalStore`: `watch` to subscribe, `peek` for the s
 Guest processes reach the same rows with the in-guest CLI:
 
 ```sh
-inbash store get flights LOS-LHR                    # prints the JSON value; exit 1 if missing
+# prints the JSON value; exit 1 if missing
+inbash store get flights LOS-LHR
 inbash store set flights LOS-LHR --ttl 300 < results.json
 inbash store list flights [prefix]
 inbash store delete flights LOS-LHR

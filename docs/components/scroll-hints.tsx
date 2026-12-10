@@ -1,9 +1,15 @@
 "use client";
 
+import { usePathname } from "next/navigation";
 import { useEffect } from "react";
 
-/** Marks the parent of every horizontally scrolling code block with data-scroll so CSS can show a `scroll →` label. */
+/**
+ * Marks the parent of every code block whose content is wider than its box
+ * with data-scroll, so CSS shows a `scroll →` cue only where scrolling is real.
+ * Re-checks after fonts load, on resize and on every route change.
+ */
 export function ScrollHints() {
+  const pathname = usePathname();
   useEffect(() => {
     const check = () => {
       for (const pre of document.querySelectorAll("pre")) {
@@ -14,17 +20,18 @@ export function ScrollHints() {
         }
         const host = scroller.parentElement;
         if (!host) continue;
-        if (scroller.scrollWidth > scroller.clientWidth + 1) host.setAttribute("data-scroll", "");
+        if (scroller.scrollWidth > scroller.clientWidth + 2) host.setAttribute("data-scroll", "");
         else host.removeAttribute("data-scroll");
       }
     };
     check();
+    void document.fonts?.ready.then(check);
     window.addEventListener("resize", check);
     const t = setTimeout(check, 500);
     return () => {
       window.removeEventListener("resize", check);
       clearTimeout(t);
     };
-  }, []);
+  }, [pathname]);
   return null;
 }

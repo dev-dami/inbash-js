@@ -17,17 +17,23 @@ Close the tab and the machine stops. Every guest process, cron timer and in-flig
 
 Store data lives in OPFS, in the page's origin. The browser decides how much the origin may keep and when to drop it.
 
+<div className="ib-stack ib-plain">
+
 | browser | quota per origin | eviction |
 |---|---|---|
 | Chrome | up to 60% of disk | whole-origin, least recently used |
 | Firefox | best-effort: the smaller of 10% of disk and 10 GiB; persistent: 50% of disk | whole-origin, least recently used |
-| Safari | | deletes script-writable storage after 7 days of Safari use without interaction with the site |
+| Safari | not published | deletes script-writable storage after 7 days of Safari use without interaction with the site |
+
+</div>
 
 Eviction removes an origin's data whole, "all of its data, not parts of it". You never lose one namespace and keep another. Safari's 7-day rule does not name OPFS; treat OPFS as at risk.
 
 ```ts
-const { persisted, usage, quota } = await runtime.persist();   // ask the browser to keep this origin's data
-const now = await runtime.store.estimate();                    // { usage, quota, persisted }
+// ask the browser to keep this origin's data
+const { persisted, usage, quota } = await runtime.persist();
+// { usage, quota, persisted }
+const now = await runtime.store.estimate();
 ```
 
 `runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. In Node there is no browser quota: `estimate()` sums open store handle bytes, reports `quota` as `Number.MAX_SAFE_INTEGER` and `persisted` as `false`, and `persist()` returns zeros. Anything you cannot afford to lose should also live on a server.
@@ -56,6 +62,8 @@ Snapshot restore is landing in this sprint; restore times are published when mea
 
 Each number carries its label: where and how it was measured.
 
+<div className="ib-stack">
+
 | what | number | label |
 |---|---|---|
 | image size | 17 MB | [observed, images/alpine/dist] |
@@ -65,5 +73,7 @@ Each number carries its label: where and how it was measured.
 | 1 MiB of stdout | 3-5 s | [observed, kernel test] |
 | raw snapshot size | ~73 MB | [observed, B2b test] |
 | guest RPC: 300 KB `store set` | ~7.9 s, jq-bound | [observed, K-RPC test] |
+
+</div>
 
 Your numbers will differ with the machine, the browser and the guest RAM. Measure on the devices your users have.

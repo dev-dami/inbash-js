@@ -39,7 +39,8 @@ Guest RAM must exceed 64 MiB plus the initrd. With the default image that is abo
 import { Inbash, v86Driver } from "inbash";
 
 const runtime = await Inbash.boot({
-  storage: "persistent",                         // SQLite on OPFS; the browser default
+  // SQLite on OPFS; the browser default
+  storage: "persistent",
   memory: 128 * 1024 * 1024,
   image: { url: "/image/manifest.json" },        // same-origin or CORS-enabled
   kernel: v86Driver({ wasmUrl: "/v86.wasm" }),   // copy of v86/build/v86.wasm
@@ -59,9 +60,13 @@ While it boots, the machine controller reports where it is. `detail.phase` moves
 ```ts
 import { create, v86Driver } from "inbash";
 
-const runtime = create({ image: { url: "/image/manifest.json" }, kernel: v86Driver({ wasmUrl: "/v86.wasm" }) });
+const runtime = create({
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+});
 const stop = runtime.machine.observe((snap) => {
-  console.log(snap.detail.phase, snap.detail.image.bytesFetched, snap.detail.image.bytesTotal);
+  const { phase, image } = snap.detail;
+  console.log(phase, image.bytesFetched, image.bytesTotal);
 });
 await runtime.machine.start();
 stop();
@@ -74,10 +79,12 @@ stop();
 ```ts
 import { sh } from "inbash";
 
-const { stdout } = await runtime.exec("uname -a");      // a string becomes Script data
+// a string becomes Script data
+const { stdout } = await runtime.exec("uname -a");
 
 const file = "/tmp/user's notes.txt";
-await runtime.exec(sh`echo hello > ${file}`);           // the value is quoted, never parsed
+// the value is quoted, never parsed
+await runtime.exec(sh`echo hello > ${file}`);
 ```
 
 `runtime.exec` returns a `Process`. Awaiting it gives an `ExecResult` on exit 0 and rejects with `ExecError` otherwise. The process is also a controller: `pause()` sends `SIGSTOP` to its process group. See [exec](/docs/exec).
@@ -86,7 +93,8 @@ await runtime.exec(sh`echo hello > ${file}`);           // the value is quoted, 
 
 ```ts
 const flights = runtime.store("flights");
-await flights.set("LOS-LHR", { fares: [412, 455] }, { ttl: 300 });   // ttl in seconds
+// ttl in seconds
+await flights.set("LOS-LHR", { fares: [412, 455] }, { ttl: 300 });
 const value = await flights.get("LOS-LHR");
 ```
 
@@ -99,7 +107,8 @@ await runtime.cron.register({
   id: "flight-search",
   schedule: "*/5 * * * *",          // 5-field cron, UTC unless tz
   command: "jq -c . /tmp/q.json",
-  catchUp: true,                     // one coalesced run for fires missed while closed
+  // one coalesced run for fires missed while closed
+  catchUp: true,
 });
 ```
 
@@ -110,7 +119,9 @@ There is no crond in the guest. The tab's scheduler is the only clock, and the j
 ```ts
 runtime.net.setPolicy({ allow: ["self", "api.example.com"] });
 
-const res = await runtime.net.fetch("https://api.example.com/fares", { cache: { ttl: 60 } });
+const res = await runtime.net.fetch("https://api.example.com/fares", {
+  cache: { ttl: 60 },
+});
 const fares = res.json<{ fares: number[] }>();
 ```
 
@@ -121,12 +132,21 @@ Every request, from your code or from the guest, goes through one host-side gate
 `@inbash/react` holds the runtime outside React, one per scope, so StrictMode double mounts and quick remounts reuse the same machine.
 
 ```tsx
-import { InbashProvider, useBoot, useController, ControllerVerbs, useRuntime } from "@inbash/react";
+import {
+  ControllerVerbs,
+  InbashProvider,
+  useBoot,
+  useController,
+  useRuntime,
+} from "@inbash/react";
 import { v86Driver } from "inbash";
 import type { BootOptions, Process } from "inbash";
 import { useState } from "react";
 
-const options: BootOptions = { image: { url: "/image/manifest.json" }, kernel: v86Driver({ wasmUrl: "/v86.wasm" }) };
+const options: BootOptions = {
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+};
 
 export function App() {
   return (
@@ -159,13 +179,17 @@ function Runner() {
 import { useBoot } from "@inbash/react";
 import { v86Driver } from "inbash";
 
-const opts = { image: { url: "/image/manifest.json" }, kernel: v86Driver({ wasmUrl: "/v86.wasm" }) };
+const opts = {
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+};
 
 export function BootBar() {
   const { runtime, machine, error } = useBoot(opts);
   if (error) return <p>boot failed: {String(error)}</p>;
   const img = machine?.detail.image;
-  return <p>{runtime ? machine?.detail.phase : "starting"} {img?.bytesFetched}/{img?.bytesTotal ?? "?"}</p>;
+  const phase = runtime ? machine?.detail.phase : "starting";
+  return <p>{phase} {img?.bytesFetched}/{img?.bytesTotal ?? "?"}</p>;
 }
 ```
 

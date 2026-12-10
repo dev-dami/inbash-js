@@ -701,10 +701,18 @@ pre {
 }
 .prose :where(code):not(pre code) {
   white-space: nowrap;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   font-size: 0.84em;
   background: var(--ib-paper-2);
   border: 0;
   padding: 0.08em 0.32em;
+}
+/* running text: a long inline code span (useSyncExternalStore(...)) may break
+   where it would overflow; short identifiers move to the next line whole */
+.prose :where(p, li) > code:not(pre code) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 /* tables: paper body, paper-2 head, rules between rows only */
 .prose table {
@@ -715,8 +723,9 @@ pre {
   border-spacing: 0;
   border: 0 !important;
   border-top: 1px solid var(--ib-ink) !important;
-  font-size: 15px;
-  line-height: 1.5;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 1.55;
   background: var(--ib-paper) !important;
 }
 .prose thead th {
@@ -864,6 +873,55 @@ pre {
 .prose :where(.ib-ledger, .ib-sd) {
   max-width: none;
 }
+/* phone: tables marked ib-stack (§7.6) stack one row per block, the label
+   under the number, so no column is cut off the right edge */
+@media (max-width: 599.98px) {
+  .prose .ib-stack thead {
+    display: none;
+  }
+  .prose .ib-stack table,
+  .prose .ib-stack tbody,
+  .prose .ib-stack tr,
+  .prose .ib-stack td {
+    display: block;
+    width: 100% !important;
+  }
+  .prose .ib-stack tr {
+    padding: 12px 12px;
+    border-bottom: 1px solid var(--ib-rule) !important;
+  }
+  .prose .ib-stack td {
+    padding: 0 !important;
+    border: 0 !important;
+    white-space: normal !important;
+  }
+  .prose .ib-stack td:first-child {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ib-ink-2);
+  }
+  .prose .ib-stack td:nth-child(2) {
+    font-size: 16px;
+    font-weight: 500;
+    margin: 2px 0;
+  }
+  .prose .ib-stack td:nth-child(3) {
+    font-size: 12.5px;
+    color: var(--ib-ink-2);
+  }
+  .prose .ib-stack td:first-child code {
+    font-size: inherit;
+  }
+  /* §7.2: the second cell is prose, not a number */
+  .prose .ib-stack.ib-plain td:nth-child(2) {
+    font-size: 14px;
+    font-weight: 400;
+  }
+  .prose .ib-stack.ib-plain td:nth-child(3) {
+    font-size: 14px;
+  }
+}
 /* the wrapper Fumadocs puts around tables carries its own card styling */
 .prose div:has(> table) {
   border: 0 !important;
@@ -885,13 +943,53 @@ figure.shiki,
 figure.shiki pre {
   border: 0 !important;
   background: transparent !important;
+  padding: 0 16px !important;
 }
 .prose pre code,
 .ib-code pre code {
   font-size: 14px;
 }
-/* right-edge fade: a scroll cue that vanishes once scrolled to the end */
-.prose pre,
+/* header strip: language left, scroll cue and copy right; never over code */
+figure.shiki > div:first-child:has(> figcaption) {
+  height: 32px;
+  padding: 0 8px 0 16px;
+  gap: 12px;
+  border-bottom: 1px solid var(--ib-rule);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ib-ink-2);
+}
+figure.shiki > div:first-child > figcaption {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+figure.shiki[data-scroll] > div:first-child > figcaption::after {
+  content: "scroll →";
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+}
+/* viewport: never height-capped; scrolls sideways with a right-edge fade
+   that vanishes once scrolled to the end */
+figure.shiki .ib-code-viewport {
+  max-height: none !important;
+  overflow-x: auto;
+  overflow-y: visible;
+  padding: 12px 0;
+  font-size: 14px;
+  background-image:
+    linear-gradient(to left, var(--ib-paper-2), var(--ib-paper-2)),
+    linear-gradient(to left, color-mix(in srgb, var(--ib-ink) 16%, var(--ib-paper-2)), transparent);
+  background-position: right, right;
+  background-size: 32px 100%, 28px 100%;
+  background-repeat: no-repeat;
+  background-attachment: local, scroll;
+}
 .ib-code pre {
   background-image:
     linear-gradient(to left, var(--ib-paper-2), var(--ib-paper-2)),
@@ -902,17 +1000,15 @@ figure.shiki pre {
   background-attachment: local, scroll;
 }
 @media (max-width: 639.98px) {
-  .prose pre,
   .ib-code pre {
     padding-left: 16px !important;
     padding-right: 16px !important;
   }
-  .prose pre code,
   .ib-code pre code {
     display: inline-block;
     padding-right: 16px;
   }
-  [data-scroll]::before {
+  [data-scroll]:not(figure.shiki)::before {
     content: "scroll →";
     display: block;
     font-family: var(--font-mono);
@@ -921,21 +1017,12 @@ figure.shiki pre {
     text-align: right;
     margin: 0 0 6px;
   }
-  figure.shiki[data-scroll]::before {
-    padding: 6px 12px 0;
-    margin: 0;
-  }
   .prose pre code,
   .ib-code pre code {
     font-size: 13px;
   }
 }
-/* copy: a mono text label, not an icon */
-figure.shiki > div:has(> .ib-copy) {
-  backdrop-filter: none !important;
-  top: 8px !important;
-  right: 8px !important;
-}
+/* copy: a mono text label in the header strip, not an icon */
 .ib-copy {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -943,7 +1030,7 @@ figure.shiki > div:has(> .ib-copy) {
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--ib-ink-2);
-  background: var(--ib-paper-2);
+  background: transparent;
   border: 0;
   border-radius: 2px;
   padding: 2px 6px;
@@ -951,13 +1038,6 @@ figure.shiki > div:has(> .ib-copy) {
 }
 .ib-copy:hover {
   color: var(--ib-ink);
-}
-/* the copy control sat on line 1 at phone width: hide it there */
-@media (max-width: 639.98px) {
-  figure.shiki button,
-  .ib-copy {
-    display: none !important;
-  }
 }
 .shiki span {
   color: var(--shiki-light);
