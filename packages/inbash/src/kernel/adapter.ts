@@ -148,8 +148,7 @@ export function checkBoot(caps: Capabilities, options: AdapterBootOptions): void
 /**
  * Wrap a Guest so verbs outside `caps` reject `unsupported`:
  * !signals: any signal but TERM/KILL; !posix: script commands (argv only);
- * !processes: a spawn while another process is live. (`users` has no spawn field
- * until card SEC adds trust; it will gate trust "agent" here.)
+ * !processes: a spawn while another process is live; !users: trust "agent".
  */
 export function gateGuest(guest: Guest, caps: Capabilities): Guest {
   const live = new Set<string>();
@@ -158,6 +157,7 @@ export function gateGuest(guest: Guest, caps: Capabilities): Guest {
     spawn(request) {
       const target: ControllerId = `process:${request.id}`;
       if (!caps.posix && request.command.kind === "script") throw unsupported(target, "this kernel runs argv commands only (no POSIX shell)");
+      if (!caps.users && request.trust === "agent") throw unsupported(target, "this kernel has no distinct users (trust \"agent\" needs caps.users)");
       if (!caps.processes && live.size > 0) throw unsupported(target, "this kernel runs one process at a time");
       const handle = guest.spawn(request);
       live.add(request.id);
