@@ -13,6 +13,8 @@
 //  4. any import cycle exists between dist files.
 //  5. any value-import cycle exists between src/kernel files (`import type` is erased
 //     and ignored).
+//  6. dist/server.js (`inbash/server`, imported by route handlers and edge functions)
+//     reaches any bare import or any `new URL(` worker spawn: it must stay standalone.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,7 +23,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = join(root, "packages/inbash");
 const dist = join(pkg, "dist");
 const WORKERS = ["v86.worker.js", "db.worker.js"];
-for (const f of [...WORKERS, "index.js"]) {
+for (const f of [...WORKERS, "index.js", "server.js"]) {
   if (!existsSync(join(dist, f))) {
     console.error(`check:graph: packages/inbash/dist/${f} is missing; run \`pnpm build\` first.`);
     process.exit(1);
@@ -112,6 +114,15 @@ reached["index.js"] = reach(
   },
 );
 
+// 6: the server entry is standalone: no packages, no workers, no runtime.
+reached["server.js"] = reach(
+  "server.js",
+  (f, code) => {
+    if (/new URL\(\s*["']\.\/[^"']+\.worker\.js["']/.test(code)) failures.push(`server.js reaches ${f}, which spawns a worker: inbash/server must not pull in the runtime`);
+  },
+  (f, s) => failures.push(`server.js reaches ${f}, which imports "${s}": inbash/server must have no dependencies`),
+);
+
 // 4: dist cycles.
 const distFiles = readdirSync(dist).filter((f) => f.endsWith(".js"));
 findCycles(
@@ -138,4 +149,4 @@ if (failures.length > 0) {
   console.error(`check:graph FAILED:\n  ${[...new Set(failures)].join("\n  ")}`);
   process.exit(1);
 }
-console.log("check:graph OK: workers are self-contained, index.js has no v86/sqlite-wasm imports, no dist or src/kernel import cycles");
+console.log("check:graph OK: workers are self-contained, index.js has no v86/sqlite-wasm imports, server.js is standalone, no dist or src/kernel import cycles");

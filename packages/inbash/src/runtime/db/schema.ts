@@ -60,6 +60,28 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE runs ADD COLUMN retry_at INTEGER;
   CREATE INDEX runs_retry ON runs (status, job_id, scheduled_for, attempt) WHERE status IN ('failed', 'interrupted');
   `,
+  // v3: the report outbox. One row per confirmed settle (key = job|scheduled_for|attempt),
+  // or one compacted summary of succeeded runs (kind 'summary', count, scheduled_for..last_scheduled_for).
+  `
+  CREATE TABLE IF NOT EXISTS outbox (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'run',
+    job_id TEXT NOT NULL,
+    scheduled_for INTEGER NOT NULL,
+    last_scheduled_for INTEGER,
+    attempt INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    started_at INTEGER,
+    ended_at INTEGER,
+    duration_ms INTEGER,
+    count INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_try_at INTEGER
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS outbox_order ON outbox (created_at, key);
+  `,
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;
