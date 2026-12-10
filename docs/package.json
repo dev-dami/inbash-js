@@ -7,7 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "check:apis": "node scripts/check-apis.mjs"
   },
   "dependencies": {
     "fumadocs-core": "16.20.0",
