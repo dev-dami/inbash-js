@@ -202,7 +202,7 @@ export function DevicePanel({ rt, shown }: { rt: FlyauxRuntime; shown: number })
       ? ["FX", step(true), `${g.currencies} currencies → ${g.currency} · jq`, `${g.currencies} seller currencies converted to ${g.currency} in jq, inside the dedup pass`, ms(null)]
       : ["FX", step(false), "rates from /api/fx", "rates from /api/fx", "—"],
     g
-      ? ["sort", step(true), "cheapest/fastest/earliest · jq", "cheapest, fastest and earliest orders, computed once in jq inside the dedup pass", ms(null)]
+      ? ["sort", step(true), "3 orders · jq", "cheapest, fastest and earliest orders, computed once in jq inside the dedup pass", ms(null)]
       : ["sort", step(false), "three orders, computed once", "cheapest, fastest and earliest orders, computed once", "—"],
     g
       ? ["filter", step(true), `sqlite3 · prices · ${shown} shown`, `cheapest price per filter computed in sqlite3; ${shown} flights shown`, ms(g.guest.ms.facets)]

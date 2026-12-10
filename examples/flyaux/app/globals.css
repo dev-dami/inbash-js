@@ -241,6 +241,12 @@ code {
   /* stretch: the rail rule and the device paper run the full results height */
   align-items: stretch;
 }
+@media (min-width: 1281px) {
+  /* the sticky panel is shorter than the page; paint its column the full height */
+  .layout {
+    background: linear-gradient(to right, transparent calc(100% - 420px), var(--ib-paper) calc(100% - 420px));
+  }
+}
 
 /* ---------- rail ---------- */
 .rail {
@@ -660,8 +666,8 @@ legend {
 }
 .lrow {
   display: grid;
-  grid-template-columns: 30px 48px 108px minmax(0, 1fr);
-  gap: 6px;
+  grid-template-columns: 30px 48px 17ch minmax(0, 1fr);
+  gap: 8px;
   align-items: start;
   height: 24px;
   padding-top: 3px;
@@ -682,6 +688,7 @@ legend {
 .l-type,
 .l-src {
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 .l-data {
   display: grid;
@@ -935,6 +942,9 @@ legend {
   }
   .results {
     padding: 16px;
+  }
+  .pipe .p-text {
+    font-size: 10.5px;
   }
   .results h1 {
     font-size: 22px;

@@ -293,7 +293,7 @@ export function SearchApp({ search: initial, fx, currency: initialCurrency }: { 
                 ) : (
                   <>
                     this device, <span className="nb">in {guest.guest.ms.fetch + guest.guest.ms.reconcile + guest.guest.ms.facets} ms:</span> Alpine Linux in your tab ran{" "}
-                    <code>search.sh</code> (merge, convert and sort in jq; price filters in sqlite3).
+                    <code>search.sh</code> (merge, convert, sort in jq; filter in sqlite3).
                   </>
                 )}
               </>
