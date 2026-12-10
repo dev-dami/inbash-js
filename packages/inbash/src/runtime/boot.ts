@@ -23,7 +23,7 @@ import type { ImageSource } from "../rootfs/image.ts";
 import { loadImage } from "./image-node.ts";
 import { createCron } from "./cron/controller.ts";
 import { createMemoryDb, type Db } from "./db/index.ts";
-import { openOpfsDb } from "./db/opfs.ts";
+import { openWorkerDb } from "./db/opfs.ts";
 import { createExecRuntime, type ExecRpcRouter } from "./exec/index.ts";
 import { MachineController } from "./machine/controller.ts";
 import { createGuestGate } from "./machine/gate.ts";
@@ -42,6 +42,13 @@ export interface BootOptions {
    * Default "persistent" in browsers.
    */
   readonly storage?: "persistent" | "memory";
+  /**
+   * Browsers: URL of sqlite-wasm's `sqlite3.wasm` (`@sqlite.org/sqlite-wasm/sqlite3.wasm`).
+   * Default: `sqlite3.wasm` next to `db.worker.js` (shipped in dist/; Vite, webpack and
+   * Turbopack emit it as an asset). Pass it when the app serves the file elsewhere.
+   * Relative URLs resolve against the page. Ignored in Node.
+   */
+  readonly sqliteWasmUrl?: string;
   /** Guest RAM in bytes. Default 128 MiB. Must exceed 64 MiB + initrd (~75 MiB minimum for the default image). */
   readonly memory?: number;
   /** Default: the pinned release manifest for this package version. */
@@ -150,12 +157,19 @@ export function create(options: BootOptions = {}): Runtime {
   let epoch = 0;
   const openDb = (): Promise<Db> => {
     if (opened === null) {
+      // An injected db (snapshot boot) wins. Otherwise browsers run SQLite only in the db
+      // worker (both storages), so sqlite-wasm never enters the main bundle; Node opens
+      // in-process, sqlite-wasm reached via opaqueImport.
+      const wasm = options.sqliteWasmUrl === undefined ? {} : { wasmUrl: new URL(options.sqliteWasmUrl, (globalThis as { location?: { href: string } }).location?.href).href };
       const open =
         options.db !== undefined
           ? Promise.resolve(options.db)
-          : storage === "persistent"
-            ? openOpfsDb({ directory: scope === "default" ? ".inbash" : `.inbash-${scope}` }, scope)
-            : createMemoryDb();
+          : isNode()
+            ? createMemoryDb()
+            : openWorkerDb(
+                storage === "persistent" ? { directory: scope === "default" ? ".inbash" : `.inbash-${scope}`, ...wasm } : { memory: true, ...wasm },
+                scope,
+              );
       // One seq space across sessions: continue above the highest persisted seq, so
       // `history` returns this session's events after the previous sessions' ones.
       opened = open.then(async (d) => {

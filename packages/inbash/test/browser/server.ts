@@ -30,7 +30,6 @@ interface RolldownLog {
 type Rolldown = (options: {
   input: string;
   platform: "browser";
-  external?: (RegExp | string)[];
   onLog: (level: string, log: RolldownLog) => void;
 }) => Promise<{
   write(options: Record<string, unknown>): Promise<unknown>;
@@ -59,9 +58,6 @@ async function bundle(out: string): Promise<void> {
     const build = await rolldown({
       input,
       platform: "browser",
-      // Only the v86 worker needs these: libv86.mjs's guarded Node probes, never run in a
-      // browser (see src/kernel/v86.worker.ts). The page bundle must resolve without them.
-      ...(name === "v86.worker" ? { external: [/^node:/, "crypto", "fs", "perf_hooks"] } : {}),
       onLog: (level, log) => {
         if (level !== "warn") return;
         throw new Error(`browser test bundle ${name}: [${level}] ${log.code ?? ""} ${log.message}`);
@@ -85,7 +81,8 @@ export async function startServer(): Promise<TestServer> {
   const fromPkg = createRequire(join(pkg, "package.json"));
   const routes: Record<string, string> = {
     "/v86.wasm": fromPkg.resolve("v86/build/v86.wasm"),
-    "/sqlite3.wasm": fromPkg.resolve("@sqlite.org/sqlite-wasm/sqlite3.wasm"),
+    // The copy dist/db.worker.js locates by default (`new URL("sqlite3.wasm", import.meta.url)`).
+    "/sqlite3.wasm": join(dist, "sqlite3.wasm"),
   };
   const hits = new Map<string, number>();
   const server: Server = createServer((req, res) => {
