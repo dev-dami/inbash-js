@@ -251,7 +251,7 @@ export class FakeRuntime implements InbashRuntime {
   );
   /** Callable now; carries get/list/observe so it also fits the `runtime.exec` namespace shape. */
   readonly exec: InbashRuntime["exec"] = Object.assign(notUsed, { get: notUsed, list: notUsed, observe: notUsed });
-  readonly cron: InbashRuntime["cron"] = { register: notUsed, get: notUsed, list: notUsed, remove: notUsed, export: notUsed, observe: notUsed };
+  readonly cron: InbashRuntime["cron"] = { register: notUsed, get: notUsed, list: notUsed, remove: notUsed, export: notUsed, observe: notUsed, report: notUsed };
   readonly net: InbashRuntime["net"] = { fetch: notUsed, policy: notUsed, setPolicy: notUsed, list: notUsed, observe: notUsed };
   readonly dispatch: InbashRuntime["dispatch"] = notUsed;
   readonly persist: InbashRuntime["persist"] = notUsed;

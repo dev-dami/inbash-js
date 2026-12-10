@@ -35,6 +35,11 @@
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
     },
+    "./server": {
+      "inbash-source": "./src/server/index.ts",
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
     "./v86.worker": {
       "types": "./dist/v86.worker.d.ts",
       "default": "./dist/v86.worker.js"

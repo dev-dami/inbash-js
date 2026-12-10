@@ -74,6 +74,7 @@ export default defineConfig([
       index: "src/index.ts",
       command: "src/core/command.ts",
       testing: "src/testing/index.ts",
+      server: "src/server/index.ts",
     },
     platform: "neutral",
     clean: true,
