@@ -36,8 +36,10 @@ export async function defaultImageDir(): Promise<string> {
   return best.dir;
 }
 
-const isNode = (): boolean =>
-  typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
+/** True in Node (and Bun/Deno's Node mode): boot() picks memory storage and fs snapshots there. */
+export function isNode(): boolean {
+  return typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
+}
 
 /**
  * The image for boot(): a URL source goes through resolveImage (browser or Node);
