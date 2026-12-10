@@ -3,10 +3,20 @@
   "version": "0.0.0",
   "description": "Local-first compute runtime for agentic web applications: real Linux processes, durable cron, a persistent store and a policy gateway, inside the browser.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dev-dami/inbash-js.git",
+    "directory": "packages/inbash"
+  },
   "type": "module",
   "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
   "files": [
-    "dist"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -27,14 +37,15 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "build": "tsdown",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json"
-  },
-  "devDependencies": {
-    "typescript": "7.0.2"
   },
   "dependencies": {
     "@sqlite.org/sqlite-wasm": "3.54.1-build1",
     "croner": "11.0.1",
     "v86": "0.5.494"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
   }
 }

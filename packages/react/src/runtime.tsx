@@ -5,11 +5,8 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useController } from "./controller.tsx";
 
-/**
- * The runtime surface the bindings accept. `runtime.process` is leaving the
- * API (`runtime.exec` becomes the callable namespace), so it is left out here.
- */
-export type InbashRuntime = Omit<Runtime, "process">;
+/** The runtime surface the bindings accept: inbash's `Runtime`. */
+export type InbashRuntime = Runtime;
 
 const RuntimeContext = createContext<InbashRuntime | undefined>(undefined);
 
@@ -28,10 +25,13 @@ const RELEASE_GRACE_MS = 1000;
 interface Held {
   readonly key: string;
   readonly runtime: InbashRuntime;
+  readonly options: BootOptions;
   /** `machine.start()`; rejects when the boot failed. */
   readonly started: Promise<unknown>;
   refs: number;
   releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Set once the release timer fired: settles when `runtime.shutdown()` has. */
+  shuttingDown: Promise<void> | undefined;
 }
 
 // A runtime is one per scope anyway (the leader lock is per scope), so it is
@@ -39,27 +39,55 @@ interface Held {
 // React may mount, unmount and remount an effect at will.
 const held = new Map<string, Held>();
 
+function report(reason: unknown): void {
+  console.error("inbash: runtime shutdown failed", reason);
+}
+
+function sameOptions(a: BootOptions, b: BootOptions): boolean {
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+    if (!Object.is(left[key], right[key])) return false;
+  }
+  return true;
+}
+
+// Bundlers inline `process.env.NODE_ENV` only as this literal expression; keep it verbatim.
+declare const process: { readonly env: { readonly NODE_ENV?: string } } | undefined;
+
+function isDev(): boolean {
+  return typeof process !== "undefined" && process.env.NODE_ENV !== "production";
+}
+
 /** Internal: the scope's runtime, created and started only if none is held. */
 function acquireRuntime(options: BootOptions): Held {
   const key = options.scope ?? "default";
   const existing = held.get(key);
-  if (existing) {
+  if (existing && existing.shuttingDown === undefined) {
+    if (isDev() && !sameOptions(existing.options, options)) {
+      console.warn(`inbash: scope "${key}" is already held with different options; the first holder's options win.`);
+    }
     clearTimeout(existing.releaseTimer);
     existing.releaseTimer = undefined;
     existing.refs += 1;
     return existing;
   }
+  // A shutting-down predecessor must settle before this scope boots again: never two live runtimes per scope.
+  const predecessor = existing?.shuttingDown;
   const runtime: InbashRuntime = create(options);
+  const start = (): Promise<unknown> => runtime.machine.start();
   const entry: Held = {
     key,
     runtime,
-    started: runtime.machine.start().catch((reason: unknown) => {
+    options,
+    started: (predecessor ? predecessor.then(start) : start()).catch((reason: unknown) => {
       // Evict a failed boot so the next acquire retries; holders still see the error.
       if (held.get(key) === entry) held.delete(key);
       throw reason;
     }),
     refs: 1,
     releaseTimer: undefined,
+    shuttingDown: undefined,
   };
   // Holders attach their own handlers; this keeps a failure with no holder left from going unhandled.
   entry.started.catch(() => {});
@@ -75,9 +103,23 @@ function releaseRuntime(entry: Held): void {
   entry.releaseTimer = setTimeout(() => {
     entry.releaseTimer = undefined;
     if (entry.refs > 0) return;
-    if (held.get(entry.key) === entry) held.delete(entry.key);
-    void entry.runtime.shutdown();
+    // Keep the entry in `held` until shutdown settles so a re-acquire can wait for it.
+    // The executor runs shutdown synchronously, and a sync throw is reported too.
+    entry.shuttingDown = new Promise<void>((resolve) => resolve(entry.runtime.shutdown()))
+      .catch(report)
+      .finally(() => {
+        if (held.get(entry.key) === entry) held.delete(entry.key);
+      });
   }, RELEASE_GRACE_MS);
+}
+
+/**
+ * Forget every held runtime and cancel pending release timers. For tests only.
+ * @internal
+ */
+export function __resetRuntimes(): void {
+  for (const entry of held.values()) clearTimeout(entry.releaseTimer);
+  held.clear();
 }
 
 /**
@@ -87,6 +129,9 @@ function releaseRuntime(entry: Held): void {
  * 1 s grace delay unless something re-acquires it, so StrictMode's mount,
  * unmount, mount boots exactly once. A boot that rejects is evicted, so the
  * next mount retries. `options` is read once, at mount; `null` holds nothing.
+ * First holder wins: acquiring a held scope with different options ignores the
+ * new ones (a dev-only `console.warn` flags it). Re-acquiring a scope whose
+ * runtime is still shutting down boots a new one only after that shutdown settles.
  */
 export function useBoot(options: BootOptions | null): Boot {
   const initial = useRef(options);
