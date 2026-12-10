@@ -1,0 +1,63 @@
+---
+title: Kernels
+description: The machine under the runtime is an adapter. Its capabilities are data, and one suite checks them.
+---
+
+The runtime never talks to v86 directly. It talks to a `KernelAdapter`: something that can boot a guest, run commands in it and say what it supports. v86 is the only adapter that ships.
+
+## Choosing a kernel
+
+`BootOptions.kernel` takes an adapter factory, a function that returns a fresh `KernelAdapter`. The runtime calls it once per boot attempt, so a failed snapshot restore can fall back to a cold boot on a new machine. Leave it out and you get the default, a v86 adapter.
+
+| `kernel` | what it means |
+|---|---|
+| omitted | the default v86 adapter, one per boot attempt |
+| `() => adapter` | your factory, called once per boot attempt |
+| an adapter instance | boots once; a failed restore cannot fall back, so pass a factory |
+| `v86Driver(options)` | compatibility: a v86 driver, wrapped in an adapter |
+
+`v86Driver({ wasmUrl })` is how the [getting started](/docs) examples pass a wasm URL. It keeps working; each driver it makes is wrapped in an adapter with the v86 capabilities.
+
+## Capabilities are data
+
+An adapter declares what it can do as a plain object, `Capabilities`. The runtime reads it instead of guessing, so a verb the kernel cannot honour is unavailable rather than faked.
+
+| capability | false means | v86 |
+|---|---|---|
+| `processes` | one-shot runs only, no concurrent processes with their own pids | `true` |
+| `signals` | `pause` and `resume` reject `unsupported` | `true` |
+| `snapshots` | every boot is cold; no session restore | `true` |
+| `posix` | no shell: commands must be `argv` | `true` |
+| `users` | one identity for every process; spawning with trust "agent" rejects `unsupported` when the adapter declares `users: false` ([security](/docs/security)) | `true` |
+| `networking` | the guest NIC modes it offers, a list | `gateway` (default, no NIC), `fetch`, `wisp`; the last two give the guest a NIC that bypasses net policy, see [security](/docs/security#not-defended) |
+| `bulk` | no bulk byte channel on the adapter; files and big replies go over the control line | `false`: the v86 guest link uses its bridge v2 port internally ([measured](/docs/browser-limits#measured)) |
+
+The process controller reads these at verb time. Until the machine reports its capabilities, a process advertises the most restrictive set.
+
+## Conformance
+
+`inbash/testing` exports `runConformance`, the one suite every adapter must pass. It is framework-neutral: you hand it your runner's `describe`, `it`, `beforeAll`, `afterAll` and `skip`.
+
+```ts
+import { describe, it, beforeAll, afterAll } from "vitest";
+import { conformanceScripts, runConformance, testAdapter, TEST_BOOT } from "inbash/testing";
+
+// the scripted double; pass your own adapter factory instead
+runConformance(
+  () => {
+    const adapter = testAdapter();
+    for (const { command, response } of conformanceScripts()) adapter.script(command, response);
+    return adapter;
+  },
+  {
+    test: { describe, it, beforeAll, afterAll, skip: describe.skip },
+    boot: () => TEST_BOOT,
+  },
+);
+```
+
+Each capability group boots its own machine and runs only when the adapter declares that capability. A group whose capability is `false` is registered through `skip`, so it shows as skipped, never as a pass. `skip` is required for that reason. The processes and signals groups use `argv` commands only, so an argv-only adapter can run them. `conformanceScripts()` returns every fixture with its expected result, which is how the example scripts the test double.
+
+## Unikernels and WASI
+
+Not shipped. The adapter seam and the capability flags exist so a one-shot kernel can plug in: a unikernel or a WASI runtime would declare `processes: false`, `signals: false` and `users: false`, and the runtime would refuse the verbs it cannot back; spawning with trust "agent" rejects `unsupported` when the kernel adapter declares `users: false`. No such adapter exists today, and none has passed `runConformance`.

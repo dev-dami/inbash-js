@@ -822,6 +822,24 @@ pre {
     width: 18%;
   }
 }
+/* two-column prose tables (threat model): fixed 44 / 56 so neither column crushes */
+@media (min-width: 640px) {
+  .prose .ib-plain table {
+    table-layout: fixed;
+  }
+  .prose .ib-plain th:first-child,
+  .prose .ib-plain td:first-child,
+  .prose .ib-plain td:first-child code {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .prose .ib-plain th:first-child {
+    width: 44%;
+  }
+  .prose .ib-plain th:last-child {
+    width: 56%;
+  }
+}
 .prose td .ib-status {
   font-size: 14px;
 }
@@ -862,9 +880,9 @@ pre {
   }
   .prose td:first-child {
     padding-left: 0 !important;
-    font-size: 11.5px;
+    font-size: 13px;
     letter-spacing: 0.04em;
-    color: var(--ib-ink-2);
+    color: var(--ib-ink);
   }
   .prose td:first-child code {
     font-size: inherit;
@@ -906,9 +924,9 @@ pre {
     white-space: normal !important;
   }
   .prose .ib-stack td:first-child {
-    font-size: 11.5px;
+    font-size: 13px;
     letter-spacing: 0.04em;
-    color: var(--ib-ink-2);
+    color: var(--ib-ink);
   }
   .prose .ib-stack td:nth-child(2) {
     font-size: 16px;
@@ -985,30 +1003,14 @@ figure.shiki[data-scroll] > div:first-child > figcaption::after {
   letter-spacing: 0;
   font-size: 12px;
 }
-/* viewport: never height-capped; scrolls sideways with a right-edge fade
-   that vanishes once scrolled to the end */
+/* viewport: never height-capped; scrolls sideways, closed by a 1px rule edge */
 figure.shiki .ib-code-viewport {
   max-height: none !important;
   overflow-x: auto;
   overflow-y: visible;
   padding: 12px 0;
   font-size: 14px;
-  background-image:
-    linear-gradient(to left, var(--ib-paper-2), var(--ib-paper-2)),
-    linear-gradient(to left, color-mix(in srgb, var(--ib-ink) 16%, var(--ib-paper-2)), transparent);
-  background-position: right, right;
-  background-size: 32px 100%, 28px 100%;
-  background-repeat: no-repeat;
-  background-attachment: local, scroll;
-}
-.ib-code pre {
-  background-image:
-    linear-gradient(to left, var(--ib-paper-2), var(--ib-paper-2)),
-    linear-gradient(to left, color-mix(in srgb, var(--ib-ink) 16%, var(--ib-paper-2)), transparent);
-  background-position: right, right;
-  background-size: 32px 100%, 28px 100%;
-  background-repeat: no-repeat;
-  background-attachment: local, scroll;
+  border-right: 1px solid var(--ib-rule);
 }
 @media (max-width: 639.98px) {
   .ib-code pre {

@@ -1,0 +1,147 @@
+---
+title: Security
+description: Who a guest process runs as, what it can reach, and what the sandbox does not stop.
+---
+
+Every guest process runs at a trust level. The default, `agent`, is an unprivileged user with its own uid, its own temp dir and no access to the host unless you grant it. `app` is root, and you opt in to it per call. v86 is the sandbox between the guest and the page; this page is about the boundaries inside the guest.
+
+## Trust levels
+
+| trust | used by | runs as | reaches |
+|---|---|---|---|
+| `agent` | `exec` and every cron fire, by default | an unprivileged uid from a pool, one per run | store and net only as granted; no control, cron or exec ops; rate limited |
+| `app` | opt-in: `{ trust: "app" }` | root | any store namespace and the policy's `guest` hosts; not rate limited |
+
+```ts
+// agent: a pool uid with no grants; the inbash CLI reaches nothing
+await runtime.exec("uname -a");
+
+// app: root, for setup you wrote yourself
+await runtime.exec("apk add curl jq sqlite", { trust: "app" });
+```
+
+Ops from the host (your code, another tab, a replay) are trusted. An op that comes from the guest gets the trust of the process that made it. The host looks that trust up in its spawn table by process id; it never reads it from the frame.
+
+A kernel whose capabilities say `users: false` has one identity for every process: spawning with trust "agent" rejects `unsupported` when the kernel adapter declares `users: false`. See [kernels](/docs/kernels).
+
+## Grants
+
+A grant says what an agent process may reach through the [guest `inbash` CLI](/docs/exec#the-guest-inbash-cli). Nothing is granted by default.
+
+```ts
+import { sh } from "inbash";
+
+runtime.net.setPolicy({ allow: ["self"], guest: ["api.example.com"] });
+
+const route = "LOS-LHR";
+await runtime.exec(
+  sh`inbash fetch https://api.example.com/fares/${route} > $TMPDIR/r.json && inbash store set flights ${route} < $TMPDIR/r.json`,
+  { grants: { store: ["flights"], net: ["https://api.example.com"] } },
+);
+```
+
+| field | holds | meaning |
+|---|---|---|
+| `store` | namespaces | `get`, `set`, `delete` and `list` on these namespaces only |
+| `net` | origins | `inbash fetch` to these origins only, intersected with the policy's `guest` list; checked on the first URL and on every redirect hop |
+| `rate` | calls per second | this run's RPC rate; its burst is twice the rate |
+
+An absent field grants nothing, so an agent process with no grants can reach nothing. Grants are ignored for `app` processes. Cron jobs take the same `trust` and `grants` fields; each fire's process gets them.
+
+Namespaces that start with `__` are reserved for the runtime (the `__net` cache) and are never grantable: `isOp` rejects an op whose grants name one.
+
+A `net` grant is an exact `http:` or `https:` origin, `https://host[:port]`, exactly as `new URL(x).origin` prints it. `https://api.example.com` does not cover `http://api.example.com`, `https://www.api.example.com` or port 8443. There are no wildcards and no paths.
+
+## What an agent run can and cannot do
+
+<div className="ib-stack ib-plain">
+
+| area | an agent run |
+|---|---|
+| identity | runs as its own pool uid, taken when the run starts and returned when it ends; every process it starts shares that uid |
+| files | gets `umask 077` and a private `TMPDIR` (`/tmp/inbash/c/<id>/tmp`, mode 0700); after it exits, every file its uid owns on `/`, `/tmp`, `/dev/shm` and `/dev/mqueue` is deleted |
+| `/proc` | is mounted `hidepid=2`: the run sees only its own processes |
+| limits | sits in its own cgroup with `pids.max 128`, plus `ulimit -u 128 -n 256`; at most 4 RPCs in flight; its channel is its own 12 MiB tmpfs |
+| other runs | cannot read their channel dirs, replies, `TMPDIR` or files created under `umask 077` |
+| host calls | store and net within its grants only; never control, cron or exec |
+| lifetime | cannot outlive the run: `cgroup.kill`, then a `/proc` sweep; a uid with survivors is quarantined, never reused |
+
+</div>
+
+### How guest calls are attributed
+
+Each agent run gets a channel dir on a per-run tmpfs, owned by root:inbN with mode 2750, with a request FIFO. Only its `tmp/` and `t/` subdirs are mode 0700 and owned by the run's uid. The `inbash` CLI writes `<pid> <size>` and the payload into it. A root relay in the guest agent reads exactly that many bytes, stamps the run's process id on the frame and forwards it to the host. The host looks up trust and grants by the stamped id. Replies go back into the run's own dir only.
+
+An agent process cannot open the serial line, the bulk port or the agent's FIFOs. A forged frame, one that names another run or claims to be root, never reaches the host as anything but a call from the run that wrote it.
+
+## Rate limits
+
+| limit | default | set with |
+|---|---|---|
+| per agent run | 20 calls/s, burst 40 | `guestRpcRate: { perSecond, burst }` at boot; `grants.rate` per process |
+| all agent runs together | 200 calls/s, burst 400 | not a boot option today |
+
+```ts
+import { Inbash } from "inbash";
+
+const runtime = await Inbash.boot({
+  guestRpcRate: { perSecond: 50, burst: 100 },
+});
+```
+
+Every agent call spends a token from the run's own bucket first. The global token is spent only after the run's own token is granted, so a call denied by the per-run bucket does not spend a global token. Denied calls still count against the run, so a looping agent is throttled whatever it asks for. A throttled call answers `rate-limited`; the CLI prints `inbash: rate-limited: <message>` and exits 1. Each denial commits `op.rejected` with origin `guest:<processId>`, coalesced per run per second into one event with a `count`.
+
+## Threat model
+
+v86 is the sandbox between the guest and the host page. The tables below are about agent runs inside one guest, attacking each other or the host's policy.
+
+### Defended
+
+<div className="ib-stack ib-plain">
+
+| an agent run tries to | defended by |
+|---|---|
+| forge EXIT, OUT or RPC frames for another run | the root relay stamps the run's id; the host never trusts a frame's `from` |
+| read another run's replies, channel files or `TMPDIR` | the channel dir is root:inbN mode 2750; its `tmp/` and `t/` subdirs are 0700 and owned by that run's uid |
+| read a concurrent run's files in `/tmp` | `umask 077` |
+| read files a previous run of the same uid left in `/tmp`, `/var/tmp` or `/dev/shm` | the uid sweep at run end |
+| list other runs' pids, command lines or environments | `/proc` mounted `hidepid=2` |
+| issue control, cron or exec ops | the guest RPC router has no route to them |
+| use store or net outside its grants | a grant check on every call and every redirect hop |
+| outlive its run | `cgroup.kill`, a `/proc` sweep, quarantine of a uid with survivors |
+| fork past 128 processes | `pids.max 128` on the uid's cgroup |
+| make root open a file descriptor it holds | the relay reads the payload in-band and never opens `/proc/<pid>/fd` |
+| leave files or SysV/POSIX IPC behind, or plant a symlink for the sweep | IPC removal at run end; the sweep never follows a symlink |
+| exhaust `/tmp/inbash` or another run's channel space | separate tmpfs caps: 25% of guest RAM for `/tmp/inbash`, 12 MiB per channel |
+| flood the host with RPCs | 4 in flight per run, plus the rate limits |
+
+</div>
+
+### Not defended
+
+<div className="ib-stack ib-plain">
+
+| not defended | what it means |
+|---|---|
+| a run makes its own file world-readable | a concurrent run can read it before the run ends |
+| name squatting in the shared `/tmp` | run B creates `/tmp/<name>` first; run A cannot write it, or reads B's file. The sticky bit only stops deletion. Use `$TMPDIR` |
+| system-wide `/proc` files | `/proc/meminfo`, `/proc/net/*` and load are visible to every run |
+| filling the shared `/tmp` | it is capped at 25% of guest RAM with no per-uid quota; other runs' writes to `/tmp` fail, their `TMPDIR` and RPCs do not |
+| several runs colluding on memory | the tmpfs caps add up to more than a 128 MB guest |
+| staged RPC payloads | up to 4 per run, 8 MiB each, share `/tmp/inbash` while the writer is backlogged |
+| processes inside one run | they share a uid and can interfere with each other |
+| kernel exploits | a root escape inside the guest defeats every row above |
+| CPU | a run can keep all 128 of its processes busy |
+| uid pool size | the pool has 16 uids (inb1..inb16): a 17th concurrent agent run fails with "no free user". A quarantined uid is unavailable until the machine restarts |
+| app-trust code | it is root and can do anything in the guest |
+| an escape from the v86 emulator into the page | the page's own JS sandbox is the next boundary |
+| enabling a guest NIC (`guestNetwork` `fetch` or `wisp`) | guest processes can open sockets directly, bypassing net grants and policy. Keep the default `gateway` mode for agent workloads |
+
+</div>
+
+## Rules for app code
+
+1. **Never build a command string from guest, agent or file data under `trust: "app"`.** Root runs whatever the string says. Use `sh` or `argv` so values are quoted, and keep work driven by that data at agent trust.
+2. **An app run must not consume agent-writable files.** A path in the shared `/tmp`, a script or a symlink an agent run could have written is input an attacker controls. Read it at agent trust, or pass data through [store](/docs/store) and check it on the host.
+3. **Grants are exact origins.** Grant `https://api.example.com`, not `api.example.com`, `https://api.example.com/v1` or a subdomain.
+4. **Agent spawn costs time.** An agent run starts about 0.1-0.4 s later than an app run [observed on a loaded dev host]: the uid switch and the channel setup. Prefer a few larger runs over many small ones.

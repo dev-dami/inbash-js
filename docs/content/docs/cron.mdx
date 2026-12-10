@@ -34,8 +34,23 @@ job.inspect().detail;   // { nextRun, missed, skipped, … }
 | `maxRetries` | `2` | retries per fire after a failure or an interruption |
 | `backoffMs` | `30000` | retry delay base, doubled per attempt |
 | `timeoutMs` | 10 min | per-run timeout |
+| `trust` | `"agent"` | each fire's process runs as an unprivileged pool uid; `"app"` runs it as root. See [security](/docs/security) |
+| `grants` | nothing | what each fire's process may reach through the guest CLI: store namespaces, net origins, a rate |
 
 `register` is an upsert by `id`. Registering an existing id with a different spec updates the row and emits `job.updated`: `schedule` and `catchUp` always, any other field only if it changed. Registering a cancelled id revives it as a new lifetime. Pass `{ start: false }` as the second argument to store the job `idle` without arming it.
+
+A job whose command writes to the store needs a grant for that namespace. Without one, `inbash store set` is denied:
+
+```ts
+import { sh } from "inbash";
+
+await runtime.cron.register({
+  id: "fare-cache",
+  schedule: "@every 15m",
+  command: sh`inbash fetch https://api.example.com/fares > $TMPDIR/f.json && inbash store set flights fares < $TMPDIR/f.json`,
+  grants: { store: ["flights"], net: ["https://api.example.com"] },
+});
+```
 
 The command is stored as canonical JSON, never as a glued string. That is why a cron row can be exported, diffed and checked on a server; see [commands are data](/docs/exec#commands-are-data).
 
@@ -132,7 +147,7 @@ A retry is a `job.fired` with `reason: "retry"` and the next `attempt`. Each att
 
 ```ts
 // readonly JobSpec[]: id, schedule, tz, command, catchUp,
-// maxRetries, backoffMs, timeoutMs
+// maxRetries, backoffMs, timeoutMs, trust, grants
 const specs = await runtime.cron.export();
 ```
 

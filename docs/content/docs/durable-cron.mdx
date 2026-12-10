@@ -7,7 +7,7 @@ description: What happens to fires that came due while the tab was closed, pause
 
 ## The jobs table
 
-The spec's tables, as shipped in schema version 1:
+The spec's tables, as shipped in schema version 1 (versions 1-3 in all; v3 adds the outbox table):
 
 ```sql
 CREATE TABLE jobs (
@@ -42,7 +42,7 @@ CREATE TABLE runs (
 ) WITHOUT ROWID;
 ```
 
-Schema version 2 adds three columns. They are bookkeeping, not part of the original spec:
+Schema version 2 adds three columns (version 3 adds the outbox table). They are bookkeeping, not part of the original spec:
 
 ```sql
 -- fires due while closed and not run
@@ -57,11 +57,17 @@ The rows are typed as `JobRow` and `RunRow`. `job.history()` returns `RunRow`s; 
 
 ## What survives a reload
 
-| survives | does not survive |
-|---|---|
-| job rows: spec, status, `next_run`, counters | running guest processes |
-| run rows: attempts, leases, exit codes, pending `retry_at` | the guest file system (survives a snapshot restore, not a cold boot) |
-| [store](/docs/store) namespaces | timers armed by the old tab |
+**Survives a reload**
+
+- job rows: spec, status, `next_run`, counters
+- run rows: attempts, leases, exit codes, pending `retry_at`
+- [store](/docs/store) namespaces
+
+**Does not survive**
+
+- running guest processes
+- the guest file system (survives a snapshot restore, not a cold boot)
+- timers armed by the old tab
 
 A process does not survive a reload because the VM it ran in is gone. Its run row survives with `status = running` and a lease that is about to expire. That is how the next tab to open the scope knows the run was interrupted.
 
@@ -96,6 +102,52 @@ runtime.events.subscribe((e) => console.warn("lease lost", e.data), {
 ```
 
 The fix that always works is the one from [cron](/docs/cron#fires-are-idempotent): make the command safe to run twice.
+
+## Reporting runs to a server
+
+A server that wants a log of what ran, and when, can have the tab send it. `runtime.cron.report` is opt-in. It sends only confirmed runs, and it goes through the runtime's [net gateway](/docs/net), so the policy, credentials and redirect rules apply. The url's host must be in `allow`.
+
+```ts
+runtime.cron.report({
+  url: "https://app.example.com/api/runs",
+  headers: { authorization: `Bearer ${sessionToken}` },
+});
+
+runtime.cron.report(null); // off again
+```
+
+Each settle writes a row to an `outbox` table in the same transaction as the run's own row. A run is either settled and queued, or neither. The tab POSTs `{ "runs": [...] }` and the server answers `{ "acked": [key, ...] }`. **A row is deleted only when the server acks its key.** A lost ack resends the same keys. Keys are `job|scheduled_for|attempt`, so the server can drop the duplicates.
+
+The sender is built so that many tabs cannot hurt the server, and a server in trouble does not get more load:
+
+- **One flush in flight** per tab, and only the leader tab flushes.
+- **A token bucket**: at most one send per `minIntervalMs`, 5 s by default.
+- **Jitter on open.** The first send after open or after the browser comes `online` waits a random 0 to `jitterMs`, 30 s by default, so clients that reconnect together spread out.
+- **Full-jitter backoff** per failed send, from 5 s up to 15 min.
+- **Retry-After** on 429 and 503, as a header or `retryAfter` in the body. It is saved on the rows, so a reload cannot skip it.
+- **401 and 403 pause reporting** until you call `report(options)` again or the browser fires `online`.
+- **413 halves the batch** once, and only when the batch has more than one row, then retries with the smaller one. A repeated or single-row 413 backs off 15 min. Other 4xx responses except 408 also back off 15 min. A 2xx that acks nothing counts as a failure.
+
+The queue is bounded. Above `maxQueue` (1000) succeeded runs fold into one summary row per job, with a count and the first and last fire. Failures are kept. Above twice `maxQueue` the oldest rows are dropped, and the tab emits `job.report-dropped`. The other events are `job.reported` and `job.report-failed`.
+
+The reference receiver is `createRunsHandler` from `inbash/server`, a Web-standard `Request` to `Response` handler for Next route handlers, Hono, Deno, Bun and workers:
+
+```ts
+import { createRunsHandler, createMemoryRunsStore } from "inbash/server";
+
+export const POST = createRunsHandler({
+  authenticate: (req) => userFromSession(req), // null gives 401
+  store: createMemoryRunsStore(),              // swap for your database
+});
+```
+
+It authenticates first, applies a per-user rate limit (429 with `Retry-After`), caps the body as a stream and the row count (both 413), and validates rows. Malformed rows come back as `rejected`, so a client never resends them forever. The store dedupes on (user, key). Client fields are kept as sent, and the server adds its own `received_at`.
+
+The limits, stated plainly:
+
+- **The client clock is not trusted.** Times in a report are what the tab claims. Use `received_at` for anything that matters.
+- **A spoofed report is bounded, not prevented.** Someone with a valid session can send false runs for their own account. Authentication and the rate cap limit how many.
+- **Runs missed while every tab was closed are not reported.** Nothing ran, so there is nothing to send. The server can see the gap, but only a server-side schedule fills it. Use the `cron.export()` fallback below.
 
 ## The honest limits
 

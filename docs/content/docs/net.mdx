@@ -140,7 +140,7 @@ Progress arrives as events. `request.progress` carries `bytes` with `phase: "bod
 inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
 ```
 
-`inbash fetch` sends the request through the same gateway, checked against `guest`, never `allow`. Its headers are stripped as above and it uses `credentials: "omit"`. The guest has no network card and no TLS of its own, so `curl https://…` inside the guest fails; `inbash fetch` is the way out. Requests and replies are capped at 8 MiB of JSON each. See [exec](/docs/exec#the-guest-inbash-cli).
+`inbash fetch` sends the request through the same gateway, checked against `guest`, never `allow`. Its headers are stripped as above and it uses `credentials: "omit"`. In the default `gateway` mode the guest has no network card and no TLS of its own, so `curl https://…` inside the guest fails; `inbash fetch` is the way out. Requests and replies are capped at 8 MiB of JSON each. See [exec](/docs/exec#the-guest-inbash-cli).
 
 ## Errors
 
