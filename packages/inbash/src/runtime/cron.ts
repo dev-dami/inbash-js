@@ -76,18 +76,7 @@ export interface CronController {
   readonly observe: (listener: Listener<readonly Snapshot<"job">[]>) => Unsubscribe;
 }
 
-/** Next fire times after `from` (ms). Pure; shared by scheduler, recovery and UIs. */
-export function nextFires(schedule: string, from: number, count: number, tz?: string): readonly number[] {
-  void schedule;
-  void from;
-  void count;
-  void tz;
-  throw new Error("not implemented");
-}
-
-/** How many fires to run for `missed` fires under a policy. Pure. */
-export function catchUpCount(policy: CatchUp, missed: number): number {
-  void policy;
-  void missed;
-  throw new Error("not implemented");
-}
+/** Next fire times after `from` (ms), and how many missed fires a policy runs. Pure. */
+export { nextFires, catchUpCount, ScheduleError } from "./cron/schedule.ts";
+export { createCron } from "./cron/controller.ts";
+export type { CronDeps, CronRuntime } from "./cron/controller.ts";

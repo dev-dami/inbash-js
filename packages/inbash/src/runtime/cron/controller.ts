@@ -1,0 +1,568 @@
+/**
+ * The cron runtime: one Job controller (kind "job") per registered job, and
+ * one scheduler per tab that owns the only clock (a single timer). See the
+ * header of ../cron.ts for the durable model and the reopen steps.
+ *
+ * Public calls are sugar over dispatch: `register` -> Op cron.register,
+ * `job.run()` -> Op cron.run, `job.start/pause/resume/cancel` -> Op control.
+ * The runtime wires `handlers` and `control` into its OpHandlers; the handlers
+ * call the controllers' own verbs (ControllerMachine), which commit through
+ * RuntimeState. Scheduled fires call the injected ExecController directly so
+ * the run is a child of the job (cancel cascades); `job.fired` records them.
+ */
+import { toCommand } from "../../core/command.ts";
+import type { Command } from "../../core/command.ts";
+import { ControllerError, isTerminal } from "../../core/controller.ts";
+import type { Caps, CatchUp, ControllerId, JobDetail, Snapshot, Verb } from "../../core/controller.ts";
+import { ControllerMachine } from "../../core/machine.ts";
+import { envelope } from "../../core/ops.ts";
+import type { Dispatch, JobSpec, Op, OpEnvelope, OpHandlers, Origin } from "../../core/ops.ts";
+import type { PendingEvent, StateWriter } from "../../core/state.ts";
+import type { Db } from "../db/types.ts";
+import type { ExecController, ExecResult, Process } from "../process.ts";
+import type { CronController, Job, JobInput, JobRow, RunRow } from "../cron.ts";
+import { catchUpCount, firesIn, parseSchedule } from "./schedule.ts";
+import type { Schedule } from "./schedule.ts";
+
+export interface CronDeps {
+  readonly state: StateWriter;
+  readonly db: Db;
+  /** Starts runs. The real one is runtime.exec; tests build one on TestGuest. */
+  readonly exec: ExecController;
+  /** This tab; written as `runs.lease_tab`. */
+  readonly tabId: string;
+  /** The runtime's dispatch; public calls go through it. */
+  readonly dispatch: Dispatch;
+  /** Origin stamped on public calls. Default "local". */
+  readonly origin?: Origin;
+  readonly now?: () => number;
+  /** A run's lease is its timeout plus this margin. Default 30_000. */
+  readonly leaseMarginMs?: number;
+}
+
+export interface CronRuntime {
+  /** `runtime.cron`. */
+  readonly controller: CronController;
+  /** Op handlers for the runtime's dispatch. */
+  readonly handlers: Pick<OpHandlers, "cron.register" | "cron.run">;
+  /** The control-op handler for `job:*` targets. */
+  readonly control: (op: Extract<Op, { readonly op: "control" }>) => Promise<ControllerId>;
+  /** Become the scheduler (leader): load jobs, recover expired runs, catch up, arm the timer. */
+  readonly open: () => Promise<void>;
+  /** Re-evaluate the timer now (visibility change, machine resume). */
+  readonly wake: () => void;
+  /** Stop scheduling (leader lost, tab unloading). Rows stay as they are. */
+  readonly close: () => void;
+}
+
+const JOB_CAPS: Caps<"job"> = { start: "arm", pause: "disarm", resume: "rearm", cancel: "retire" };
+const DEFAULTS = { catchUp: false as CatchUp, maxRetries: 2, backoffMs: 30_000, timeoutMs: 600_000 };
+/** Skipped fires recorded as `runs` rows per resume; the count in detail stays exact. */
+const SKIPPED_ROWS = 50;
+const MAX_DELAY = 2 ** 31 - 1;
+
+interface Fire {
+  readonly scheduledFor: number;
+  readonly attempt: number;
+  readonly reason: "schedule" | "catch-up" | "retry" | "manual";
+  readonly started?: { readonly resolve: (id: ControllerId<"process">) => void; readonly reject: (error: unknown) => void };
+}
+
+interface Scheduler {
+  readonly deps: CronDeps;
+  readonly now: () => number;
+  readonly closed: () => boolean;
+  readonly arm: () => void;
+}
+
+function rowFromSpec(spec: JobSpec, prev: JobRow | undefined, now: number): JobRow {
+  return {
+    id: spec.id,
+    schedule: spec.schedule,
+    tz: spec.tz ?? null,
+    command: JSON.stringify(spec.command),
+    catch_up: JSON.stringify(spec.catchUp ?? DEFAULTS.catchUp),
+    max_retries: spec.maxRetries ?? DEFAULTS.maxRetries,
+    backoff_ms: spec.backoffMs ?? DEFAULTS.backoffMs,
+    timeout_ms: spec.timeoutMs ?? DEFAULTS.timeoutMs,
+    next_run: prev?.next_run ?? null,
+    last_run: prev?.last_run ?? null,
+    status: prev?.status ?? "paused",
+    retries: prev?.retries ?? 0,
+    updated_at: now,
+  };
+}
+
+function specFromRow(row: JobRow): JobSpec {
+  return {
+    id: row.id,
+    schedule: row.schedule,
+    command: JSON.parse(row.command) as Command,
+    ...(row.tz === null ? {} : { tz: row.tz }),
+    catchUp: JSON.parse(row.catch_up) as CatchUp,
+    maxRetries: row.max_retries,
+    backoffMs: row.backoff_ms,
+    timeoutMs: row.timeout_ms,
+  };
+}
+
+class JobMachine extends ControllerMachine<"job"> {
+  row: JobRow;
+  schedule: Schedule;
+  /** While true, verb effects only move in-memory state (restoring rows from the db). */
+  silent = false;
+  readonly #cron: Scheduler;
+  readonly #queue: Fire[] = [];
+  readonly #retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  #busy = false;
+  #activeRun: ControllerId<"process"> | null = null;
+  #missed = 0;
+  #skipped = 0;
+
+  constructor(cron: Scheduler, row: JobRow, controllerId: ControllerId<"job">) {
+    const schedule = parseSchedule(row.schedule, row.tz);
+    super(cron.deps.state, {
+      id: controllerId,
+      kind: "job",
+      caps: JOB_CAPS,
+      label: row.id,
+      command: JSON.parse(row.command) as Command,
+      detail: JobMachine.detailOf(row, null, 0, 0),
+    });
+    this.#cron = cron;
+    this.row = row;
+    this.schedule = schedule;
+  }
+
+  static detailOf(row: JobRow, activeRun: ControllerId<"process"> | null, missed: number, skipped: number): JobDetail {
+    return {
+      schedule: row.schedule,
+      nextRun: row.next_run,
+      lastRun: row.last_run,
+      retries: row.retries,
+      catchUp: JSON.parse(row.catch_up) as CatchUp,
+      activeRun,
+      missed,
+      skipped,
+    };
+  }
+
+  get active(): boolean {
+    return this.row.status === "active";
+  }
+
+  #detail(): JobDetail {
+    return JobMachine.detailOf(this.row, this.#activeRun, this.#missed, this.#skipped);
+  }
+
+  /** Commit the current detail with `events`, or with a same-status note when no event explains it. */
+  sync(events: readonly PendingEvent[], note: string): void {
+    const detail = this.#detail();
+    if (events.length === 0) {
+      if (JSON.stringify(detail) === JSON.stringify(this.inspect().detail)) return;
+      const status = this.inspect().status;
+      events = [{ type: "controller.transition", data: { verb: null, from: status, to: status, reason: note, error: null } }];
+    }
+    this.update({ detail, command: JSON.parse(this.row.command) as Command }, events);
+  }
+
+  async persist(patch: Partial<JobRow>): Promise<void> {
+    this.row = { ...this.row, ...patch, updated_at: this.#cron.now() };
+    if (patch.schedule !== undefined || patch.tz !== undefined) this.schedule = parseSchedule(this.row.schedule, this.row.tz);
+    if (!this.silent) await this.#cron.deps.db.jobUpsert(this.row);
+  }
+
+  protected async effect(verb: Verb): Promise<void> {
+    const now = this.#cron.now();
+    if (this.silent) {
+      // Restoring: the row already says what is true; keep next_run for catch-up.
+    } else if (verb === "start") {
+      await this.persist({ status: "active", next_run: this.schedule.next(now) });
+    } else if (verb === "pause") {
+      this.#drop();
+      await this.persist({ status: "paused" });
+    } else if (verb === "resume") {
+      await this.#skipWhilePaused(now);
+      await this.persist({ status: "active", next_run: this.schedule.next(now) });
+    } else {
+      this.#drop();
+      await this.persist({ status: "cancelled" });
+    }
+    this.#cron.arm();
+  }
+
+  /** Fires that came due while paused: recorded `skipped`, never caught up. */
+  async #skipWhilePaused(now: number): Promise<void> {
+    const from = this.row.next_run;
+    if (from === null || from > now) return;
+    const { count, first, last } = firesIn(this.schedule, from, now, SKIPPED_ROWS);
+    if (count === 0) return;
+    const { db, tabId } = this.#cron.deps;
+    for (const at of last) {
+      const key = { job_id: this.row.id, scheduled_for: at, attempt: 0 };
+      if (await db.runClaim({ ...key, lease_tab: tabId, lease_until: now })) await db.runSettle(key, { status: "skipped" });
+    }
+    this.#skipped += count;
+    this.row = { ...this.row, next_run: this.schedule.next(now) };
+    this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[last.length - 1]!, ran: 0 } }], "skipped");
+  }
+
+  #drop(): void {
+    for (const timer of this.#retryTimers) clearTimeout(timer);
+    this.#retryTimers.clear();
+    for (const fire of this.#queue.splice(0)) {
+      fire.started?.reject(new ControllerError("cancelled", this.id, `${this.id} stopped before the run started`));
+    }
+  }
+
+  close(): void {
+    this.#drop();
+  }
+
+  /** Count and enqueue missed fires per catchUp (reopen step 2). */
+  async catchUp(now: number): Promise<void> {
+    const from = this.row.next_run;
+    if (!this.active || from === null || from > now) return;
+    const policy = JSON.parse(this.row.catch_up) as CatchUp;
+    const keep = catchUpCount(policy, Number.MAX_SAFE_INTEGER);
+    const { count, first, last } = firesIn(this.schedule, from, now, Math.max(1, keep));
+    await this.persist({ next_run: this.schedule.next(now) });
+    if (count === 0) return;
+    const ran = catchUpCount(policy, count);
+    const runs = ran === 0 ? [] : last.slice(last.length - ran);
+    this.#missed += count - ran;
+    this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[last.length - 1]!, ran } }], "missed");
+    for (const at of runs) this.enqueue({ scheduledFor: at, attempt: 0, reason: "catch-up" });
+  }
+
+  /** A timer tick: run the latest due slot as a normal (possibly late) fire. */
+  async tick(now: number): Promise<void> {
+    const from = this.row.next_run;
+    if (!this.active || from === null || from > now) return;
+    const { count, first, last } = firesIn(this.schedule, from, now, 1);
+    await this.persist({ next_run: this.schedule.next(now) });
+    if (count === 0) return;
+    if (count > 1) {
+      this.#missed += count - 1;
+      this.sync([{ type: "job.missed", data: { count, firstAt: first!, lastAt: last[0]!, ran: 1 } }], "missed");
+    }
+    this.enqueue({ scheduledFor: last[0]!, attempt: 0, reason: "schedule" });
+  }
+
+  /** Recovery (reopen step 1) for one expired run of this job. */
+  async recover(run: RunRow): Promise<void> {
+    const retry = this.active && run.attempt < this.row.max_retries;
+    const key = { job_id: run.job_id, scheduled_for: run.scheduled_for, attempt: run.attempt };
+    if (!(await this.#cron.deps.db.runSettle(key, { status: retry ? "interrupted" : "failed" }))) return;
+    if (retry) await this.persist({ retries: this.row.retries + 1 });
+    this.sync([{ type: "job.recovered", data: { scheduledFor: run.scheduled_for, outcome: retry ? "retry" : "failed" } }], "recovered");
+    if (retry) this.enqueue({ scheduledFor: run.scheduled_for, attempt: run.attempt + 1, reason: "retry" }, true);
+  }
+
+  enqueue(fire: Fire, front = false): void {
+    if (fire.reason === "schedule" && this.#queue.some((f) => f.reason === "schedule")) {
+      // One scheduled fire waits behind a long run; later ones are missed, not stacked.
+      this.#missed++;
+      return;
+    }
+    if (front) this.#queue.unshift(fire);
+    else this.#queue.push(fire);
+    void this.#pump();
+  }
+
+  async #pump(): Promise<void> {
+    if (this.#busy || this.#cron.closed()) return;
+    const fire = this.#queue.shift();
+    if (fire === undefined) return;
+    if (fire.reason !== "manual" && !this.active) return this.#pump();
+    this.#busy = true;
+    const { db, tabId, exec } = this.#cron.deps;
+    const now = this.#cron.now();
+    const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    let proc: Process;
+    try {
+      // The PK (job_id, scheduled_for, attempt) makes this idempotent across tabs and reloads.
+      const claimed = await db.runClaim({ ...key, lease_tab: tabId, lease_until: now + this.row.timeout_ms + (this.#cron.deps.leaseMarginMs ?? 30_000) });
+      if (!claimed || this.#cron.closed()) {
+        this.#busy = false;
+        fire.started?.reject(new ControllerError("invalid-transition", this.id, `run ${fire.scheduledFor}#${fire.attempt} of ${this.id} was already claimed`));
+        return this.#pump();
+      }
+      proc = exec(JSON.parse(this.row.command) as Command, { parent: this.id, timeoutMs: this.row.timeout_ms, reject: false, label: `job ${this.row.id}` });
+    } catch (error) {
+      this.#busy = false;
+      fire.started?.reject(error);
+      return this.#pump();
+    }
+    this.#activeRun = proc.id;
+    this.row = { ...this.row, last_run: Math.max(this.row.last_run ?? fire.scheduledFor, fire.scheduledFor) };
+    this.sync([{ type: "job.fired", data: { scheduledFor: fire.scheduledFor, run: proc.id, attempt: fire.attempt, reason: fire.reason } }], "fired");
+    fire.started?.resolve(proc.id);
+    proc.then(
+      (result) => void this.#settle(fire, proc, result),
+      () => void this.#settle(fire, proc, null),
+    );
+  }
+
+  async #settle(fire: Fire, proc: Process, result: ExecResult | null): Promise<void> {
+    if (this.#cron.closed()) return;
+    const { db } = this.#cron.deps;
+    const key = { job_id: this.row.id, scheduled_for: fire.scheduledFor, attempt: fire.attempt };
+    const exitCode = result?.exitCode ?? null;
+    const ok = exitCode === 0 && proc.inspect().status !== "cancelled";
+    const retired = isTerminal(this.inspect().status);
+    const status = ok ? "succeeded" : retired ? "interrupted" : "failed";
+    try {
+      await db.runSettle(key, { status, exit_code: exitCode });
+      const retry = !ok && !retired && this.active && fire.attempt < this.row.max_retries;
+      if (ok && this.row.retries !== 0) await this.persist({ retries: 0 });
+      if (retry) await this.persist({ retries: this.row.retries + 1 });
+      this.#activeRun = null;
+      this.sync([{ type: "job.settled", data: { scheduledFor: fire.scheduledFor, outcome: ok ? "succeeded" : "failed", exitCode } }], "settled");
+      if (retry) {
+        const timer = setTimeout(() => {
+          this.#retryTimers.delete(timer);
+          this.enqueue({ scheduledFor: fire.scheduledFor, attempt: fire.attempt + 1, reason: "retry" });
+        }, this.row.backoff_ms * 2 ** fire.attempt);
+        this.#retryTimers.add(timer);
+      }
+    } finally {
+      this.#busy = false;
+      void this.#pump();
+    }
+  }
+}
+
+export function createCron(deps: CronDeps): CronRuntime {
+  const now = deps.now ?? Date.now;
+  const origin: Origin = deps.origin ?? "local";
+  /** Current incarnation per job id. A retired job revived by register gets a fresh controller id. */
+  const jobs = new Map<string, JobMachine>();
+  const byController = new Map<ControllerId, JobMachine>();
+  const facades = new WeakMap<JobMachine, Job>();
+  const noStart = new Set<string>();
+  const generations = new Map<string, number>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  let opened = false;
+  let chain: Promise<void> = Promise.resolve();
+  let onVisible: (() => void) | null = null;
+
+  /** Scheduler work (open, ticks) runs one at a time. */
+  const serial = (work: () => Promise<void>): Promise<void> => {
+    const next = chain.then(work);
+    chain = next.catch(() => {});
+    return next;
+  };
+
+  const arm = (): void => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (closed || !opened) return;
+    let due = Infinity;
+    for (const job of jobs.values()) if (job.active && job.row.next_run !== null) due = Math.min(due, job.row.next_run);
+    if (due === Infinity) return;
+    timer = setTimeout(() => void tick(), Math.min(MAX_DELAY, Math.max(0, due - now())));
+  };
+
+  const scheduler: Scheduler = { deps, now, closed: () => closed, arm };
+
+  const recoverExpired = async (): Promise<void> => {
+    for (const run of await deps.db.runsExpired()) {
+      const job = jobs.get(run.job_id);
+      if (job) await job.recover(run);
+      else await deps.db.runSettle(run, { status: "failed" });
+    }
+  };
+
+  const tick = (): Promise<void> =>
+    serial(async () => {
+      if (closed) return;
+      await recoverExpired();
+      const t = now();
+      for (const job of [...jobs.values()]) await job.tick(t);
+      arm();
+    });
+
+  const adopt = (row: JobRow): JobMachine => {
+    const generation = (generations.get(row.id) ?? 0) + 1;
+    generations.set(row.id, generation);
+    const id: ControllerId<"job"> = generation === 1 ? `job:${row.id}` : `job:${row.id}~${generation}`;
+    const job = new JobMachine(scheduler, row, id);
+    const prev = jobs.get(row.id);
+    if (prev) byController.delete(prev.id);
+    jobs.set(row.id, job);
+    byController.set(id, job);
+    return job;
+  };
+
+  /** Bring a stored row back as a controller in the row's status, without rewriting the row. */
+  const restore = async (row: JobRow): Promise<void> => {
+    const job = adopt(row);
+    job.silent = true;
+    try {
+      if (row.status === "cancelled") await job.cancel("restore");
+      else {
+        await job.start("restore");
+        if (row.status === "paused") await job.pause("restore");
+      }
+    } finally {
+      job.silent = false;
+    }
+  };
+
+  const facade = (job: JobMachine): Job => {
+    const known = facades.get(job);
+    if (known) return known;
+    const control = (verb: Verb) => async (reason?: string): Promise<Snapshot<"job">> => {
+      const op: Op = reason === undefined ? { op: "control", verb, target: job.id } : { op: "control", verb, target: job.id, reason };
+      await deps.dispatch(envelope(op, origin, now()));
+      return job.inspect();
+    };
+    const made: Job = {
+      id: job.id,
+      kind: "job",
+      caps: job.caps,
+      start: control("start"),
+      pause: control("pause"),
+      resume: control("resume"),
+      cancel: control("cancel"),
+      inspect: job.inspect,
+      observe: job.observe,
+      run: async () => {
+        const { target } = await deps.dispatch(envelope({ op: "cron.run", id: job.row.id }, origin, now()));
+        const proc = target === null ? undefined : deps.state.get(target as ControllerId<"process">);
+        if (!proc) throw new ControllerError("not-found", job.id, `run of ${job.id} has no process`);
+        return proc.inspect();
+      },
+      history: (limit = 50) => deps.db.runHistory(job.row.id, limit),
+    };
+    facades.set(job, made);
+    return made;
+  };
+
+  const lookup = (id: string): JobMachine => {
+    const job = jobs.get(id);
+    if (!job) throw new ControllerError("not-found", `job:${id}`, `no job ${id}`);
+    return job;
+  };
+
+  const handleRegister = async (op: Extract<Op, { readonly op: "cron.register" }>, env: OpEnvelope): Promise<ControllerId> => {
+    const spec = op.spec;
+    parseSchedule(spec.schedule, spec.tz); // reject a bad schedule before touching anything
+    const start = !noStart.delete(env.id);
+    const live = jobs.get(spec.id);
+    if (live && !isTerminal(live.inspect().status)) {
+      const row = rowFromSpec(spec, live.row, now());
+      await live.persist({ ...row, next_run: live.active ? parseSchedule(row.schedule, row.tz).next(now()) : live.row.next_run });
+      live.sync([], "cron.register");
+      if (start && live.inspect().status === "idle") await live.start("cron.register");
+      arm();
+      return live.id;
+    }
+    const stored = live?.row ?? (await deps.db.jobGet(spec.id));
+    const row = rowFromSpec(spec, stored, now());
+    const fresh: JobRow = { ...row, status: "paused", next_run: parseSchedule(row.schedule, row.tz).next(now()), retries: 0 };
+    await deps.db.jobUpsert(fresh);
+    const job = adopt(fresh);
+    if (start) await job.start("cron.register");
+    return job.id;
+  };
+
+  const handleRun = async (op: Extract<Op, { readonly op: "cron.run" }>): Promise<ControllerId> => {
+    const job = lookup(op.id);
+    if (isTerminal(job.inspect().status)) throw new ControllerError("invalid-transition", job.id, `cannot run ${job.id}: it is ${job.inspect().status}`);
+    return new Promise<ControllerId<"process">>((resolve, reject) => {
+      job.enqueue({ scheduledFor: now(), attempt: 0, reason: "manual", started: { resolve, reject } });
+    });
+  };
+
+  const control = async (op: Extract<Op, { readonly op: "control" }>): Promise<ControllerId> => {
+    const job = byController.get(op.target) ?? jobs.get(op.target.slice("job:".length));
+    if (!job) throw new ControllerError("not-found", op.target, `${op.target} is not a job`);
+    await job[op.verb](op.reason);
+    arm();
+    return job.id;
+  };
+
+  const controller: CronController = {
+    register: async (input: JobInput, options?: { readonly start?: boolean }): Promise<Job> => {
+      const spec: JobSpec = { ...input, command: toCommand(input.command) };
+      const env = envelope({ op: "cron.register", spec }, origin, now());
+      if (options?.start === false) noStart.add(env.id);
+      try {
+        await deps.dispatch(env);
+      } finally {
+        noStart.delete(env.id);
+      }
+      return facade(lookup(spec.id));
+    },
+    get: (id) => {
+      const job = jobs.get(id);
+      return job ? facade(job) : undefined;
+    },
+    list: () => [...jobs.values()].map(facade),
+    remove: async (id) => {
+      const job = jobs.get(id);
+      if (job && !isTerminal(job.inspect().status)) await facade(job).cancel("remove");
+      job?.close();
+      jobs.delete(id);
+      if (job) byController.delete(job.id);
+      await deps.db.jobDelete(id);
+    },
+    export: async () => (await deps.db.jobList()).map(specFromRow),
+    observe: (listener) => {
+      let last = "";
+      const emit = (): void => {
+        const snaps = [...jobs.values()].map((j) => j.inspect());
+        const key = snaps.map((s) => `${s.id}@${s.rev}`).join(",");
+        if (key === last) return;
+        last = key;
+        listener(snaps);
+      };
+      return deps.state.subscribe(emit);
+    },
+  };
+
+  return {
+    controller,
+    handlers: { "cron.register": handleRegister, "cron.run": handleRun },
+    control,
+    open: () =>
+      serial(async () => {
+        if (closed) return;
+        for (const row of await deps.db.jobList()) {
+          const live = jobs.get(row.id);
+          if (!live || isTerminal(live.inspect().status)) {
+            if (!live || row.status !== "cancelled") await restore(row);
+          }
+        }
+        opened = true;
+        await recoverExpired(); // 1
+        const t = now();
+        for (const job of [...jobs.values()]) await job.catchUp(t); // 2
+        arm(); // 3
+        const doc = (globalThis as { document?: Document }).document;
+        if (doc && onVisible === null) {
+          onVisible = () => {
+            if (doc.visibilityState === "visible") wake();
+          };
+          doc.addEventListener("visibilitychange", onVisible);
+        }
+      }),
+    wake,
+    close: () => {
+      closed = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      for (const job of jobs.values()) job.close();
+      const doc = (globalThis as { document?: Document }).document;
+      if (doc && onVisible) doc.removeEventListener("visibilitychange", onVisible);
+      onVisible = null;
+    },
+  };
+
+  function wake(): void {
+    void tick();
+  }
+}
