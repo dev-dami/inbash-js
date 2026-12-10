@@ -28,6 +28,11 @@ Planned design:
    spawn = claim + `mv $C/inbN $C/<id>` (keeps per-run dir names, so a late reply can never land in the next run's dir) + su. After EXIT, in the background:
    kill relay, IPC clean, find, rm $C/<id> $S/<id>.*, re-provision (new q inode drops any bytes a run left in the pipe), then free the claim. The relay reads the run id from $U/inbN.
 
+# SEC-a5 (items 5 and 4 done; item 6 dropped)
+Decided (lead): item 6 (warm uid pool) DROPPED: spawn overhead is already +170 ms (target < 400 ms) after the cgroup change; SEC-a4-item6-wip.patch deleted.
+5: relay PEND=4 in-flight markers ($S/<id>.<pid>.dd, truncated by the reader on the reply); /tmp size=64m, /tmp/inbash its own 64m tmpfs, each channel $C/<id> its own 24m tmpfs (guest kernel has no CONFIG_TMPFS_QUOTA, so per-uid quota was not possible).
+4: Dockerfile asserts no world-writable non-sticky file/dir on / -xdev; ufind() deletes the uid's files on / /tmp /dev/shm /dev/mqueue with find -P -xdev (nice'd).
+
 # SEC-a4 handoff (items 1, 2, 3 done and committed; 6, 5, 4 remain)
 Done [observed, sec.test.ts 11/11]: 1 in-band FIFO request (no /proc/<pid>/fd/7), 2 cgroup2 inbN pids.max 128 + cgroup.kill + quarantine + ulimit -u 128 -n 256, 3 SysV/mqueue cleanup.
 Spawn overhead after item 2 (sweep gone from the EXIT path) [observed, 5 runs]: +106, +231, +330, +195, +170 ms (before: +1578..+1846). Target < 400 ms already met; item 6 is optional perf.

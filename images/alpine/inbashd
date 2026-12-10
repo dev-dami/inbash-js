@@ -68,6 +68,8 @@ SEQ0=1000000000
 # uid that still has processes after it is quarantined ($U/inbN = "q <id>": never
 # reassigned, its files left alone). The su string also sets ulimit -u 128 -n 256.
 G=/sys/fs/cgroup
+# Size caps (tmpfs): /tmp and $D 25% of RAM each (inittab), each run's channel $C/<id> CSZ (> MAX).
+CSZ=12m
 
 umask 077
 stty raw -echo 2>/dev/null
@@ -158,8 +160,8 @@ watch() {
     # /dev/mqueue) go before $u is reused (after EXIT: off the latency path). Its
     # private TMPDIR is $C/<id>/tmp.
     ipcclean "$((10000 + ${u#inb}))"
-    find /tmp /var/tmp /dev/shm /dev/mqueue -xdev -user "$((10000 + ${u#inb}))" -delete 2>/dev/null
-    rm -rf "$C/$id" "$S/$id".* "$U/$u"
+    ufind -user "$((10000 + ${u#inb}))"
+    umount -l "$C/$id" 2>/dev/null; rm -rf "$C/$id" "$S/$id".* "$U/$u"
   fi
   sleep 60; rm -rf "$d"
 }
@@ -212,6 +214,14 @@ ipcclean() {
   [ $# -eq 0 ] || ipcrm "$@" 2>/dev/null
 }
 
+# Delete every file matching the find test "$@" (a uid) on the rootfs and the
+# writable mounts (/tmp, /dev/shm, /dev/mqueue): -P never follows a symlink (a
+# planted link is removed itself, its target is untouched), -xdev stays off /proc,
+# /sys, /dev and other runs' channels. nice'd: it runs after EXIT, off the latency path.
+ufind() {
+  nice -n 10 find -P / /tmp /dev/shm /dev/mqueue -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o "$@" -delete 2>/dev/null
+}
+
 # Real uid of pid $1 into $ou (empty if gone).
 owner() {
   ou= a=
@@ -226,9 +236,14 @@ owner() {
 # short copy is dropped. The pid must belong to the run's uid (it names the reply
 # files and the wake signal), checked before and after the copy (pid reuse). A
 # malformed line only garbles this run's own requests (attribution is by channel).
+# At most PEND (4) requests of a run are in flight: $S/<id>.<pid>.dd (dd's stderr,
+# non-empty) marks one from staging until the reader truncates it on the reply.
+# A 5th waits here unread (the CLI blocks on the FIFO, its run's other CLIs on the
+# flock); other runs are unaffected. Truncated markers are removed in batches.
+PEND=4
 relay() {
   exec 0<>"$C/$1/q" 3>&- 4>&- 5>&- 8>&-
-  while read -r t n x; do
+  while pend "$1"; read -r t n x; do
     case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
     [ -z "$x" ] && [ ${#n} -le 8 ] && [ "$n" -le $MAX ] && [ "$n" -gt 0 ] || continue
     owner "$t"; [ "$ou" = "$2" ] || continue
@@ -238,6 +253,18 @@ relay() {
     owner "$t"
     if [ "$ou" != "$2" ] || [ "$b" != "$n" ]; then rm -f "$s" "$s.dd"; continue; fi
     echo "$t $b $1 $2" 1<>"$Q"
+  done
+}
+# Wait (fork-free) until run $1 has fewer than PEND requests in flight.
+pend() {
+  while :; do
+    pn=0 pe=0
+    for f in "$S/$1".*.dd; do
+      if [ -s "$f" ]; then pn=$((pn + 1)); elif [ -f "$f" ]; then pe=$((pe + 1)); fi
+    done
+    [ $pe -ge 32 ] && for f in "$S/$1".*.dd; do [ -s "$f" ] || rm -f "$f"; done
+    [ $pn -lt $PEND ] && return 0
+    read -t 0.05 -r _ <> "$D/sleep.fifo"
   done
 }
 
@@ -270,8 +297,10 @@ do_run() {
     pick "$1" || { emit ERR "$1" "$(b64 'no free user')"; return; }
     c=$C/$1
     rm -rf "$c"
-    if ! { mkdir -m 750 "$c" && chgrp "$u" "$c" && chmod 2750 "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 620 "$c/q" && mkfifo -m 660 "$c/w"; }; then
-      emit ERR "$1" "$(b64 'cannot make channel')"; rm -rf "$c" "$U/$u"; return
+    # The channel is the run's own tmpfs (size $CSZ): filling its TMPDIR or staged
+    # values only starves this run's replies, never /tmp, $D or another run.
+    if ! { mkdir -m 700 "$c" && mount -t tmpfs -o "size=$CSZ,mode=2750,uid=0,gid=$((10000 + ${u#inb}))" tmpfs "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 620 "$c/q" && mkfifo -m 660 "$c/w"; }; then
+      emit ERR "$1" "$(b64 'cannot make channel')"; umount "$c" 2>/dev/null; rm -rf "$c" "$U/$u"; return
     fi
     s=$c/cmd.sh
   else
@@ -345,6 +374,8 @@ reader() {
         [ $left -gt 0 ] && dd of="${dir:-/dev/null}${dir:+/$p.res}" bs=65536 iflag=fullblock,count_bytes count=$left 2>/dev/null
       fi
       [ -n "$dir" ] && echo "$st $left" > "$dir/$p.n"
+      # Relay reply: the request is no longer in flight (truncate its marker, no fork).
+      [ -n "$dir" ] && [ -n "$pu" ] && [ -f "$S/$sc.$sp.dd" ] && : > "$S/$sc.$sp.dd"
       umask 077
       [ -n "$dir" ] || continue
       if [ -z "$pu" ]; then
@@ -385,7 +416,7 @@ writer() {
         printf '%s\0' "$c"
         dd bs=65536 iflag=count_bytes count="$n" <&4 2>/dev/null
       } 4<"$S/$c.$t"
-      rm -f "$S/$c.$t" "$S/$c.$t.dd"
+      rm -f "$S/$c.$t"   # $S/$c.$t.dd stays: the in-flight marker (relay's PEND)
     fi
     i=$((i + 1))
     [ $i -ge 64 ] && { i=0; prune; }
@@ -442,7 +473,8 @@ do_reap() {
     if ukill "${x##*/}"; then set -- "$@" -o -user "$((10000 + ${x##*/inb}))"; else qs="$qs ${x##*/}"; fi
   done
   for x in "$@"; do case $x in -*) ;; *) ipcclean "$x";; esac; done
-  if [ $# -gt 0 ]; then shift; find /tmp /var/tmp /dev/shm /dev/mqueue -xdev \( "$@" \) -delete 2>/dev/null; fi
+  if [ $# -gt 0 ]; then shift; ufind \( "$@" \); fi
+  for x in "$C"/*; do [ -d "$x" ] && umount -l "$x" 2>/dev/null; done
   rm -rf "$P"/* "$R"/* "$D"/put/* "$C"/* "$S"/* "$T"/* "$U"/*
   for x in $qs; do echo "q reap" > "$U/$x"; echo "quarantine $x: processes survived reap" >&2; done
   emit ACK reap

@@ -194,8 +194,8 @@ describe("SEC-a2: /tmp and /proc isolation", () => {
     expect(a.stdout.trim().split("\n")).toEqual(["tmp:1", "tmpdir:1", "lsdir:1", "own:0", "proc:1", "0", "cmdline:1", "1", "-rw-------"]);
     await app("touch /tmp/secgo");
     expect((await b.exit).exitCode).toBe(0);
-    // Both runs ended: their /tmp files and private TMPDIRs are gone.
-    const after = await app(`ls /tmp/secb2.x /tmp/seca2.x 2>/dev/null | wc -l; [ -e ${tmpB} ]; echo tmpB:$?; rm -f /tmp/secgo`);
+    // Both runs ended: their /tmp files and private TMPDIRs are gone (after the uid sweep).
+    const after = await app(`i=0; while [ -e ${tmpB} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; ls /tmp/secb2.x /tmp/seca2.x 2>/dev/null | wc -l; [ -e ${tmpB} ]; echo tmpB:$?; rm -f /tmp/secgo`);
     expect(after.stdout.trim().split("\n")).toEqual(["0", "tmpB:1"]);
   }, 120_000);
 });
@@ -271,6 +271,88 @@ describe("SEC-a: cleanup and cost", () => {
     );
     expect(r.stdout.trim().split("\n")).toEqual(["0", "0", "0"]);
   }, 60_000);
+
+  it("files the run left outside /tmp are deleted at run end; a planted symlink is removed, never followed", async () => {
+    await app("echo keep > /etc/secvictim; chmod 644 /etc/secvictim");
+    const a = await agent(
+      [
+        "id -u",
+        "echo x > /var/tmp/secleft; mkdir /var/tmp/secd; echo y > /var/tmp/secd/f",
+        "ln -s /etc/secvictim /tmp/seclnk; ln -s /etc /var/tmp/secdirlnk",
+        "ls -d /var/tmp/secleft /var/tmp/secd/f /tmp/seclnk /var/tmp/secdirlnk | wc -l",
+      ].join("\n"),
+    );
+    const [uid, n] = a.stdout.trim().split("\n");
+    expect(n).toBe("4");
+    const u = `inb${Number(uid) - 10000}`;
+    const r = await app(
+      `i=0; while [ -e /tmp/inbash/uid/${u} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; ` +
+        "for f in /var/tmp/secleft /var/tmp/secd /tmp/seclnk /var/tmp/secdirlnk; do [ -e $f ] || [ -L $f ]; echo $?; done; " +
+        "cat /etc/secvictim; [ -s /etc/passwd ]; echo passwd:$?; rm -f /etc/secvictim",
+    );
+    expect(r.stdout.trim().split("\n")).toEqual(["1", "1", "1", "1", "keep", "passwd:0"]);
+  }, 60_000);
+
+  it("PEND: a run has at most 4 RPCs in flight; a 5th waits, and another run's RPC is not starved", async () => {
+    calls.length = 0;
+    let open = (): void => {};
+    gates.set("gp", new Promise<void>((res) => (open = res)));
+    const a = m.guest.spawn({
+      id: "secp",
+      trust: "agent",
+      command: script("for i in 1 2 3 4 5 6; do inbash store get ns gp >/dev/null & done; wait; echo all-done"),
+    });
+    let aOut = "";
+    a.onOutput((s, bytes) => {
+      if (s === "stdout") aOut += Buffer.from(bytes).toString();
+    });
+    const gp = (): number => calls.filter((c) => "key" in c.rpc && c.rpc.key === "gp").length;
+    const t0 = Date.now();
+    while (gp() < 4 && Date.now() - t0 < 30_000) await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 3000));
+    expect(gp()).toBe(4);
+    const b = await agent("inbash store get ns kq; echo rc=$?");
+    expect(b.stdout).toContain("key=kq");
+    expect(b.stdout).toContain("rc=0");
+    open();
+    expect((await a.exit).exitCode).toBe(0);
+    expect(aOut).toContain("all-done");
+    expect(gp()).toBe(6);
+    gates.delete("gp");
+  }, 90_000);
+
+  it("tmpfs caps: /tmp and $D 25% of RAM, a run's channel 12m; a run that fills /tmp and its TMPDIR does not starve another run", async () => {
+    await app("rm -f /tmp/secgo3");
+    const a = m.guest.spawn({
+      id: "secf",
+      trust: "agent",
+      command: script(
+        // fallocate in 4m steps until ENOSPC (dd of 64m through v86 is too slow).
+        'i=0; while fallocate -l 4m /tmp/secfill.$i 2>/dev/null; do i=$((i+1)); done; ' +
+          'i=0; while fallocate -l 4m "$TMPDIR/fill.$i" 2>/dev/null; do i=$((i+1)); done; ' +
+          'df -k /tmp "$TMPDIR" /tmp/inbash | awk \'NR>1{print $2}\'; echo filled; while [ ! -e /tmp/secgo3 ]; do sleep 0.2; done',
+      ),
+    });
+    let aOut = "";
+    a.onOutput((s, bytes) => {
+      if (s === "stdout") aOut += Buffer.from(bytes).toString();
+    });
+    const t0 = Date.now();
+    while (!aOut.includes("filled") && Date.now() - t0 < 60_000) await new Promise((r) => setTimeout(r, 100));
+    const [tmpK, chanK, dK, filled] = aOut.trim().split("\n");
+    expect(filled).toBe("filled");
+    expect(Number(tmpK)).toBeLessThan(40_000);
+    expect(chanK).toBe("12288");
+    expect(Number(dK)).toBeLessThan(40_000);
+    const b = await agent('inbash store get ns kf; echo rc=$?; echo z > "$TMPDIR/z" && echo tmpdir-ok');
+    expect(b.stdout).toContain("key=kf");
+    expect(b.stdout).toContain("rc=0");
+    expect(b.stdout).toContain("tmpdir-ok");
+    await app("touch /tmp/secgo3");
+    expect((await a.exit).exitCode).toBe(0);
+    const after = await app("i=0; while [ -e /tmp/inbash/c/secf ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; ls /tmp/secfill.* 2>/dev/null | wc -l; rm -f /tmp/secgo3");
+    expect(after.stdout.trim()).toBe("0");
+  }, 120_000);
 
   it("su overhead per spawn (reported)", async () => {
     await agent("true");
