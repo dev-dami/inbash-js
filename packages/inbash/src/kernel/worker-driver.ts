@@ -51,7 +51,10 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
   let worker: Worker | null = null;
   let booted = false;
   let destroyed = false;
+  /** Set when the worker errors (`error` / `messageerror`): every later call fails with it. */
+  let dead: Error | null = null;
   let nextId = 1;
+  const downListeners = new Set<(error: Error) => void>();
   const pending = new Map<number, { resolve: (value: ArrayBuffer | undefined) => void; reject: (error: Error) => void }>();
   const listeners = new Set<(chunk: string) => void>();
   const bulkListeners = new Set<(bytes: Uint8Array) => void>();
@@ -85,21 +88,37 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
     w.addEventListener("message", onMessage);
     w.addEventListener("error", (event) => {
       event.preventDefault();
-      failAll(new Error(`v86 worker failed: ${event.message || "could not load v86.worker.js"}`));
+      die(new Error(`v86 worker failed: ${event.message || "could not load v86.worker.js"}`));
     });
-    w.addEventListener("messageerror", () => failAll(new Error("v86 worker: message could not be deserialized")));
+    w.addEventListener("messageerror", () => die(new Error("v86 worker: message could not be deserialized")));
     return w;
+  };
+
+  /** The worker is gone: reject what is pending and everything later; tell onDown listeners once. */
+  const die = (error: Error): void => {
+    if (dead !== null || destroyed) return;
+    dead = error;
+    failAll(error);
+    const w = worker;
+    worker = null;
+    w?.terminate();
+    // Before boot resolved, boot's own rejection carries the error; after, nobody else would.
+    if (!booted) return;
+    for (const listener of [...downListeners]) listener(error);
+    downListeners.clear();
   };
 
   const request = (w: Worker, msg: ToWorker, transfer: Transferable[] = []): Promise<ArrayBuffer | undefined> =>
     new Promise((resolve, reject) => {
       if (!("id" in msg)) throw new Error("request needs an id");
+      if (dead !== null) return reject(dead);
       pending.set(msg.id, { resolve, reject });
       w.postMessage(msg, transfer);
     });
 
   const call = (method: "halt" | "run" | "saveState"): Promise<ArrayBuffer | undefined> => {
     if (destroyed) return Promise.reject(new KernelError("destroyed", "kernel driver destroyed"));
+    if (dead !== null) return Promise.reject(dead);
     if (worker === null || !booted) return Promise.reject(new KernelError("boot-timeout", "kernel not booted"));
     return request(worker, { t: "call", id: nextId++, method });
   };
@@ -109,6 +128,7 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
     destroyed = true;
     listeners.clear();
     bulkListeners.clear();
+    downListeners.clear();
     const w = worker;
     worker = null;
     if (w === null) return;
@@ -184,6 +204,7 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
     destroy,
     serialWrite: (data) => {
       if (destroyed) throw new KernelError("destroyed", "kernel driver destroyed");
+      if (dead !== null) throw dead;
       if (worker === null || !booted) throw new KernelError("boot-timeout", "kernel not booted");
       worker.postMessage({ t: "serial", data } satisfies ToWorker);
     },
@@ -197,6 +218,16 @@ export function createWorkerDriver(options: { readonly wasmUrl?: string }): Kern
       bulkListeners.add(listener);
       return () => {
         bulkListeners.delete(listener);
+      };
+    },
+    onDown: (listener): Unsubscribe => {
+      if (dead !== null && booted) {
+        queueMicrotask(() => listener(dead!));
+        return () => {};
+      }
+      downListeners.add(listener);
+      return () => {
+        downListeners.delete(listener);
       };
     },
     saveState: async () => {

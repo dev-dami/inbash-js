@@ -64,6 +64,12 @@ export interface KernelDriver {
   readonly onBulk: (listener: (bytes: Uint8Array) => void) => Unsubscribe;
   /** v86 `save_state()`: whole machine, RAM and initramfs included (~56 MB @128 MB). */
   readonly saveState: () => Promise<ArrayBuffer>;
+  /**
+   * The emulator died on its own (the v86 worker crashed): called once, with the cause.
+   * Every later call rejects (serialWrite throws) with that error. Optional: the
+   * in-process driver cannot die apart from the page.
+   */
+  readonly onDown?: (listener: (error: Error) => void) => Unsubscribe;
 }
 
 export type KernelDriverFactory = () => KernelDriver | Promise<KernelDriver>;

@@ -13,7 +13,7 @@
  * restore, ~330 ms + SQLite open), then runs cron recovery. In-flight follower
  * controllers fail with ControllerError("leader-lost").
  */
-import { ControllerError, isTerminal, type Controller, type ControllerId } from "../core/controller.ts";
+import { ControllerError, isTerminal, serializeError, type Controller, type ControllerId } from "../core/controller.ts";
 import { defaultOnError, matches, type EventStream, type RuntimeEvent } from "../core/events.ts";
 import { createDispatch, envelope, type Dispatch, type Json, type Op, type OpHandlers, type OpName, type OpResult, type RequestSpec } from "../core/ops.ts";
 import { createState, type RuntimeState } from "../core/state.ts";
@@ -102,6 +102,16 @@ class Machine extends MachineController {
       { type: "machine.phase", data: { phase: "fetching-image", detail: `${fetched}/${total} bytes` } },
     ]);
   };
+
+  /** The emulator died on its own (driver `onDown`): failed, code machine-down. Returns false if already terminal. */
+  crashed(error: Error): boolean {
+    const cause = new ControllerError("machine-down", this.id, `the machine is down: ${error.message}`);
+    return (
+      this.finish("failed", serializeError(cause), { detail: { ...this.inspect().detail, phase: "down" } }, [
+        { type: "machine.phase", data: { phase: "down", detail: error.message } },
+      ]) !== null
+    );
+  }
 }
 /** Events kept in the SQLite `events` table when `events.persist` is unset. */
 const DEFAULT_PERSIST = 10_000;
@@ -193,7 +203,7 @@ export function create(options: BootOptions = {}): Runtime {
     role,
     network: guestNetwork ?? { mode: "gateway" },
     gate,
-    kernel: options.kernel ?? v86Driver(),
+    kernel: watchKernel(options.kernel ?? v86Driver()),
     image: (signal) => loadImage(options.image, { signal, onProgress: machine.imageProgress }),
     prepare: async () => {
       await openDb();
@@ -202,6 +212,24 @@ export function create(options: BootOptions = {}): Runtime {
     cron: { open: late.open, wake: late.wake, close: late.close },
     onError,
   });
+
+  // A driver that dies after boot (v86 worker crash): settle live processes machine-down,
+  // stop cron, kill the gate (later spawns reject machine-down) and fail the machine.
+  function watchKernel(kernel: KernelDriverFactory | { readonly guest: Guest }): KernelDriverFactory | { readonly guest: Guest } {
+    if (typeof kernel !== "function") return kernel;
+    return async () => {
+      const driver = await kernel();
+      driver.onDown?.((error) => {
+        if (isTerminal(machine.inspect().status)) return;
+        exec.machineDown(`the machine is down: ${error.message}`);
+        cron.close();
+        gate.close("shutdown");
+        gate.kill();
+        machine.crashed(error);
+      });
+      return driver;
+    };
+  }
 
   const notWired = (): never => {
     throw new Error("runtime handlers are not wired yet");
