@@ -73,11 +73,40 @@ These facts come from the spike [observed]. The rootfs lives entirely in the ini
   | Raw serial | ~181 KiB/s on the wire |
   | hvc0, `dd` 64 KiB writes, guest side | 1 MiB in 0.79-0.86 s |
   | End to end, 1 MiB stdout (kernel test) | 4.6-5.3 s, of which 2-3 s is the test's `tr` producer |
-- **Trust boundary:** the guest is untrusted. Any guest process can open `/tmp/inbash/out.fifo` or `/dev/hvc0` and forge frames: `RPC` with any `from`, `EXIT`, `PID`, `ACK` or `OUT` for another process id, or hold `bulk.lock`. The host therefore parses every frame defensively (bulk header and frame lengths bounded, bulk numeric fields checked, frames for unknown ids dropped). RPC authorisation is host-side: each RPC becomes an Op that goes through policy, and `from` is used only to attribute the Op (origin `guest:<id>`), never to grant privileges. A forged frame can at worst garble output or exit status of processes inside the same guest, which code in that guest could do anyway.
+- **Trust boundary (BUILT today; §11 replaces it after card SEC):** the guest is untrusted. Any guest process can open `/tmp/inbash/out.fifo` or `/dev/hvc0` and forge frames: `RPC` with any `from`, `EXIT`, `PID`, `ACK` or `OUT` for another process id, or hold `bulk.lock`. The host therefore parses every frame defensively (bulk header and frame lengths bounded, bulk numeric fields checked, frames for unknown ids dropped). RPC authorisation is host-side: each RPC becomes an Op that goes through policy, and `from` is used only to attribute the Op (origin `guest:<id>`), never to grant privileges. A forged frame can at worst garble output or exit status of processes inside the same guest, which code in that guest could do anyway.
 - **Guest to host:** the `inbash` CLI in the image (`inbash store get|set|list`, `inbash fetch`) sends `RPC` frames. The host turns each into an Op, so it passes through policy and appears in the event stream. 9p is not used in v1.
   K-RPC: requests and replies may each be up to 8 MiB of JSON (`MAX_RPC_BYTES`), enforced on both sides. A request goes on the bulk channel as `\x1eINB1 RPC <n> <len>\n` plus `<len>` raw JSON bytes, written under `bulk.lock` like `OUT`, so two processes' requests never interleave and the host assembles each frame whole (no per-`n` reassembly). The CLI keeps values in temp files and passes them to jq with `--slurpfile`/`--rawfile`, because one argv string is capped at 128 KiB. It refuses an over-limit value or request itself (`exit 2`, nothing sent). The host answers an over-limit `RPC` header with a `too-large` error and resyncs. The legacy serial form `RPC <n> <b64>` is still accepted. Replies of up to 3000 base64 chars stay one `RES` line. Longer replies go as `RESC <n> <len> <last>\n<len base64 bytes>`, 32 KiB per chunk, one chunk in flight until the agent's `ACK r<n>`, so the guest tty backlog stays bounded. The agent reads each chunk with `dd bs=<len> count=1 iflag=fullblock`, because sh `read` takes one byte per syscall (~4 KiB/s), and renames `rpc/<n>.part` to `<n>.res` on the last chunk. A reply over the limit becomes a `too-large` error on the host (and on the agent too, if it ever gets one). Why bulk for requests and serial for replies: the driver has no host-to-guest bulk path, and hvc0 moves requests at MiB/s where serial base64 lines would manage ~136 KiB/s. Measurements [observed, K-RPC kernel test]: `inbash store set` of 300 KB random data as base64 (405 KB) takes 7.9 s end to end, and a 1 MiB `store get` reply takes 12.1 s (85 KiB/s). A profile shows the guest's jq passes take most of the set time (about 0.5 s to start plus about 2-3 s per pass over 400 KB, four passes); the hvc0 transfer itself takes well under 1 s. Folding these into one jq pass each way is the next speedup.
 - **Boot path (snapshots, `rootfs/snapshot.ts`):** try a valid session snapshot first, then the golden snapshot (local, else published in the manifest), then a cold boot (and save a golden snapshot in idle time). Snapshots live in OPFS at `inbash/<scope>/snapshots/{golden-<key>, session-a, session-b}.v86` plus `index.json`, which is written last as an atomic pointer. Invalidation: the key is a sha256 over the driver version, image id, kernel/initrd/BIOS hashes, agent version, memory and network mode. A mismatch, or a restore that fails within 5 s, deletes the blob. Session saves happen 30 s after the last process exits, on `visibilitychange: hidden` (best effort) and on shutdown, always into the inactive slot. A restore never resurrects a process: after `PONG`, the host sends `REAP` and cron marks the affected runs interrupted. `PING` also resets the guest clock.
 - **Node CI boots real v86:** the vitest project `kernel` uses `images/alpine/dist` (built by build.sh, cached in `~/.cache/inbash/images`) and runs real commands. `TestGuest` is the only double. It is keyed by the canonical Command, never interprets shell, and is allowed only in controller unit tests.
+
+### 4a. Kernel adapters (DESIGNED; types BUILT in `kernel/adapter.ts`)
+
+- **`KernelAdapter`** = `{ name, caps, boot, restore, save, halt, run, destroy, onDown, channels? }`. `boot`/`restore` do the agent handshake and return a `GuestSession` (`{ guest, handshake, bulk? }`). The v86 adapter wraps today's `KernelDriver` + `agentGuest`; both stay as its internals.
+- **Capabilities are data:** `{ processes, signals, snapshots, posix, users, networking, bulk }`. `V86_CAPS` today has `users: false, bulk: false`; SEC and BR flip them.
+- **Degradation:** a verb whose capability is false rejects with code `unsupported`, and the controller exposes it as `caps=false` (e.g. `pause` without `signals`, `trust:"agent"` without `users`, session restore without `snapshots`). Nothing half-works silently.
+- **Conformance kit:** one suite per capability (`test/kernel/conformance/*`). A suite runs only when its capability is true. It runs against real v86 in the `kernel` project. `testAdapter(caps)` (a `TestGuest` behind the adapter interface) checks that the runtime degrades correctly for every caps combination.
+- **Unikernel / WASI adapter (documented, not shipped):** it needs `boot` -> `GuestSession` and one-shot `spawn` (`processes: false`, `signals: false`, `posix: false` means argv-only commands, `users: false`). `snapshots` only if the engine can serialise memory. Store and fetch RPCs reach the host as host imports and not as INB frames, but they must arrive as the same `GuestRpcCall` so that policy applies unchanged. We ship no fake unikernel.
+
+## 4b. Guest bridge v2 (DESIGNED; probe BUILT in `scripts/probe/bridge-v2.ts`)
+
+- **Port:** virtio-console port 1, guest device **`/dev/hvc1`** (not `/dev/vport0p1`, see the probe below), both directions, root 0600. inbashd holds it open on a fixed fd and sets `stty raw -echo` on that fd, because hvc resets termios on the last close. Serial keeps control (RUN/SIG/EXIT/PING). Frames are raw: header `INB2 <type> <tag> <len>\n` + `<len>` bytes. No base64, no ACK frames.
+- **Back-pressure:** inside the driver. `bulkWrite(bytes): Promise<void>` sends at most one 4 KiB buffer per posted guest receive buffer and waits while `queues[q].has_request()` is false. v86 drops input when no buffer is posted and truncates past its size [observed in libv86 source]. The worker driver forwards this over its message port.
+- **CLI:** there is no jq in the hot path. The host parses and formats JSON, and the CLI `cat`s payloads in and out of the port.
+- **Targets (asserted by card BR on real v86):** 1 MiB `store get` < 1 s, 300 KB `store set` < 0.7 s, 1 MiB `fs` read and write < 1 s each.
+- **Probe facts [observed, v86 0.5.494, kernel 6.12.120-virt, 2026-12-10]:** the guest has `/dev/hvc0` (229:0) and `/dev/vport0p0..3` (249:0-3, crw------- root, sysfs names `virtio-0..3`). Opening `/dev/vport0p1` from the guest fails with `ENXIO`. The host's first 64 KiB on port 1 fill pre-posted buffers, then the port stalls. The guest has `/dev/hvc0..7` (229:0-7), and `/dev/hvc1` opens and carries port 1 data. Cause [assumed]: v86 announces ports 1-3 as console ports, and Linux refuses to open a console port through vport.
+
+  Two probe runs, one boot each (run 1 / run 2):
+
+  | 1 MiB random bytes | Result |
+  |---|---|
+  | serial, today's RESC (base64, 32 KiB chunks, ACK each), host->guest | 12.7 s / 8.1 s (80 / 127 KiB/s), md5 ok |
+  | hvc0 raw, host->guest, 4 KiB per posted buffer, 1 ms poll | sent 1.29 / 1.65 s, guest file done 1.54 / 2.23 s, md5 ok |
+  | **hvc1 (port 1) raw, host->guest** | sent 0.91 s, guest done 1.34 s (guest dd 990 KB/s), md5 ok, 362 waits |
+  | hvc1 framed (header line read with sh `read`, then dd) | sent 1.58 s, guest done 2.27 s, md5 ok |
+  | **hvc1 guest->host** (`dd bs=65536`) | all bytes on host in 0.92 s, guest dd 0.26 s |
+  | /dev/vport0p1 | ENXIO on open |
+
+  Port 1 is about 10x serial. Its raw path just makes the < 1 s target at the copy level. A framed read costs another ~0.6 s, so the agent must not read the header with sh `read` (one syscall per byte): read a fixed-width header with `dd bs=32 count=1`. The 360 one-millisecond waits for a free buffer cost more than the copy does. `bulkWrite` should resume on the guest's queue notify and not on a timer [assumed: v86 exposes a notify hook]. Without that, 1 MiB < 1 s is at risk.
 
 ## 5. Store, cron, multi-tab
 
@@ -120,9 +149,51 @@ Disk is tight (about 4.6 GB free). Share the pnpm store (`--prefer-offline`), wr
 
 **Wave 4:** docs (Fumadocs): getting started, one page per primitive, the controller contract, the durable cron model, browser limits.
 
+**Round 2 cards** (decisions in `.bench/notes/a2-decisions.md`; paths under `packages/inbash/` unless rooted)
+
+| id | when | goal | touches | Accept | needs |
+|---|---|---|---|---|---|
+| RD boot split | now | split boot.ts per §13, no behaviour change | src/runtime/boot.ts, src/runtime/assemble/** | boot.ts < 120 lines; every existing vitest project green; `Runtime` type unchanged (typecheck of packages/react + examples); check:graph OK | c-report (landed) |
+| KA adapter + kit | parallel with RD (disjoint files) | v86 adapter behind `KernelAdapter`; conformance kit; `testAdapter(caps)` | src/kernel/adapter.ts, src/kernel/v86-adapter.ts (new), src/testing/test-adapter.ts (new), test/kernel/conformance/**. Wiring into assemble/lifecycle.ts waits for RD to land (one follow-up commit) | kit green on real v86 for every V86_CAPS suite; for each cap set to false in testAdapter, the matching verb rejects `unsupported` and the controller shows caps=false; no change to runtime/ before RD lands | none |
+| BR bridge v2 | after RD (driver/guest edits only; can start with KA) | port 1 (`/dev/hvc1`) INB2 frames, `bulkWrite` back-pressure, CLI without jq | images/alpine/** (inbashd, inbash CLI), src/kernel/{guest,v86-driver,worker-driver,v86.worker,driver}.ts, test/kernel/** | real-v86 numbers asserted in `kernel` project: 1 MiB store get < 1 s, 300 KB store set < 0.7 s, raw 1 MiB host->guest and guest->host on port 1 < 1 s each, md5 equal; 4 KiB-per-buffer rule tested (no drop or truncation under a 16 MiB burst); browser worker path passes the same RPC test under Playwright | RD, KA types |
+| SEC isolation | after BR | uid pool, per-run channel dir, relay stamping, trust default `agent`, grants and agent policy (§11) | images/alpine/** (inbashd relay, pool users at build), src/kernel/guest.ts (spawn trust), src/runtime/process.ts + exec/**, src/runtime/cron/** (job trust), src/runtime/assemble/guest-rpc.ts (policy), core/ops.ts (fields enforced), examples and tests that need `{trust:"app"}` | **forged-frame test** on real v86: a process in run A cannot inject an EXIT or RPC that the host attributes to run B, and cannot read B's reply (open of B's dir/FIFO fails, B's reply bytes never reach A); a same-uid forgery inside A affects only A; **agent default policy tests**: guest `control`/`cron.*`/`exec` ops rejected, store outside grants rejected, net outside allowlist ∩ grants rejected, rate limit trips; at run end no process of that uid survives (`ps -o user`); `exec()` without options runs as a pool uid (`id -u` ≠ 0); `{trust:"app"}` runs as root | BR |
+| FS runtime.fs | after BR + SEC | `FsApi` (§12) over port 1 | src/runtime/fs.ts, src/runtime/assemble/** (wire), core/events.ts (`fs.write`), images/alpine/** (agent fs verbs), test/kernel/fs.test.ts | real v86: 1 MiB writeFile and readFile < 1 s each, bytes equal; ReadableStream write; `fs.write` event carries path, size and sha256 but no content; rename and rm work; stat null for a missing path; watch reports create/modify/delete (inotifyd is present) | BR, SEC |
+| DOC security + fs | after SEC / FS | docs pages | docs/** (security page: trust levels, grants, threat model; fs page) | pages build; every example uses the shipped API (`trust`, `grants`, `runtime.fs`) and runs in the docs typecheck | SEC, FS |
+
 ## 10. Open questions
 
 1. Where the default image and golden snapshot are hosted (release assets or a CDN), and whether to publish golden snapshots at all (56 MB; check how well they compress).
 2. Can v86's relay `fetch` be routed through our gateway so policy applies to the guest NIC? If not, `fetch` mode bypasses policy and must say so.
 3. Does `apk add` of baked packages succeed offline (the spec example)?
 4. The BIOS commit to pin for v86 0.5.494.
+
+## 11. Security model (DESIGNED; types BUILT in `core/ops.ts`; card SEC)
+
+Today every guest process runs as root, so §4's trust-boundary note holds: any process can forge frames. This section replaces that note once SEC lands.
+
+- **Trust levels:** `exec` defaults to `trust:"agent"` (an unprivileged pool uid, restricted policy). App code opts in with `{trust:"app"}` (root), for example `exec("apk add curl jq sqlite", {trust:"app"})`. Cron job specs take `trust`/`grants` too, default `agent`. Host-origin Ops (local, tab, replay) are trusted. Guest-origin Ops get the trust of the calling process.
+- **Grants:** per process, `exec(cmd, {trust:"agent", grants:{ store:["flights"], net:["https://api.example"] }})`. Store access is limited to the granted namespaces. Net access is the guest allowlist ∩ the grants. Rate limits apply per process. An agent process with no grants can reach nothing.
+- **Agent policy defaults:** guest calls may not issue `control`, `cron.*` or `exec` ops. Store and net only as granted. Rate limited. App-trust processes keep today's policy.
+- **uid pool:** one uid per agent run, taken from a pool of users created at image build (`adduser -D -H -u 10001..`; BusyBox `su` needs a passwd entry). The process starts via `su -s /bin/sh <user> -c`. When the run ends, inbashd kills every process of that uid and the uid goes back to the pool. Probe [observed]: `adduser` and `su` work. BusyBox `setpriv` cannot change uid (no `--reuid`). `chpst`, `setuidgid`, `runuser` and `sudo` are absent. `su` costs ~0.2 s per call (10 calls in 2 s, against 0 s for `sh -c`). `ulimit -u` is 627 and `ulimit -n` 1024. `unshare`/`nsenter` exist and the kernel has user/pid/mnt/net namespaces (not used in v2). A pool uid could not write a root 0700 dir's 0600 FIFO, nor `/tmp/inbash/out.fifo` (0644) or `/dev/hvc0` (0600).
+- **Relay stamping:** each run gets a channel dir (0700, owned by its uid) with a request FIFO. The root relay in inbashd reads it and stamps the process id on every frame it forwards to the host. Agent processes cannot open serial, hvc0/hvc1 or the agent FIFOs. Replies go back into the run's own dir only. The host looks trust and grants up in its spawn table by the stamped id. It never takes them from a frame's `from` field.
+- **Threat model.** *Defended:* an agent process forging EXIT/OUT/RPC for another run; reading another run's replies or files under its 0700 dir; issuing control, cron or exec; store or net outside its grants; outliving its run (uid sweep). *Not defended:* processes with the same uid inside one run (they can interfere with each other); kernel exploits and escapes to root inside the guest; DoS within `ulimit -u` and the CPU share; anything app-trust code does. v86 itself is the sandbox between the guest and the host page.
+
+## 12. Filesystem API (DESIGNED; types BUILT in `runtime/fs.ts`; card FS)
+
+`runtime.fs` is a namespace for trusted host code, not a fifth primitive: there are no controllers and no Ops. Methods: `readFile(path[, {encoding:"utf8"}])`, `writeFile(path, string | Uint8Array | ReadableStream, {mode?, mkdirp?})` (atomic temp file then rename; resolves `{size, sha256}`), `list`, `stat` (null when missing), `mkdir`, `rm`, `rename`, and `watch`, which exists only when the image has `inotifyd` (it does [observed]). Content goes over bridge v2 and never into JSON envelopes. Each write emits an `fs.write` event with path, size and sha256 for the event stream and the Inspector. Operations run as root. Agent processes see files only through the permissions of their uid.
+
+## 13. Runtime composition (DESIGNED; card RD)
+
+`runtime/boot.ts` (~390 lines today) becomes a short assembler, under 120 lines, over `runtime/assemble/`. Dependency edges are [assumed] until RD reads boot.ts:
+
+| module | owns | depends on |
+|---|---|---|
+| db.ts | opening the SQLite worker or Node in-memory db, migrations | none |
+| events.ts | event log, `subscribe({since})`, outbox | db |
+| image.ts | image resolve and fetch (`image-node.ts` in Node) | none |
+| snapshots.ts | golden/session slots, key, invalidation | image, kernel adapter |
+| dispatch.ts | `createDispatch`, policy hook, controller registry | events, db |
+| guest-rpc.ts | GuestRpcCall -> Op, trust/grants lookup (SEC), policy | dispatch |
+| lifecycle.ts | boot path (snapshot -> golden -> cold), REAP, halt/run, visibility, shutdown, Web Locks | snapshots, guest-rpc, dispatch |
+
+`boot.ts` keeps `BootOptions`, `Runtime`, `create` and `boot`, and wires the modules in order. A module receives its dependencies as arguments and does not import a sibling's state.

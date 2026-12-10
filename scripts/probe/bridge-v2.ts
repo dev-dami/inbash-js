@@ -97,7 +97,8 @@ out({ step: "boot", ms: Math.round(performance.now() - t0), agent: hs.agentVersi
 const facts = await run(
   [
     "uname -r; id",
-    "ls -l /dev/hvc0 /dev/ttyS0 /dev/vport* 2>&1",
+    "ls -l /dev/hvc* /dev/ttyS0 /dev/vport* 2>&1",
+    "dd if=/dev/vport0p1 of=/dev/null count=0 2>&1 | head -n 1; dd if=/dev/hvc1 of=/dev/null count=0 2>&1 | head -n 1",
     "for f in /sys/class/virtio-ports/*/name; do echo \"$f=$(cat $f)\"; done",
     "echo applets: $(busybox --list | grep -xE 'su|setpriv|chpst|setuidgid|envuidgid|adduser|addgroup|deluser|unshare|nsenter|chroot|timeout|flock|nc|mkfifo|ulimit|prlimit|runuser|sudo|doas|login|passwd|inotifyd' | tr '\\n' ' ')",
     "echo ulimit-u=$(ulimit -u 2>&1) ulimit-n=$(ulimit -n 2>&1)",
@@ -125,7 +126,11 @@ const sec = await run(
 );
 out({ step: "security", ...sec, pid: undefined });
 
-const vport = /\/dev\/vport0p1/.test(facts.stdout) ? "/dev/vport0p1" : null;
+// PROBE_PORT1=/dev/hvc1 measures port 1 through its tty (v86 may announce ports 1-3 as console ports).
+const PORT1 = process.env.PROBE_PORT1 ?? "/dev/vport0p1";
+const vport = facts.stdout.includes(PORT1) ? PORT1 : null;
+// A tty resets termios on last close: hold it open on fd 3, then set raw -echo on that fd.
+const prep = (dev: string): string => (dev.startsWith("/dev/hvc") && dev !== "/dev/hvc0" ? `exec 3<>${dev}; stty raw -echo <&3; ` : "");
 const data = new Uint8Array(randomBytes(MIB));
 const want = md5(data);
 
@@ -164,9 +169,11 @@ try {
 // --- console ports host->guest ---
 async function inbound(step: string, port: number, dev: string, framed: boolean) {
   try {
-    const reader = framed
-      ? `exec 0<${dev}; read -r h; set -- $h; dd of=/tmp/in bs=65536 iflag=fullblock,count_bytes count=$2 2>/dev/null; md5sum /tmp/in`
-      : `dd if=${dev} of=/tmp/in bs=65536 iflag=fullblock,count_bytes count=${MIB} 2>/dev/null; md5sum /tmp/in`;
+    const reader =
+      prep(dev) +
+      (framed
+        ? `exec 0<${dev}; read -r h; set -- $h; dd of=/tmp/in bs=65536 iflag=fullblock,count_bytes count=$2 2>/tmp/dd.err; md5sum /tmp/in; cat /tmp/dd.err`
+        : `dd if=${dev} of=/tmp/in bs=65536 iflag=fullblock,count_bytes count=${MIB} 2>/tmp/dd.err; md5sum /tmp/in; cat /tmp/dd.err`);
     const p = run(reader);
     await sleep(400); // let dd open the device; extra bytes before that wait in posted buffers
     const ts = performance.now();
@@ -174,7 +181,7 @@ async function inbound(step: string, port: number, dev: string, framed: boolean)
     const { waits } = await portSend(port, payload);
     const sentMs = Math.round(performance.now() - ts);
     const r = await p;
-    out({ step, bytes: MIB, sentMs, totalMs: r.ms - 400, waits, ok: r.stdout.startsWith(want), stderr: r.stderr.slice(0, 200), exit: r.exit });
+    out({ step, bytes: MIB, sentMs, totalMs: r.ms - 400, waits, ok: r.stdout.startsWith(want), dev, out: r.stdout.slice(0, 300), stderr: r.stderr.slice(0, 200), exit: r.exit });
   } catch (e) {
     out({ step, error: String(e) });
   }
@@ -192,8 +199,8 @@ if (vport) {
       tLast = performance.now();
     });
     const ts = performance.now();
-    const r = await run(`dd if=/tmp/in of=${vport} bs=65536 2>&1`);
-    out({ step: "vport-out", bytes: got, ms: Math.round(tLast - ts), procMs: r.ms, stderr: r.stdout.slice(0, 200) });
+    const r = await run(`${prep(vport)}dd if=/tmp/in of=${vport} bs=65536 2>&1`);
+    out({ step: "vport-out", dev: vport, bytes: got, ms: Math.round(tLast - ts), procMs: r.ms, stderr: r.stdout.slice(0, 200) });
   } catch (e) {
     out({ step: "vport-out", error: String(e) });
   }
