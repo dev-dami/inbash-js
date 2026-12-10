@@ -22,7 +22,14 @@ export type DbResponse =
   | { readonly id: number; readonly ok: true; readonly result: unknown }
   | { readonly id: number; readonly ok: false; readonly error: { readonly code: DbErrorCode; readonly message: string } };
 
-export type Opener = (args: OpenArgs) => Promise<SqliteDb>;
+/** An open connection plus how to release what backs it (e.g. OPFS handles). */
+export interface Opened {
+  readonly db: SqliteDb;
+  /** Runs after `db.close()` on `close`. The worker pauses the sahpool VFS here. */
+  readonly release?: () => void | Promise<void>;
+}
+
+export type Opener = (args: OpenArgs) => Promise<Opened>;
 
 interface Parsed {
   readonly id: number;
@@ -53,7 +60,7 @@ function toFailure(id: number, error: unknown): DbResponse {
  * `open` is idempotent; requests before `open` fail "closed".
  */
 export function createHandler(open: Opener): (message: unknown) => Promise<DbResponse> {
-  let core: Promise<SqliteDb> | undefined;
+  let core: Promise<Opened> | undefined;
   return async (message) => {
     const req = parse(message);
     if ("ok" in req) return req;
@@ -61,14 +68,15 @@ export function createHandler(open: Opener): (message: unknown) => Promise<DbRes
     try {
       if (method === "open") {
         core ??= open((args[0] ?? {}) as OpenArgs);
-        return { id, ok: true, result: (await core).schemaVersion() };
+        return { id, ok: true, result: (await core).db.schemaVersion() };
       }
       if (method !== "close" && !isDbMethod(method)) return fail(id, "bad-request", `unknown method ${method}`);
       if (!core) return fail(id, "closed", "database is not open");
-      const db = await core;
+      const { db, release } = await core;
       if (method === "close") {
         core = undefined;
         db.close();
+        await release?.();
         return { id, ok: true, result: null };
       }
       const fn = db[method] as (...a: readonly unknown[]) => unknown;

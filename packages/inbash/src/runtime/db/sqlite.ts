@@ -182,7 +182,11 @@ export class SqliteDb implements DbApi {
     return this.#tx(() => {
       const from = this.schemaVersion();
       if (from > SCHEMA_VERSION) throw new DbError("invalid", `schema ${from} is newer than ${SCHEMA_VERSION}`);
-      for (let v = from; v < SCHEMA_VERSION; v++) this.#db.exec(MIGRATIONS[v] ?? "");
+      for (let v = from; v < SCHEMA_VERSION; v++) {
+        const sql = MIGRATIONS[v];
+        if (sql === undefined) throw new DbError("invalid", `missing migration ${v} -> ${v + 1}`);
+        this.#db.exec(sql);
+      }
       if (from !== SCHEMA_VERSION) {
         this.#run("INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [
           String(SCHEMA_VERSION),
@@ -208,7 +212,8 @@ export class SqliteDb implements DbApi {
   kvSet(ns: string, key: string, value: Json, options: SetOptions = {}): KvSetResult {
     const text = toJsonText(value);
     const { ttl, ifRev } = options;
-    if (ttl !== undefined && !(Number.isFinite(ttl) && ttl > 0)) throw new DbError("invalid", "ttl must be a positive number of seconds");
+    // Reject (not clamp) anything that would round to an expiry of 0 ms or less.
+    if (ttl !== undefined && !(Number.isFinite(ttl) && ttl >= 0.001)) throw new DbError("invalid", "ttl must be at least 0.001 seconds");
     if (ifRev !== undefined && !isInt(ifRev, 0)) throw new DbError("invalid", "ifRev must be a non-negative integer");
     return this.#tx(() => {
       const now = this.#now();
@@ -234,12 +239,14 @@ export class SqliteDb implements DbApi {
     });
   }
 
+  /** Deletes a visible row. Expired rows are left for `kvSweep` to report. */
   kvDelete(ns: string, key: string): boolean {
-    return this.#run("DELETE FROM kv WHERE ns = ? AND key = ?", [ns, key]) > 0;
+    return this.#run("DELETE FROM kv WHERE ns = ? AND key = ? AND (expires_at IS NULL OR expires_at > ?)", [ns, key, this.#now()]) > 0;
   }
 
   kvList(ns: string, options: { readonly prefix?: string; readonly limit?: number } = {}): readonly Entry[] {
     const prefix = options.prefix ?? "";
+    if (options.limit !== undefined && !isInt(options.limit, 1)) throw new DbError("invalid", "limit must be a positive integer");
     return this.#all(
       `SELECT key, value, rev, updated_at, expires_at FROM kv
        WHERE ns = ?1 AND substr(key, 1, length(?2)) = ?2 AND (expires_at IS NULL OR expires_at > ?3)
@@ -248,8 +255,9 @@ export class SqliteDb implements DbApi {
     ).map(toEntry);
   }
 
+  /** Deletes the visible rows of `ns` and counts them. Expired rows are left for `kvSweep`. */
   kvClear(ns: string): number {
-    return this.#run("DELETE FROM kv WHERE ns = ?", [ns]);
+    return this.#run("DELETE FROM kv WHERE ns = ? AND (expires_at IS NULL OR expires_at > ?)", [ns, this.#now()]);
   }
 
   kvSweep(): readonly KvExpired[] {
@@ -260,13 +268,14 @@ export class SqliteDb implements DbApi {
     }));
   }
 
+  /** Inserts or updates a job. On update `last_run` is kept: `runClaim` owns it. */
   jobUpsert(row: JobRow): void {
     const command = canonicalJsonText(row.command);
     const catchUp = canonicalJsonText(row.catch_up);
     this.#run(
       `INSERT INTO jobs (${JOB_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET schedule = excluded.schedule, command = excluded.command,
-         next_run = excluded.next_run, last_run = excluded.last_run, status = excluded.status,
+         next_run = excluded.next_run, status = excluded.status,
          retries = excluded.retries, tz = excluded.tz, catch_up = excluded.catch_up,
          max_retries = excluded.max_retries, backoff_ms = excluded.backoff_ms,
          timeout_ms = excluded.timeout_ms, updated_at = excluded.updated_at`,
@@ -304,6 +313,12 @@ export class SqliteDb implements DbApi {
     });
   }
 
+  /**
+   * Claims one run by inserting its (job_id, scheduled_for, attempt) row; a
+   * duplicate key loses and changes nothing. This only rejects a duplicate key
+   * on one connection. Real cross-tab exclusion comes from the opfs-sahpool
+   * exclusive lock plus the leader Web Lock, not from this function.
+   */
   runClaim(claim: RunClaim): boolean {
     return this.#tx(() => {
       const now = this.#now();

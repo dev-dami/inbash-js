@@ -87,6 +87,36 @@ describe("kv", () => {
     expect(await db.kvDelete("ns", "b")).toBe(false);
     expect(await db.kvClear("ns")).toBe(3);
   });
+
+  it("delete and clear only count visible rows; expired rows stay for sweep", async () => {
+    await db.kvSet("ns", "gone", 1, { ttl: 1 });
+    await db.kvSet("ns", "gone2", 1, { ttl: 1 });
+    await db.kvSet("ns", "live", 2);
+    await db.kvSet("ns", "live2", 2, { ttl: 10 });
+    clock += 1_000;
+    expect(await db.kvDelete("ns", "gone")).toBe(false);
+    expect(await db.kvClear("ns")).toBe(2);
+    expect(await db.kvSweep()).toEqual([
+      { ns: "ns", key: "gone", rev: 1 },
+      { ns: "ns", key: "gone2", rev: 1 },
+    ]);
+  });
+
+  it("rejects non-positive or sub-millisecond ttl", async () => {
+    for (const ttl of [0, -1, 0.0009, Number.NaN, Infinity]) {
+      await expect(db.kvSet("ns", "k", 1, { ttl })).rejects.toMatchObject({ name: "DbError", code: "invalid" });
+    }
+    expect(await db.kvGet("ns", "k")).toBeUndefined();
+    expect(await db.kvSet("ns", "k", 1, { ttl: 0.001 })).toMatchObject({ ok: true, entry: { expiresAt: clock + 1 } });
+  });
+
+  it("kvList rejects a limit that is not a positive integer", async () => {
+    await db.kvSet("ns", "a", 1);
+    for (const limit of [0, -1, 1.5, Number.NaN]) {
+      await expect(db.kvList("ns", { limit })).rejects.toMatchObject({ name: "DbError", code: "invalid" });
+    }
+    expect((await db.kvList("ns", { limit: 1 })).length).toBe(1);
+  });
 });
 
 describe("jobs and runs", () => {
@@ -106,7 +136,9 @@ describe("jobs and runs", () => {
     await expect(db.jobUpsert({ ...job("c"), command: "echo hi" })).rejects.toMatchObject({ code: "not-json" });
   });
 
-  it("the runs PK rejects a double fire: one claim wins", async () => {
+  // Same-connection duplicate-key check only; cross-tab exclusion is the
+  // sahpool exclusive lock plus the leader Web Lock, not runClaim.
+  it("duplicate key claim rejected", async () => {
     await db.jobUpsert(job("j"));
     const claim = { job_id: "j", scheduled_for: 2_000_000, attempt: 0, lease_tab: "tab-a", lease_until: clock + 60_000 };
     const results = await Promise.all([db.runClaim(claim), db.runClaim({ ...claim, lease_tab: "tab-b" })]);
@@ -118,6 +150,28 @@ describe("jobs and runs", () => {
       [0, "tab-a", "running"],
     ]);
     expect((await db.jobGet("j"))?.last_run).toBe(2_000_000);
+  });
+
+  it("duplicate key claim rejected in reverse order: loser leaves no row, job untouched", async () => {
+    await db.jobUpsert(job("j"));
+    const claim = { job_id: "j", scheduled_for: 2_000_000, attempt: 0, lease_tab: "tab-b", lease_until: clock + 60_000 };
+    expect(await db.runClaim(claim)).toBe(true);
+    const afterWin = await db.jobGet("j");
+    expect(afterWin?.last_run).toBe(2_000_000);
+    clock += 1_000;
+    expect(await db.runClaim({ ...claim, lease_tab: "tab-a", lease_until: clock + 60_000 })).toBe(false);
+    const history = await db.runHistory("j", 10);
+    expect(history.map((r) => [r.attempt, r.lease_tab, r.started_at])).toEqual([[0, "tab-b", 1_000_000]]);
+    expect(await db.jobGet("j")).toEqual(afterWin);
+  });
+
+  it("jobUpsert keeps last_run on update (runClaim owns it)", async () => {
+    await db.jobUpsert(job("u"));
+    await db.runClaim({ job_id: "u", scheduled_for: 3_000_000, attempt: 0, lease_tab: "t", lease_until: clock + 10 });
+    await db.jobUpsert({ ...job("u"), last_run: null, schedule: "0 * * * *" });
+    expect(await db.jobGet("u")).toMatchObject({ last_run: 3_000_000, schedule: "0 * * * *" });
+    await db.jobUpsert({ ...job("u"), last_run: 1 });
+    expect((await db.jobGet("u"))?.last_run).toBe(3_000_000);
   });
 
   it("lists expired-lease runs for recovery and settles them once", async () => {
@@ -181,6 +235,15 @@ describe("migrations", () => {
     expect(again.migrate()).toBe(SCHEMA_VERSION);
     expect(again.schemaVersion()).toBe(SCHEMA_VERSION);
     expect(again.kvGet("ns", "k")?.value).toBe("v");
+    raw.close();
+  });
+
+  it("rejects a schema newer than the code", async () => {
+    const raw = new (await loadSqlite()).oo1.DB(":memory:", "c");
+    const core = openCore(raw, now);
+    raw.exec({ sql: "UPDATE meta SET value = ? WHERE key = 'schema_version'", bind: [String(SCHEMA_VERSION + 1)] });
+    expect(() => core.migrate()).toThrow(expect.objectContaining({ name: "DbError", code: "invalid" }));
+    expect(() => openCore(raw, now)).toThrow(/newer/);
     raw.close();
   });
 

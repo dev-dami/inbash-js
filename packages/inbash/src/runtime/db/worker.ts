@@ -16,8 +16,13 @@ const scope = globalThis as unknown as WorkerScope;
 
 const handle = createHandler(async ({ filename = "/inbash.sqlite3", directory = ".inbash" }) => {
   const sqlite3 = await loadSqlite();
+  // Installing again returns the same pool; a pool paused by an earlier close
+  // must be unpaused before it can open files.
   const pool = await sqlite3.installOpfsSAHPoolVfs({ name: "inbash-sahpool", directory });
-  return openCore(new pool.OpfsSAHPoolDb(filename), Date.now);
+  if (pool.isPaused()) await pool.unpauseVfs();
+  // pauseVfs() releases the OPFS sync access handles (so another tab can take
+  // the pool) without terminating this worker.
+  return { db: openCore(new pool.OpfsSAHPoolDb(filename), Date.now), release: () => void pool.pauseVfs() };
 });
 
 scope.onmessage = (event) => {

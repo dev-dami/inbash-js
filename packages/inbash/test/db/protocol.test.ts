@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { connectDb, createHandler, type DbResponse, type PortLike } from "../../src/runtime/db/index.ts";
 import { openMemoryCore, loadSqlite } from "../../src/runtime/db/sqlite.ts";
 
-const memoryOpener = () => async () => openMemoryCore(await loadSqlite(), () => 5_000);
+const memoryOpener = (release?: () => void) => async () => ({ db: openMemoryCore(await loadSqlite(), () => 5_000), release });
 
 describe("worker handler (direct)", () => {
   it("requires open first, then serves typed requests", async () => {
@@ -24,6 +24,16 @@ describe("worker handler (direct)", () => {
       ok: false,
       error: { code: "not-json" },
     });
+  });
+
+  it("close releases the backing store (sahpool pauseVfs) and allows reopen", async () => {
+    let released = 0;
+    const handle = createHandler(memoryOpener(() => void released++));
+    await handle({ id: 1, method: "open", args: [{}] });
+    expect(await handle({ id: 2, method: "close", args: [] })).toEqual({ id: 2, ok: true, result: null });
+    expect(released).toBe(1);
+    expect(await handle({ id: 3, method: "kvGet", args: ["ns", "k"] })).toMatchObject({ ok: false, error: { code: "closed" } });
+    expect(await handle({ id: 4, method: "open", args: [{}] })).toMatchObject({ ok: true });
   });
 
   it("rejects malformed messages and unknown methods", async () => {
