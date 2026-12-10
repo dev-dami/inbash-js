@@ -12,7 +12,9 @@
     "treeshake": "node scripts/treeshake.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
     "test": "pnpm -r --parallel run test",
-    "smoke:consumer": "node scripts/consumer-smoke.mjs"
+    "smoke:consumer": "node scripts/consumer-smoke.mjs",
+    "check:graph": "node scripts/check-graph.mjs",
+    "smoke:next": "node scripts/next-smoke.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

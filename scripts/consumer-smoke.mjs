@@ -6,8 +6,8 @@
 // prints the bundle size.
 //
 // The worker entries (`inbash/v86.worker`, `inbash/db.worker`) are bundled too,
-// with only the externals documented in src/kernel/v86.worker.ts for v86's
-// guarded Node probes; anything else unresolved fails.
+// also with no externals: v86's guarded Node probes are stubbed out at package
+// build time (tsdown.config.ts), so anything unresolved fails.
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -72,13 +72,15 @@ try {
   if (main.entryCode.includes("installOpfsSAHPoolVfs")) failures.push("inbash: sqlite-wasm was bundled into the main chunk");
   console.log(`inbash (Inbash, sh) browser bundle: ${main.bytes} bytes minified, ${main.chunks} chunk(s); main chunk ${Buffer.byteLength(main.entryCode)} bytes`);
 
-  // Worker entries: v86's guarded probes are the only allowed externals.
-  const workerExternal = [/^node:/, "crypto", "fs", "perf_hooks"];
+  // Worker entries, with no externals: v86 and its Node probes are pre-bundled
+  // (stubbed) into dist/v86.worker.js at package build time.
   for (const name of ["v86.worker", "db.worker"]) {
     // As an entry, the way `new Worker(new URL("./<name>.js", import.meta.url))` makes it one.
     const w = join(app, "node_modules/inbash/dist", `${name}.js`);
-    const r = await bundle(name, w, { external: workerExternal });
+    const r = await bundle(name, w);
     if (r.bytes < 1000) failures.push(`${name}: bundle is empty (${r.bytes} bytes)`);
+    const wLeaked = [...r.code.matchAll(NODE_IMPORT)].map((m) => m[0]);
+    if (wLeaked.length > 0) failures.push(`${name}: node imports in the bundle: ${[...new Set(wLeaked)].join(", ")}`);
     console.log(`inbash/${name} browser bundle: ${r.bytes} bytes minified, ${r.chunks} chunk(s)`);
   }
 } finally {

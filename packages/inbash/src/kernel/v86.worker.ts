@@ -5,16 +5,18 @@
  * It runs the in-process v86 driver and relays its serial and bulk deliveries
  * in arrival order; the message types live in worker-driver.ts.
  *
- * Bundling note: this is the only entry that imports `v86` statically. v86's
- * `libv86.mjs` probes Node behind runtime guards (`import("node:crypto")`,
- * `import("node:fs/promises")`, `require("crypto" | "fs" | "perf_hooks")`); none run
- * in a worker. Browser builds of this entry should mark them external (rolldown/Vite:
- * `external: [/^node:/, "crypto", "fs", "perf_hooks"]`; webpack: `resolve.fallback`
- * false for crypto/fs/perf_hooks plus `externals` for `node:`). `pnpm smoke:consumer`
- * checks exactly that set.
+ * Bundling note: this is the only entry that imports `v86`. The package build
+ * (tsdown.config.ts) bundles v86 into `dist/v86.worker.js` with libv86.mjs's guarded
+ * Node probes (`node:crypto`, `node:fs/promises`, `crypto`, `fs`, `perf_hooks`)
+ * replaced by empty stubs, so app bundlers see a self-contained worker with no
+ * Node imports and no imports back into the main-thread chunks. It imports only
+ * `errors.ts` and `v86-driver.ts` (never `driver.ts` or `worker-driver.ts`, which
+ * holds `new Worker(new URL("./v86.worker.js", ...))`): `pnpm check:graph` fails otherwise.
  */
 import type { Artifact, ResolvedImage } from "../rootfs/image.ts";
-import { createV86Driver, KernelError, type KernelDriver } from "./driver.ts";
+import type { KernelDriver } from "./driver.ts";
+import { KernelError } from "./errors.ts";
+import { createV86Driver } from "./v86-driver.ts";
 import type { FromWorker, SerializedError, ToWorker } from "./worker-driver.ts";
 
 interface WorkerScope {
