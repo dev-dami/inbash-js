@@ -485,6 +485,7 @@ pre {
   position: sticky;
   top: var(--fd-docs-row-1);
   height: calc(var(--fd-docs-height) - var(--fd-docs-row-1));
+  max-height: calc(100vh - var(--fd-docs-row-1, 0px));
   width: var(--fd-toc-width);
   display: flex;
   flex-direction: column;
@@ -493,6 +494,10 @@ pre {
   overflow-y: auto;
   font-family: var(--font-mono);
   font-size: 12px;
+}
+/* children keep their height so the rail scrolls instead of clipping */
+.ib-toc > * {
+  flex-shrink: 0;
 }
 @media (max-width: 1279.98px) {
   .ib-toc {
@@ -858,8 +863,7 @@ pre {
   .prose td:first-child {
     padding-left: 0 !important;
     font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.04em;
     color: var(--ib-ink-2);
   }
   .prose td:first-child code {
@@ -903,8 +907,7 @@ pre {
   }
   .prose .ib-stack td:first-child {
     font-size: 11.5px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.04em;
     color: var(--ib-ink-2);
   }
   .prose .ib-stack td:nth-child(2) {
