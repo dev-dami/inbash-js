@@ -13,12 +13,13 @@ interface BootReport {
 
 let runtime: Runtime | null = null;
 
-async function boot(scope?: string, storage: "persistent" | "memory" = "persistent"): Promise<BootReport> {
+async function boot(scope?: string, storage: "persistent" | "memory" = "persistent", tabs?: "leader"): Promise<BootReport> {
   if (runtime !== null) throw new Error("harness: already booted");
   const t0 = performance.now();
   const rt = create({
     storage,
     ...(scope === undefined ? {} : { scope }),
+    ...(tabs === undefined ? {} : { tabs }),
     image: { url: "/image/manifest.json" },
     kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
   });
@@ -64,6 +65,8 @@ async function storeGet(name: string, key: string): Promise<Json | undefined> {
   return live().store(name).get(key);
 }
 
+const role = (): string => live().role;
+
 async function shutdown(): Promise<void> {
   const rt = runtime;
   runtime = null;
@@ -99,4 +102,4 @@ async function opfsRoot(): Promise<string[]> {
   return names;
 }
 
-(globalThis as unknown as { harness: unknown }).harness = { opfsRoot, boot, exec, storeSet, storeGet, shutdown, detail, imageCache, historySeqs };
+(globalThis as unknown as { harness: unknown }).harness = { opfsRoot, role, boot, exec, storeSet, storeGet, shutdown, detail, imageCache, historySeqs };

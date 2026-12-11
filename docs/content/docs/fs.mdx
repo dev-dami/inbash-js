@@ -11,6 +11,8 @@ Paths are absolute guest paths. Every call runs as root in the guest, so it sees
 const fs = runtime.fs;
 ```
 
+<div className="ib-fs">
+
 | method | signature | returns |
 |---|---|---|
 | `readFile` | `(path, { encoding? })` | `Uint8Array`, or `string` with `encoding: "utf8"` |
@@ -20,7 +22,9 @@ const fs = runtime.fs;
 | `mkdir` | `(path, { recursive?, mode? })` | `void` |
 | `rename` | `(from, to)` | `void` |
 | `rm` | `(path, { recursive?, force? })` | `void` |
-| `watch` | `(path, (event) => void)` | `stop()` |
+| `watch` | `(path, (event) => void, { recursive? })` | `stop()`, with a `ready` promise |
+
+</div>
 
 ## Reading
 
@@ -92,12 +96,22 @@ await fs.rm("/data/gone", { force: true });   // no error if missing
 ```ts
 const stop = fs.watch("/data", (event) => {
   // { kind: "create" | "modify" | "delete" | "rename", path }
-  console.log(event.kind, event.path);
+  // { kind: "unknown", dir }          an event line that could not be read
+  // { kind: "fs.watch.limit", dir }   recursive watch hit its cap
+  console.log(event.kind);
 });
+await stop.ready; // inotifyd is armed: changes from here on are reported
 stop();
 ```
 
-`watch` is not recursive. It reports entries directly inside the watched directory, backed by `inotifyd`. The temp file of an atomic write is hidden, and its rename onto a new name is reported as `create`, onto an existing name as `modify`. A name containing a newline breaks the event stream, because `inotifyd` is line-based: the second line arrives as a garbled event. Avoid such names under a watched directory.
+`watch` reports entries directly inside the watched directory, backed by `inotifyd`. Pass `{ recursive: true }` to include subdirectories: one `inotifyd` runs per directory, a new directory is picked up when its `create` event arrives, and a deleted or moved-away one is dropped. A recursive watch holds at most 256 directories. Past that it sends one `fs.watch.limit` event (with the directory it could not add) and adds no more. Entries already inside a new directory when its watch is armed are reported as `create` from a listing, so the gap is covered; a file created and removed again within it is not seen.
+
+The temp file of an atomic write is hidden. Its rename onto a name that did not exist is reported as `create` only, with no `modify` after it, and onto an existing name as `modify`.
+
+Limits:
+
+- `inotifyd` prints one line per event, so a name containing a newline cannot be read. The watch sends `{ kind: "unknown", dir }` instead. Call `list(dir)` to see what changed. The first half of that name can still surface as a `create` for a truncated path.
+- `watch()` returns at once. `await stop.ready` resolves after `inotifyd` is running and has seen a probe event in the directory. Changes made before `ready` resolves can be missed. Watching a single file cannot be probed, so for a file `ready` resolves when the guest has started `inotifyd`.
 
 ## Who can read what
 
@@ -111,7 +125,7 @@ stop();
 Use `0o600` for something only your own code and `trust: "app"` commands may read. Use `0o644` for an input you want an agent run to see. See [security](/docs/security).
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 // jq must be installed: await runtime.exec("apk add jq", { trust: "app" })
 await runtime.fs.writeFile("/data/in.json", JSON.stringify({ flights: results }), {
@@ -141,4 +155,4 @@ The agent run reads `/data/in.json` through its own uid. `/data` was created by 
 
 ## How fast
 
-On the dev host a 1 MiB `writeFile` takes 229 ms, a 1 MiB `readFile` 184 ms, and a 5 MiB streamed write 2.1 s [observed, dev host]. The first cold run was slower: 419 ms and 310 ms. The bytes travel as raw frames on the guest port, not as JSON, so there is no base64 overhead. See [browser limits](/docs/browser-limits).
+On the dev host a 1 MiB `writeFile` takes 229 ms, a 1 MiB `readFile` 184 ms, and a 5 MiB streamed write 2.1 s [observed, dev host]. The first cold run was slower: 419 ms and 310 ms. The bytes travel as raw frames on the guest port, not as JSON, so there is no base64 overhead. These are dev-host numbers; reference numbers come from the bench workflow on `ubuntu-24.04` (`scripts/bench.mjs`) and replace them after its first run. See [browser limits](/docs/browser-limits).

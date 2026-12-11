@@ -3,7 +3,7 @@ import type { NextConfig } from "next";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
-// Flyaux consumes `inbash` and `@inbash/react` exactly as a published app would:
+// Flyaux consumes `inbash` and `@dev-dami/inbash-react` exactly as a published app would:
 // their built `dist/` through the package exports, no aliases, no stubs, no loaders.
 // - The runtime starts its workers with `new Worker(new URL("./v86.worker.js", import.meta.url))`,
 //   which Turbopack detects and bundles. The package's own build makes those

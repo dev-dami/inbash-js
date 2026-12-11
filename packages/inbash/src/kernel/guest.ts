@@ -3,7 +3,7 @@
  * interface only. Two implementations:
  *  - `agentGuest(driver)`: talks to `inbashd`, a BusyBox sh script in the image
  *    started by inittab on ttyS0 (replaces the spike's getty autologin).
- *  - `TestGuest` (inbash/testing): a scripted test double for controller unit tests.
+ *  - `TestGuest` (@dev-dami/inbash/testing): a scripted test double for controller unit tests.
  *
  * Wire protocol v1. Control frames travel on ttyS0 (serial0); process output
  * travels on the bulk channel, virtio-console port 0 (guest /dev/hvc0, host

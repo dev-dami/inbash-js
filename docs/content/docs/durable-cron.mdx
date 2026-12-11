@@ -130,10 +130,10 @@ The sender is built so that many tabs cannot hurt the server, and a server in tr
 
 The queue is bounded. Above `maxQueue` (1000) succeeded runs fold into one summary row per job, with a count and the first and last fire. Failures are kept. Above twice `maxQueue` the oldest rows are dropped, and the tab emits `job.report-dropped`. The other events are `job.reported` and `job.report-failed`.
 
-The reference receiver is `createRunsHandler` from `inbash/server`, a Web-standard `Request` to `Response` handler for Next route handlers, Hono, Deno, Bun and workers:
+The reference receiver is `createRunsHandler` from `@dev-dami/inbash/server`, a Web-standard `Request` to `Response` handler for Next route handlers, Hono, Deno, Bun and workers:
 
 ```ts
-import { createRunsHandler, createMemoryRunsStore } from "inbash/server";
+import { createRunsHandler, createMemoryRunsStore } from "@dev-dami/inbash/server";
 
 export const POST = createRunsHandler({
   authenticate: (req) => userFromSession(req), // null gives 401
@@ -170,10 +170,10 @@ await fetch("/api/cron-fallback", {
 });
 ```
 
-On the server, `inbash/command` checks and renders each `command` without a runtime or v86:
+On the server, `@dev-dami/inbash/command` checks and renders each `command` without a runtime or v86:
 
 ```ts
-import { isCommand, render } from "inbash/command";
+import { isCommand, render } from "@dev-dami/inbash/command";
 
 for (const spec of specs) {
   if (!isCommand(spec.command)) throw new Error(`bad command in ${spec.id}`);

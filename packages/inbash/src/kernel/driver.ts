@@ -91,7 +91,7 @@ export { createV86Driver, opaqueImport };
 /**
  * Real v86, in-process in Node; inside a dedicated Worker in browsers (keeps the
  * main thread free; `kernel/worker-driver.ts`, worker entry `v86.worker.js`).
- * Loads `v86` lazily so `inbash/command` users never pay for it.
+ * Loads `v86` lazily so `@dev-dami/inbash/command` users never pay for it.
  *
  * `worker` defaults to true in browsers and false in Node (which has no Web
  * Worker). `wasmUrl` (v86's `build/v86.wasm`, served by the app) is required in

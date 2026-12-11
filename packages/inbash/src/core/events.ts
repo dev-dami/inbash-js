@@ -14,6 +14,7 @@ import type {
   ControllerId,
   Kind,
   MachinePhase,
+  PoolInfo,
   RequestPhase,
   SerializedError,
   Signal,
@@ -38,8 +39,14 @@ export interface EventMap {
 
   "machine.phase": { readonly phase: MachinePhase; readonly detail: string | null };
   "machine.role": { readonly role: "leader" | "follower"; readonly tabId: string };
+  /** The guest's agent-trust uid pool changed (size set from the image, or a quarantine count reported). */
+  "machine.pool": PoolInfo;
   "machine.storage": { readonly usage: number; readonly quota: number; readonly persisted: boolean };
 
+  /** An agent-trust exec found the uid pool full and joined the queue. `position` is 1-based, `depth` counts it. */
+  "process.queued": { readonly position: number; readonly depth: number; readonly pool: PoolInfo };
+  /** A queued exec left the queue: it got a uid slot, was cancelled, or hit queueTimeoutMs. */
+  "process.dequeued": { readonly waitedMs: number; readonly outcome: "acquired" | "cancelled" | "timeout" };
   "process.spawned": { readonly pid: number };
   /** UTF-8 decoded, lossy. Raw bytes stay in the guest file /inbash/p/<id>/out|err. */
   "process.output": { readonly stream: "stdout" | "stderr"; readonly text: string; readonly offset: number };

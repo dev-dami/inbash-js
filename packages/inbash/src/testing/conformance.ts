@@ -5,7 +5,7 @@
  * as skipped through the required `skip` (so it shows as skipped, never as a pass).
  *
  * Framework-neutral: pass your runner's describe/it/beforeAll/afterAll (vitest, jest),
- * so inbash/testing never depends on a test framework.
+ * so @dev-dami/inbash/testing never depends on a test framework.
  *
  * Fixture programs: the processes and signals groups use argv commands only (`echo`,
  * `false`, `cat`, `sleep`), so argv-only adapters (posix false) can run them. The posix,

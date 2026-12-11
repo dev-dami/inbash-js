@@ -1,5 +1,5 @@
 {
-  "name": "inbash",
+  "name": "@dev-dami/inbash",
   "version": "0.1.0",
   "description": "Local-first compute runtime for agentic web applications: real Linux processes, durable cron, a persistent store and a policy gateway, inside the browser.",
   "keywords": [
@@ -68,8 +68,8 @@
     "./package.json": "./package.json"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
     "access": "public",
-    "provenance": true,
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
@@ -101,7 +101,8 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
-    "test": "pnpm exec vitest run -c vitest.k2.config.ts && pnpm exec vitest run -c vitest.k3.config.ts && pnpm exec vitest run -c vitest.exec.config.ts && pnpm exec vitest run -c vitest.cron.config.ts && pnpm exec vitest run -c vitest.store.config.ts && pnpm exec vitest run -c vitest.net.config.ts && pnpm exec vitest run -c vitest.assemble.config.ts",
+    "test:tabs": "pnpm exec vitest run -c vitest.tabs.config.ts",
+    "test": "pnpm exec vitest run -c vitest.k2.config.ts && pnpm exec vitest run -c vitest.k3.config.ts && pnpm exec vitest run -c vitest.exec.config.ts && pnpm exec vitest run -c vitest.cron.config.ts && pnpm exec vitest run -c vitest.store.config.ts && pnpm exec vitest run -c vitest.net.config.ts && pnpm exec vitest run -c vitest.assemble.config.ts && pnpm exec vitest run -c vitest.tabs.config.ts",
     "perf:bridge": "node scripts/perf-bridge.mjs"
   },
   "dependencies": {

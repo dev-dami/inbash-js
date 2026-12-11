@@ -1,6 +1,6 @@
 /**
  * cron.report: the durable outbox reporter against the real reference server
- * (`inbash/server` createRunsHandler) over Web Request/Response. The transport is
+ * (`@dev-dami/inbash/server` createRunsHandler) over Web Request/Response. The transport is
  * a ReportNet that can go offline or lose a response after the server stored it.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";

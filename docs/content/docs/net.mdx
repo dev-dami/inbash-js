@@ -16,7 +16,7 @@ If a provider blocks browsers, or needs an API key, put an authenticated gateway
 Pass the policy at boot as `net`, or replace it later with `runtime.net.setPolicy(policy)`. A new policy applies to requests dispatched after the call.
 
 ```ts
-import { Inbash, type NetPolicy } from "inbash";
+import { Inbash, type NetPolicy } from "@dev-dami/inbash";
 
 const net: NetPolicy = {
   allow: ["self", "api.example.com"],
@@ -135,6 +135,8 @@ await req.cancel();
 Progress arrives as events. `request.progress` carries `bytes` with `phase: "body"`, at most one per 50 ms. `request.response` fires once at headers (bytes 0) and once at completion (final bytes).
 
 ## From the guest
+
+With a guest NIC (`guestNetwork` `fetch` or `wisp`), agent-trust runs still cannot open sockets directly: the guest kernel rejects every pool uid's non-loopback egress, so agents keep using `inbash fetch` and its grants. App-trust runs (root) can use the NIC.
 
 ```sh
 inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>

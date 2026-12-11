@@ -6,14 +6,23 @@ Inbash is a local-first compute runtime for web applications that run agents. It
 
 | package | what | version |
 |---|---|---|
-| [`inbash`](packages/inbash) | the runtime, command helpers, a reference cron-report server, test helpers | 0.1.0 |
-| [`@inbash/react`](packages/react) | hooks and headless components over a runtime | 0.1.0 |
+| [`@dev-dami/inbash`](packages/inbash) | the runtime, command helpers, a reference cron-report server, test helpers | 0.1.0 |
+| [`@dev-dami/inbash-react`](packages/react) | hooks and headless components over a runtime | 0.1.0 |
 
 ## Install
 
+GitHub Packages hosts these packages, and it asks for a token even to install a public package. Create a personal access token (classic) with `read:packages`, export it as `GITHUB_TOKEN`, and add a `.npmrc` next to your `package.json`:
+
+```ini
+@dev-dami:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+Then:
+
 ```sh
-npm install inbash
-npm install @inbash/react react   # optional
+pnpm add @dev-dami/inbash
+pnpm add @dev-dami/inbash-react react   # optional
 ```
 
 ESM only. Node 22 or later, or a modern browser with a bundler.
@@ -21,7 +30,7 @@ ESM only. Node 22 or later, or a modern browser with a bundler.
 ## Quick start
 
 ```ts
-import { Inbash, sh, v86Driver } from "inbash";
+import { Inbash, sh, v86Driver } from "@dev-dami/inbash";
 
 // Node. In a browser pass image: { url } and v86Driver({ wasmUrl }) instead.
 const runtime = await Inbash.boot({ storage: "memory", image: { dir: "images/alpine/dist" }, kernel: v86Driver() });
@@ -53,7 +62,7 @@ The pages live in [`docs/content/docs`](docs/content/docs):
 - One tab per storage scope today ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
 - The guest is emulated i386 and slow. Cold boot in Node is 8-11 s; snapshot restore is about 1.5 s.
 - Guest network card modes can bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)); the default has no NIC.
-- The default image ships as `@inbash/image` on npm and is served through jsDelivr; self-host with `image: { url }`. Browser CORS is verified on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7)). There is no golden snapshot yet; benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
+- The default image is served from GitHub Pages (`https://dev-dami.github.io/inbash-js/image/v<version>/manifest.json`, with CORS), which works once the repository is public; self-host with `image: { url }` until then. There is no golden snapshot yet; benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
 
 The full list is in the [changelog](CHANGELOG.md).
 

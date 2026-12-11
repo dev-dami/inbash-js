@@ -15,7 +15,8 @@ interface BootReport {
 }
 
 type Harness = {
-  boot(scope?: string, storage?: "persistent" | "memory"): Promise<BootReport>;
+  boot(scope?: string, storage?: "persistent" | "memory", tabs?: "leader"): Promise<BootReport>;
+  role(): Promise<string>;
   opfsRoot(): Promise<string[]>;
   historySeqs(): Promise<number[]>;
   exec(cmd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }>;
@@ -195,6 +196,37 @@ describe("browser: built package in Chromium", () => {
       await ctx.close();
     }
   });
+
+  it('tabs: "leader": a follower runs exec and store through the leader, then is promoted when it closes', async () => {
+    const ctx = await browser.newContext();
+    const pa = await ctx.newPage();
+    const pb = await ctx.newPage();
+    for (const p of [pa, pb]) p.on("pageerror", (e) => errors.push(`[pageerror] ${e.message}`));
+    try {
+      await pa.goto(server.url);
+      await openPage(pa);
+      await pb.goto(server.url);
+      await openPage(pb);
+      await h((x) => x.boot("lead", "persistent", "leader"), undefined, pa);
+      await h((x) => x.boot("lead", "persistent", "leader"), undefined, pb);
+      expect([await h(async (x) => x.role(), undefined, pa), await h(async (x) => x.role(), undefined, pb)]).toEqual(["leader", "follower"]);
+      const echo = await h((x) => x.exec("echo hi"), undefined, pb);
+      expect(echo.stdout.trim()).toBe("hi");
+      await h((x) => x.storeSet("flights", "k", { v: 3 }), undefined, pb);
+      expect(await h((x) => x.storeGet("flights", "k"), undefined, pb)).toEqual({ v: 3 });
+      await h((x) => x.shutdown(), undefined, pa);
+      await pa.close();
+      const deadline = Date.now() + 120_000;
+      while ((await h(async (x) => x.role(), undefined, pb)) !== "leader") {
+        if (Date.now() > deadline) throw new Error("follower was not promoted");
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      expect(await h((x) => x.storeGet("flights", "k"), undefined, pb)).toEqual({ v: 3 });
+      await h((x) => x.shutdown(), undefined, pb);
+    } finally {
+      await ctx.close();
+    }
+  }, 240_000);
 
   it("no console errors in the page or its workers", () => {
     expect(errors).toEqual([]);

@@ -27,6 +27,7 @@ import { createLifecycle } from "./assemble/lifecycle.ts";
 import { createMachine } from "./assemble/machine.ts";
 import { createSnapshots } from "./assemble/snapshots.ts";
 import type { BootOptions, Runtime } from "./assemble/types.ts";
+import { createTabbed } from "./tabs/index.ts";
 import type { Db } from "./db/index.ts";
 
 export type { BootOptions, Runtime } from "./assemble/types.ts";
@@ -42,6 +43,10 @@ const DEFAULT_MEMORY = 128 * 1024 * 1024;
  * history calls made before start wait for it.
  */
 export function create(options: BootOptions = {}): Runtime {
+  return options.tabs === "leader" ? createTabbed(options, createLeader) : createLeader(options);
+}
+
+function createLeader(options: BootOptions): Runtime {
   const onError = defaultOnError;
   const tabId = crypto.randomUUID();
   const role = "leader" as const;
@@ -52,7 +57,7 @@ export function create(options: BootOptions = {}): Runtime {
   const scope = options.scope ?? "default";
 
   // One seq space across sessions: once the db is open, continue above the highest persisted seq.
-  const afterOpen = async (d: Db): Promise<void> => log.rebase(await d.eventMaxSeq());
+  const afterOpen = async (d: Db): Promise<void> => log.rebase(Math.max(await d.eventMaxSeq(), options.seqFloor ?? 0));
   const lazy = createLazyDb({ injected: options.db, node, storage, scope, sqliteWasmUrl: options.sqliteWasmUrl, afterOpen });
   const log = createEventLog({ db: lazy, retain: options.events?.retain, persist: options.events?.persist, onError });
   const { state } = log;
@@ -72,9 +77,16 @@ export function create(options: BootOptions = {}): Runtime {
     kernel: options.kernel,
     image: options.image,
     prepare: async () => void (await lazy.open()),
-    exec: { machineUp: () => exec.machineUp(), machineDown: (m) => exec.machineDown(m) },
+    exec: {
+      machineUp: () => exec.machineUp(),
+      machineDown: (m) => exec.machineDown(m),
+      setPool: (n) => exec.setPool(n),
+      pool: () => exec.pool(),
+      onPool: (l) => exec.onPool(l),
+    },
     cron: { open: (o) => cron.open(o), wake: () => cron.wake(), close: () => cron.close() },
     ...(snapshots === undefined ? {} : { snapshots }),
+    ...(options.restoreTimeoutMs === undefined ? {} : { restoreHandshakeMs: options.restoreTimeoutMs }),
     onError,
     onCrash: (error) => lifecycle.crashed(error),
   });
@@ -108,6 +120,7 @@ export function create(options: BootOptions = {}): Runtime {
     net,
     fs: fsRuntime.fs,
     dispatch: (op) => dispatch(envelope(op, "local")),
+    dispatchEnvelope: dispatch,
     persist: lifecycle.persist,
     shutdown: lifecycle.shutdown,
   };

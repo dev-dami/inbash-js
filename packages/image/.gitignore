@@ -1,7 +1,0 @@
-# Copied from images/alpine/dist by scripts/collect.mjs at release time; never committed.
-/manifest.json
-/vmlinuz
-/initrd.gz
-/seabios.bin
-/vgabios.bin
-/PACKAGES.txt

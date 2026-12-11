@@ -39,8 +39,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
       # k2, k3, exec, cron, store, net and assemble configs
-      - run: pnpm --filter inbash test
-      - run: pnpm --filter @inbash/react test
+      - run: pnpm --filter @dev-dami/inbash test
+      - run: pnpm --filter @dev-dami/inbash-react test
 
   image:
     runs-on: ubuntu-latest
@@ -71,13 +71,15 @@ jobs:
         with:
           name: alpine-image
           path: images/alpine/dist
-      - run: pnpm --filter inbash exec vitest run --project kernel
+      - run: pnpm --filter @dev-dami/inbash exec vitest run --project kernel
         timeout-minutes: 15
-      - run: pnpm --filter inbash exec vitest run --project exec-real
+      - run: pnpm --filter @dev-dami/inbash exec vitest run --project exec-real
         timeout-minutes: 10
-      - run: pnpm --filter inbash exec vitest run --project e2e
+      - run: pnpm --filter @dev-dami/inbash exec vitest run --project e2e
         timeout-minutes: 15
-      - run: pnpm --filter inbash exec vitest run --project snapshot
+      # Three runs back to back: the visibility-save restore flaked once in a few full-matrix runs (issue #11);
+      # a failure prints restoreFallback, saveError and the slot index (test/snapshot/boot.test.ts).
+      - run: for i in 1 2 3; do pnpm --filter @dev-dami/inbash exec vitest run --project snapshot || exit 1; done
         timeout-minutes: 15
 
   browser:
@@ -97,9 +99,9 @@ jobs:
           path: images/alpine/dist
       # The repo pins playwright-core 1.65.2 (packages/inbash); installing through it keeps the browser build in step.
       - name: Install Chromium
-        run: pnpm --filter inbash exec playwright-core install --with-deps chromium
+        run: pnpm --filter @dev-dami/inbash exec playwright-core install --with-deps chromium
       - run: pnpm -r build
-      - run: pnpm --filter inbash exec vitest run --project browser
+      - run: pnpm --filter @dev-dami/inbash exec vitest run --project browser
         timeout-minutes: 20
       - run: pnpm smoke:next
         timeout-minutes: 12
@@ -117,8 +119,8 @@ jobs:
           name: alpine-image
           path: images/alpine/dist
       - name: Install Chromium
-        run: pnpm --filter inbash exec playwright-core install --with-deps chromium
-      - run: pnpm --filter inbash --filter @inbash/react run build
+        run: pnpm --filter @dev-dami/inbash exec playwright-core install --with-deps chromium
+      - run: pnpm --filter @dev-dami/inbash --filter @dev-dami/inbash-react run build
       - name: Flyaux end-to-end
         run: pnpm --filter flyaux run e2e
         timeout-minutes: 25

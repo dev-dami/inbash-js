@@ -34,11 +34,11 @@ describe("createImageLoader", () => {
 });
 
 describe("default image", () => {
-  const manifestUrl = `https://cdn.jsdelivr.net/npm/@inbash/image@${VERSION}/manifest.json`;
+  const manifestUrl = `https://dev-dami.github.io/inbash-js/image/v${VERSION}/manifest.json`;
   const sha = async (b: Uint8Array<ArrayBuffer>) =>
     Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", b)), (x) => x.toString(16).padStart(2, "0")).join("");
 
-  it("builds the jsDelivr @inbash/image URL from the package version", () => {
+  it("builds the GitHub Pages image URL from the package version", () => {
     expect(DEFAULT_IMAGE_MANIFEST).toBe(manifestUrl);
     expect(VERSION).toBe((JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version);
   });
@@ -74,6 +74,7 @@ describe("default image", () => {
       expect((err as Error).message).toContain(manifestUrl);
       expect((err as Error).message).toContain("HTTP 404");
       expect((err as Error).message).toContain("pass options.image or host the image");
+      expect((err as Error).message).toContain("served from GitHub Pages once the repo is public");
     } finally {
       vi.unstubAllGlobals();
     }

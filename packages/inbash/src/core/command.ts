@@ -25,7 +25,7 @@
  * sends it to the guest (`RUN <id> <b64 script>`). Nothing upstream ever holds a glued string.
  *
  * This module is pure and has no runtime dependencies so servers can import
- * `inbash/command` to validate, diff, audit or replay commands without v86.
+ * `@dev-dami/inbash/command` to validate, diff, audit or replay commands without v86.
  */
 
 /** A value that may appear in a `sh` hole. Numbers are stringified at tag time. */

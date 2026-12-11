@@ -13,6 +13,6 @@ export default defineConfig({
   // directive in the inner files is redundant once bundled, so skip the warning.
   checks: { moduleLevelDirective: false },
   deps: {
-    neverBundle: ["react", "react/jsx-runtime", "inbash", /^inbash\//],
+    neverBundle: ["react", "react/jsx-runtime", "@dev-dami/inbash", /^@dev-dami\/inbash\//],
   },
 });

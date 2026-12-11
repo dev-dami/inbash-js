@@ -7,6 +7,7 @@
  * boot or `destroy` the adapter is spent: create a new one (the machine controller
  * already uses a fresh driver per restore attempt).
  */
+import type { BulkChannel } from "./adapter.ts";
 import { checkBoot, gateGuest, V86_CAPS } from "./adapter.ts";
 import type { AdapterBootOptions, GuestSession, KernelAdapter } from "./adapter.ts";
 import type { Command } from "../core/command.ts";
@@ -23,12 +24,14 @@ export interface V86AdapterOptions {
   readonly render?: (command: Command) => string;
   /** Cold-boot handshake timeout. Default 120 s. */
   readonly handshakeMs?: number;
-  /** Restore handshake timeout. Default 5 s (a restore that takes longer is treated as bad). */
+  /** Restore handshake timeout. Default 20 s: a loaded box restores slowly, and a timeout only skips the blob, it never deletes it. */
   readonly restoreHandshakeMs?: number;
 }
 
+/** virtio-console port of the raw bulk channel (guest /dev/vport0p2). */
+const BULK_PORT = 2;
 const COLD_HANDSHAKE_MS = 120_000;
-const RESTORE_HANDSHAKE_MS = 5_000;
+const RESTORE_HANDSHAKE_MS = 20_000;
 
 export function v86Adapter(options: V86AdapterOptions = {}): KernelAdapter {
   const caps = V86_CAPS;
@@ -72,7 +75,11 @@ export function v86Adapter(options: V86AdapterOptions = {}): KernelAdapter {
         state === undefined
           ? await guest.handshake("cold", options.handshakeMs ?? COLD_HANDSHAKE_MS)
           : await guest.handshake("restored", options.restoreHandshakeMs ?? RESTORE_HANDSHAKE_MS);
-      return { guest: gateGuest(guest, caps), handshake };
+      const bulk: BulkChannel = {
+        write: (bytes) => d.bulkWrite(BULK_PORT, bytes),
+        onData: (listener) => d.onBulk(listener, BULK_PORT),
+      };
+      return { guest: gateGuest(guest, caps), handshake, bulk };
     } catch (error) {
       await destroyOnce(d).catch(() => {});
       throw error;

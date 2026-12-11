@@ -45,10 +45,34 @@ function rehypeTableLabels() {
   return (tree: HNode) => walk(tree);
 }
 
+// Inline code chips: short ones (< 28 chars) stay whole, long ones get data-long and a
+// <wbr> after punctuation so they wrap there rather than mid-token (see global.css).
+function rehypeChipLength() {
+  const walk = (node: HNode, parent?: HNode) => {
+    if (
+      node.type === "element" &&
+      node.tagName === "code" &&
+      parent?.tagName !== "pre" &&
+      textOf(node).length >= 28
+    ) {
+      node.properties = { ...node.properties, "data-long": "" };
+      if (node.children?.length === 1 && node.children[0].type === "text") {
+        const parts = (node.children[0].value ?? "").split(/(?<=[./,:()_\-\[\]])/);
+        node.children = parts.flatMap((v, i) => [
+          ...(i ? [{ type: "element", tagName: "wbr", properties: {}, children: [] }] : []),
+          { type: "text", value: v },
+        ]);
+      }
+    }
+    (node.children ?? []).forEach((c) => walk(c, node));
+  };
+  return (tree: HNode) => walk(tree);
+}
+
 // Collections are declared with the macro in lib/source.ts (fumadocs-mdx 16).
 export default defineConfig({
   mdxOptions: {
-    rehypePlugins: (v) => [rehypeTableLabels, ...v],
+    rehypePlugins: (v) => [rehypeTableLabels, rehypeChipLength, ...v],
     rehypeCodeOptions: {
       themes: { light: inbashLight, dark: inbashDark },
       // no language icon: the header strip names the language in text

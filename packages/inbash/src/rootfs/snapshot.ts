@@ -72,8 +72,8 @@ export interface SnapshotInfo {
 
 export interface SnapshotStore {
   readonly key: (parts: SnapshotKeyParts) => Promise<string>;
-  /** The best valid snapshot for `key` under `mode` (session, else golden), or null. Stale blobs are deleted on the way. */
-  readonly loadBest: (key: string, mode: SnapshotMode) => Promise<{ readonly info: SnapshotInfo; readonly state: ArrayBuffer } | null>;
+  /** The best valid snapshot for `key` under `mode` (session, else golden), or null. Stale blobs are deleted on the way; blobs whose file is in `skip` are passed over and kept. */
+  readonly loadBest: (key: string, mode: SnapshotMode, skip?: readonly string[]) => Promise<{ readonly info: SnapshotInfo; readonly state: ArrayBuffer } | null>;
   /** Session: into the inactive A/B slot, then index.json flips. Golden: golden-<key>.v86, then index.json. */
   readonly save: (kind: "golden" | "session", key: string, state: ArrayBuffer | Uint8Array, seq: number, live?: boolean) => Promise<SnapshotInfo>;
   /** Delete the blob and its index pointer (it failed to restore). */
@@ -171,13 +171,13 @@ export function snapshotStore(options: SnapshotStoreOptions): SnapshotStore {
       return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
     },
 
-    loadBest: async (key, mode) => {
+    loadBest: async (key, mode, skip = []) => {
       if (mode === "off") return null;
       return serial(async () => {
         let index = await readIndex();
         for (const kind of mode === "session" ? (["session", "golden"] as const) : (["golden"] as const)) {
           const info = index[kind];
-          if (info === null) continue;
+          if (info === null || skip.includes(info.file)) continue;
           if (info.key !== key) {
             index = await drop(index, kind);
             continue;

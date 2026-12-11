@@ -25,6 +25,14 @@ const GET_RATIO = 4;
 const SET_RATIO = 8;
 const CEIL = { get: 2500, set: 2000, raw: 3000 };
 let rawOutMs = 0;
+/**
+ * Ratio baseline: median of 3 raw runs, never below RAW_FLOOR_MS. One raw sample varies a lot
+ * on shared CI (127 ms vs 440 ms get seen), so a single-sample ratio flakes. The median plus a
+ * floor tames it while the 4x/8x ratios still catch the regressions they guard (base64/jq
+ * paths were ~25x slower). The store samples are medians of 3 too; ceilings stay absolute.
+ */
+const RAW_FLOOR_MS = 200;
+const median = (xs: number[]): number => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
 const stats = (): BulkStats => (m.driver as unknown as { bulkStats: () => BulkStats }).bulkStats();
 
 beforeAll(async () => {
@@ -143,8 +151,10 @@ describe("BR: guest bridge on port 1", () => {
     for (let i = 0; i < 2; i++) expect((await run(m.guest, "inbash store get ns w")).stdout).toBe("warm\n");
     off();
     // T for the ratio limits: raw 1 MiB guest->host, warm, in this run.
-    rawOutMs = await rawOut(4001);
+    const raws = [await rawOut(4001), await rawOut(4003), await rawOut(4004)];
+    rawOutMs = Math.max(median(raws), RAW_FLOOR_MS);
     report.ratioBaseRawOutMs = Math.round(rawOutMs);
+    report.ratioBaseRawSamples = raws.map(Math.round);
     expect(rawOutMs).toBeLessThan(CEIL.raw);
   });
 
@@ -152,12 +162,16 @@ describe("BR: guest bridge on port 1", () => {
     const off = m.guest.onRpc(store);
     const value = randomBytes(786432).toString("base64");
     kv.set("ns/mb", value);
-    const r = await run(m.guest, "time inbash store get ns mb > /tmp/mb; md5sum < /tmp/mb; rm /tmp/mb");
+    const samples: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await run(m.guest, "time inbash store get ns mb > /tmp/mb; md5sum < /tmp/mb; rm /tmp/mb");
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout.split(" ")[0]).toBe(md5(`${value}\n`));
+      samples.push(guestMs(r.stderr));
+    }
     off();
-    expect(r.exitCode).toBe(0);
-    expect(r.stdout.split(" ")[0]).toBe(md5(`${value}\n`));
-    const ms = guestMs(r.stderr);
-    report.storeGet1MiB = { guestMs: ms, runMs: Math.round(r.ms) };
+    const ms = median(samples);
+    report.storeGet1MiB = { guestMs: ms, samples };
     expect(ms).toBeLessThan(GET_RATIO * rawOutMs);
     expect(ms).toBeLessThan(CEIL.get);
   });
@@ -165,14 +179,19 @@ describe("BR: guest bridge on port 1", () => {
   it("300 KB `inbash store set` < SET_RATIO x 0.3 raw out and < 2 s, byte-exact", async () => {
     const off = m.guest.onRpc(store);
     const prep = await run(m.guest, "head -c 225000 /dev/urandom | base64 -w0 > /tmp/v; md5sum < /tmp/v");
-    const r = await run(m.guest, "time inbash store set ns kb300 < /tmp/v");
+    const samples: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      kv.delete("ns/kb300");
+      const r = await run(m.guest, "time inbash store set ns kb300 < /tmp/v");
+      expect(r.exitCode).toBe(0);
+      expect(r.stderr).toMatch(/^real/);
+      expect((kv.get("ns/kb300") as string).length).toBe(300000);
+      expect(md5(kv.get("ns/kb300") as string)).toBe(prep.stdout.split(" ")[0]);
+      samples.push(guestMs(r.stderr));
+    }
     off();
-    expect(r.exitCode).toBe(0);
-    expect(r.stderr).toMatch(/^real/);
-    expect((kv.get("ns/kb300") as string).length).toBe(300000);
-    expect(md5(kv.get("ns/kb300") as string)).toBe(prep.stdout.split(" ")[0]);
-    const ms = guestMs(r.stderr);
-    report.storeSet300KB = { guestMs: ms, runMs: Math.round(r.ms) };
+    const ms = median(samples);
+    report.storeSet300KB = { guestMs: ms, samples };
     expect(ms).toBeLessThan(SET_RATIO * 0.3 * rawOutMs);
     expect(ms).toBeLessThan(CEIL.set);
   });

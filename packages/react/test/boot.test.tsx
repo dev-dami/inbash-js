@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BootOptions } from "inbash";
+import type { BootOptions } from "@dev-dami/inbash";
 import { InbashProvider, useBoot, useMachine } from "../src/index.ts";
 import { __resetRuntimes } from "../src/runtime.tsx";
 import { FakeRuntime, machineDetail } from "./fake.ts";
@@ -10,8 +10,8 @@ import { FakeRuntime, machineDetail } from "./fake.ts";
 const created: FakeRuntime[] = [];
 let failNextBoot = false;
 let gateNextShutdown: Promise<void> | undefined;
-vi.mock("inbash", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("inbash")>()),
+vi.mock("@dev-dami/inbash", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@dev-dami/inbash")>()),
   create: () => {
     const runtime = new FakeRuntime();
     // A machine already running rejects `start` with invalid-transition: a failed boot.

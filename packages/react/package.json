@@ -1,5 +1,5 @@
 {
-  "name": "@inbash/react",
+  "name": "@dev-dami/inbash-react",
   "version": "0.1.0",
   "description": "React hooks and headless components that drive and observe an Inbash runtime.",
   "keywords": [
@@ -39,8 +39,8 @@
     "./package.json": "./package.json"
   },
   "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
     "access": "public",
-    "provenance": true,
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",
@@ -55,14 +55,14 @@
     "test": "vitest run"
   },
   "peerDependencies": {
-    "inbash": "^0.1.0",
+    "@dev-dami/inbash": "^0.1.0",
     "react": "^19.0.0"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "inbash": "workspace:*",
+    "@dev-dami/inbash": "workspace:*",
     "jsdom": "^31.0.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

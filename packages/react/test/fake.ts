@@ -1,8 +1,8 @@
 /**
- * Test doubles for @inbash/react. Not shipped. They implement the inbash types
+ * Test doubles for @dev-dami/inbash-react. Not shipped. They implement the inbash types
  * so the hooks are exercised through the same contract a real runtime offers.
  */
-import { ControllerError, TRANSITIONS } from "inbash";
+import { ControllerError, TRANSITIONS } from "@dev-dami/inbash";
 import type {
   Caps,
   Controller,
@@ -25,7 +25,7 @@ import type {
   Store,
   StoreController,
   Verb,
-} from "inbash";
+} from "@dev-dami/inbash";
 import type { InbashRuntime } from "../src/index.ts";
 
 const notUsed = (): never => {
@@ -254,6 +254,7 @@ export class FakeRuntime implements InbashRuntime {
   readonly cron: InbashRuntime["cron"] = { register: notUsed, get: notUsed, list: notUsed, remove: notUsed, export: notUsed, observe: notUsed, report: notUsed };
   readonly net: InbashRuntime["net"] = { fetch: notUsed, policy: notUsed, setPolicy: notUsed, list: notUsed, observe: notUsed };
   readonly dispatch: InbashRuntime["dispatch"] = notUsed;
+  readonly dispatchEnvelope: InbashRuntime["dispatchEnvelope"] = notUsed;
   readonly persist: InbashRuntime["persist"] = notUsed;
   readonly fs: InbashRuntime["fs"] = { readFile: notUsed as InbashRuntime["fs"]["readFile"], writeFile: notUsed, list: notUsed, stat: notUsed, mkdir: notUsed, rm: notUsed, rename: notUsed, watch: notUsed };
   shutdowns: number = 0;

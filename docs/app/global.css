@@ -717,7 +717,7 @@ pre {
 }
 /* running text: a long inline code span (useSyncExternalStore(...)) may break
    where it would overflow; short identifiers move to the next line whole */
-.prose :where(p, li) > code:not(pre code) {
+.prose :where(p, li) > code:not(pre code)[data-long] {
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -822,6 +822,27 @@ pre {
     width: 18%;
   }
 }
+/* fs methods table: signature gets 46% so `watch` keeps its `})` with the call;
+   browser-limits Measured table: the number column gets 18% */
+@media (min-width: 640px) {
+  .prose .ib-fs table,
+  .prose .ib-measured table {
+    table-layout: fixed;
+  }
+  .prose .ib-fs th:first-child { width: 16%; }
+  .prose .ib-fs th:nth-child(2) { width: 46%; }
+  .prose .ib-fs th:last-child { width: 38%; }
+  .prose .ib-fs td:nth-child(2) code { overflow-wrap: break-word; }
+  .prose .ib-measured th:first-child,
+  .prose .ib-measured td:first-child,
+  .prose .ib-measured td:first-child code {
+    white-space: normal;
+    overflow-wrap: break-word;
+    width: 34%;
+  }
+  .prose .ib-measured th:nth-child(2) { width: 18%; }
+  .prose .ib-measured th:last-child { width: 48%; }
+}
 /* two-column prose tables (threat model): fixed 44 / 56 so neither column crushes */
 @media (min-width: 640px) {
   .prose .ib-plain table {
@@ -833,11 +854,19 @@ pre {
     white-space: normal;
     overflow-wrap: break-word;
   }
-  .prose .ib-plain th:first-child {
+  .prose .ib-plain table:not(:has(th:nth-child(3))) th:first-child {
     width: 44%;
   }
-  .prose .ib-plain th:last-child {
+  .prose .ib-plain table:not(:has(th:nth-child(3))) th:last-child {
     width: 56%;
+  }
+  /* three columns (storage quotas): 20 / 40 / 40 so the middle one is not crushed */
+  .prose .ib-plain table:has(th:nth-child(3)) th:first-child {
+    width: 20%;
+  }
+  .prose .ib-plain table:has(th:nth-child(3)) th:nth-child(2),
+  .prose .ib-plain table:has(th:nth-child(3)) th:last-child {
+    width: 40%;
   }
 }
 .prose td .ib-status {
@@ -875,6 +904,9 @@ pre {
     min-width: 0 !important;
   }
   .prose td code {
+    white-space: nowrap !important;
+  }
+  .prose td code[data-long] {
     white-space: normal !important;
     overflow-wrap: anywhere;
   }

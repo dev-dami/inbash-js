@@ -28,6 +28,10 @@
 # reply body) and nothing else (a fork + exec is ~20-80 ms on a loaded host); the
 # CLI's own forks are listed in inbash.
 #
+# Port 2 (/dev/vport0p2, raw, root 0600): the adapter's bulk channel (caps.bulk), bytes
+# with no framing. The agent keeps it open (a generic port admits one opener) and drains
+# host->guest bytes to /dev/null; edit the sink line to serve the bytes instead.
+#
 # Bulk channel: process output (OUT) goes raw over virtio-console port 0
 # (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
 # of payload at best (guest 8250 driver cost); hvc0 carries MiB/s. A frame is a
@@ -40,11 +44,12 @@ P=$D/p
 R=$D/rpc
 F=$D/out.fifo
 H=/dev/hvc0
-B=/dev/vport0p1
+B=/dev/vport0p1   # resolved after virtio_console loads: with a NIC the console is vport1pN, not vport0pN
+B2=/dev/vport0p2
 Q=$D/rpcq.fifo
 MAX=8388608   # RPC request/reply limit (MAX_RPC_BYTES)
 PFX="$(printf '\036')INB1"
-# Card SEC: agent-trust runs execute as a pool user inbN (uid 10000+N, N=1..16).
+# Card SEC: agent-trust runs execute as a pool user inbN (uid 10000+N, N=1..$POOL, default 16).
 # Everything under $D is root-only except the per-run channel $C/<id>
 # (root:inbN 2750: the run's user can read replies and write its request FIFO,
 # nothing else; root-owned, so no symlink the agent plants is ever followed).
@@ -68,6 +73,9 @@ SEQ0=1000000000
 # uid that still has processes after it is quarantined ($U/inbN = "q <id>": never
 # reassigned, its files left alone). The su string also sets ulimit -u 128 -n 256.
 G=/sys/fs/cgroup
+# Pool size: written into the image by the Dockerfile (INBASH_UID_POOL); 16 if absent.
+POOL=; read -r POOL < /etc/inbash-uidpool 2>/dev/null
+case $POOL in ''|*[!0-9]*|0) POOL=16;; esac
 # Size caps (tmpfs): /tmp and $D 25% of RAM each (inittab), each run's channel $C/<id> CSZ (> MAX).
 CSZ=12m
 
@@ -84,13 +92,20 @@ cat 0<>"$F" &      # the emitter; stdout is ttyS0
 exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
 chmod 600 "$D/agent.log"
 echo +pids > "$G/cgroup.subtree_control"
-set --; N=1; while [ $N -le 16 ]; do set -- "$@" "$G/inb$N"; N=$((N + 1)); done
+set --; N=1; while [ $N -le $POOL ]; do set -- "$@" "$G/inb$N"; N=$((N + 1)); done
 mkdir -p "$@"; for x; do echo 128 > "$x/pids.max"; done; set --
 modprobe virtio_pci; modprobe virtio_console
+# The virtio device index depends on PCI order (a NIC at boot takes virtio0), so find the console's port 1
+# by glob. Never open a guessed path: `exec 8<>` on a missing /dev node would create a plain file.
+i=0; while [ $i -lt 250 ]; do for B in /dev/vport*p1; do [ -c "$B" ] && break 2; done; sleep 0.02; i=$((i+1)); done
+[ -c "$B" ] || B=/dev/vport0p1
+B2=${B%p1}p2
 i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
 i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 8<>"$B"
+i=0; while [ ! -c "$B2" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+cat "$B2" >/dev/null 2>&1 &   # raw bulk sink: holds port 2 open so the host can write
 chmod 600 /dev/ttyS* /dev/hvc* /dev/vport* /dev/console 2>/dev/null
 
 emit() { echo "$PFX $*" >&3; }
@@ -131,7 +146,7 @@ watch() {
     relay "$id" "$((10000 + ${u#inb}))" 2>>"$D/agent.log" &
     echo $! > "$d/relay"
     ( exec 3>&- 4>&- 5>&- 8>&-
-      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
+      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; cd \"\$TMPDIR\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
         <"$d/in" >"$d/out" 2>"$d/err"
       echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
   else
@@ -268,11 +283,28 @@ pend() {
   done
 }
 
-# A free pool user for run $1: u=inbN (builtins only; do_run is serial).
+# A free pool user for run $1: u=inbN (builtins only; do_run is serial). When none is
+# free, re-sweep each quarantined uid ("q <id>"): if its processes are gone now, clean
+# it like a normal run end and reuse it. On failure qn = the quarantined count.
 pick() {
-  N=1; u=
-  while [ $N -le 16 ]; do
-    if [ ! -e "$U/inb$N" ]; then echo "$1" > "$U/inb$N"; u=inb$N; return 0; fi
+  pi=$1; N=1; u=; qn=0
+  while [ $N -le $POOL ]; do
+    if [ ! -e "$U/inb$N" ]; then echo "$pi" > "$U/inb$N"; u=inb$N; return 0; fi
+    N=$((N + 1))
+  done
+  N=1
+  while [ $N -le $POOL ]; do
+    qa= qi=; read -r qa qi < "$U/inb$N" 2>/dev/null
+    if [ "$qa" = q ]; then
+      # Subshell: ukill/ipcclean/sweep set globals (ck, cp, i, o, c, ...) that do_run reuses.
+      if ( ukill "inb$N" ) ; then
+        case $qi in *[!a-z0-9]*|'') qi=-;; esac
+        ( ipcclean "$((10000 + N))"; ufind -user "$((10000 + N))" )
+        umount -l "$C/$qi" 2>/dev/null; rm -rf "$C/$qi" "$S/$qi".*
+        echo "$pi" > "$U/inb$N"; u=inb$N; return 0
+      fi
+      qn=$((qn + 1))
+    fi
     N=$((N + 1))
   done
   return 1
@@ -294,7 +326,8 @@ do_run() {
   if [ -e "$d" ]; then emit ERR "$1" "$(b64 'id in use')"; return; fi
   case ${4:-agent} in app|agent) ;; *) emit ERR "$1" "$(b64 'bad trust')"; return;; esac
   if [ "${4:-agent}" = agent ]; then
-    pick "$1" || { emit ERR "$1" "$(b64 'no free user')"; return; }
+    [ "$NETISO" = 1 ] || { emit ERR "$1" "$(b64 'network isolation unavailable')"; return; }
+    pick "$1" || { emit ERR "$1" "$(b64 "no free user (quarantined $qn)")"; return; }
     c=$C/$1
     rm -rf "$c"
     # The channel is the run's own tmpfs (size $CSZ): filling its TMPDIR or staged
@@ -618,7 +651,7 @@ do_reap() {
   # Pool-user processes that left their process group (setsid, double fork): kill
   # every pool cgroup at once, then wait per taken uid. A uid with survivors stays
   # quarantined; the others' temp files go (find is a fork, only if a uid was taken).
-  N=1; while [ $N -le 16 ]; do echo 1 > "$G/inb$N/cgroup.kill" 2>/dev/null; N=$((N + 1)); done
+  N=1; while [ $N -le $POOL ]; do echo 1 > "$G/inb$N/cgroup.kill" 2>/dev/null; N=$((N + 1)); done
   qs=; set --
   for x in "$U"/inb*; do
     [ -e "$x" ] || break
@@ -634,6 +667,18 @@ do_reap() {
   emit ACK reap
   exec 7>&-
 }
+
+# Card NIC: a guest NIC (modprobe virtio_net, from an app run) must not give a pool uid a
+# route around the host's grants. Before any run, every pool uid is REJECTed on every
+# non-loopback egress (IPv4 and IPv6, TCP/UDP/raw: the owner match sees every socket);
+# agents reach the network only through `inbash fetch`. No rules, no agent runs.
+NETISO=0
+NICPOOL=16; [ -r /etc/inbash-uidpool ] && read -r NICPOOL < /etc/inbash-uidpool
+case $NICPOOL in ''|*[!0-9]*|0) NICPOOL=16;; esac
+for m in xt_owner iptable_filter ipt_REJECT ip6table_filter ip6t_REJECT; do modprobe "$m" 2>/dev/null; done
+if iptables-legacy -F OUTPUT && iptables-legacy -A OUTPUT -m owner --uid-owner 10001-$((10000 + NICPOOL)) ! -o lo -j REJECT \
+   && ip6tables-legacy -F OUTPUT && ip6tables-legacy -A OUTPUT -m owner --uid-owner 10001-$((10000 + NICPOOL)) ! -o lo -j REJECT; then NETISO=1
+else echo "network isolation unavailable" >> "$D/agent.log"; fi
 
 reader 2>>"$D/agent.log" &
 writer 2>>"$D/agent.log" &

@@ -15,7 +15,7 @@ A command is never a glued string. It is a value with one of two shapes, it seri
 | `script` | `` sh`jq -c ${filter} ${file}` `` or `script("apk info")` | POSIX `sh` source: developer-written template text plus quoted values |
 
 ```ts
-import { argv, sh, script, render, canonical, describe } from "inbash";
+import { argv, sh, script, render, canonical, describe } from "@dev-dami/inbash";
 
 const filter = ".fares[] | select(. < 500)";
 const file = "/data/LOS-LHR.json";
@@ -40,10 +40,10 @@ The rule behind `sh`: every byte of a rendered script is either template text yo
 
 Quoting stops the shell from reading a value as syntax. It does not stop the program from reading a value that starts with `-` as an option. Put `--` before untrusted operands: `` sh`rm -- ${path}` ``, `argv("grep", "--", pattern, file)`.
 
-`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in `/tmp`, which is shared between runs; use `$TMPDIR` for scratch files in agent runs. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
+`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in their private `$TMPDIR`, which only that run can see (images built before this change start in the shared `/tmp`; the agent in the image decides, so use `$TMPDIR` explicitly if you must support both). An explicit `cwd` always wins. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
 
 ```ts
-import { sh, withOptions } from "inbash";
+import { sh, withOptions } from "@dev-dami/inbash";
 
 const cmd = withOptions(sh`sqlite3 fares.db ${query}`, {
   cwd: "/data",
@@ -55,12 +55,12 @@ Malformed commands throw `CommandError` at build time, before anything reaches t
 
 ### Why commands are data
 
-A command that is data can be stored in a cron row, replayed from the ledger, diffed, audited and validated on a server. `inbash/command` exports the same helpers with no runtime and no v86, so a server can check what a browser asked to run.
+A command that is data can be stored in a cron row, replayed from the ledger, diffed, audited and validated on a server. `@dev-dami/inbash/command` exports the same helpers with no runtime and no v86, so a server can check what a browser asked to run.
 
 ## Running and awaiting
 
 ```ts
-import { ExecError } from "inbash";
+import { ExecError } from "@dev-dami/inbash";
 
 // { exitCode: 0, signal: null, stdout: "hi\n", stderr: "",
 //   truncated: false, durationMs }
@@ -100,7 +100,10 @@ if (r.exitCode !== 0) console.log("not found");
 | `parent` | none | a controller id this process cascades from; cron sets it to `job:<id>` |
 | `start` | `true` | `false` creates the controller `idle`; call `start()` |
 | `trust` | `"agent"` | `"agent"` runs as an unprivileged pool uid; `"app"` runs as root. See [security](/docs/security) |
+| `queueTimeoutMs` | `60000` | agent trust only: how long to wait for a free pool uid before failing `pool_exhausted` |
 | `grants` | nothing | what an agent process may reach through the guest CLI: `{ store: [namespaces], net: [origins], rate }` |
+
+Agent runs each take one uid from a pool of 32 (set at image build with the `INBASH_UID_POOL` build arg; the image manifest records `uidPool`). When every uid is taken, the next run waits in a first-in-first-out queue and the process emits `process.queued` (with its `position`, the queue `depth` and the pool state) and later `process.dequeued`. A wait longer than `queueTimeoutMs` fails the process with `error.code` `pool_exhausted`. A uid whose processes would not die is quarantined and re-swept when the pool runs dry; `machine.inspect().detail.pool` shows `{ size, free, quarantined }`. App-trust runs never use the pool.
 
 A process runs as an unprivileged user unless you ask for root. Commands that need it, such as installing packages, opt in:
 

@@ -30,17 +30,17 @@ An adapter declares what it can do as a plain object, `Capabilities`. The runtim
 | `posix` | no shell: commands must be `argv` | `true` |
 | `users` | one identity for every process; spawning with trust "agent" rejects `unsupported` when the adapter declares `users: false` ([security](/docs/security)) | `true` |
 | `networking` | the guest NIC modes it offers, a list | `gateway` (default, no NIC), `fetch`, `wisp`; the last two give the guest a NIC that bypasses net policy, see [security](/docs/security#not-defended) |
-| `bulk` | no bulk byte channel on the adapter; files and big replies go over the control line | `false`: the v86 guest link uses its bridge v2 port internally ([measured](/docs/browser-limits#measured)) |
+| `bulk` | no bulk byte channel on the adapter; files and big replies go over the control line | `true`: virtio-console port 2 (guest `/dev/vport0p2`), raw bytes with no framing. For callers that need a side channel next to the agent's own control and output ports; the guest drains it to `/dev/null` until you replace the sink in `inbashd` ([measured](/docs/browser-limits#measured)) |
 
 The process controller reads these at verb time. Until the machine reports its capabilities, a process advertises the most restrictive set.
 
 ## Conformance
 
-`inbash/testing` exports `runConformance`, the one suite every adapter must pass. It is framework-neutral: you hand it your runner's `describe`, `it`, `beforeAll`, `afterAll` and `skip`.
+`@dev-dami/inbash/testing` exports `runConformance`, the one suite every adapter must pass. It is framework-neutral: you hand it your runner's `describe`, `it`, `beforeAll`, `afterAll` and `skip`.
 
 ```ts
 import { describe, it, beforeAll, afterAll } from "vitest";
-import { conformanceScripts, runConformance, testAdapter, TEST_BOOT } from "inbash/testing";
+import { conformanceScripts, runConformance, testAdapter, TEST_BOOT } from "@dev-dami/inbash/testing";
 
 // the scripted double; pass your own adapter factory instead
 runConformance(

@@ -15,20 +15,12 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: NPM_TOKEN is set
-        run: |
-          if [ -z "$NPM_TOKEN" ]; then
-            echo "::error title=Missing secret::NPM_TOKEN is not set. Add an npm automation token as the repository secret NPM_TOKEN (Settings > Secrets and variables > Actions), then re-run."
-            exit 1
-          fi
       - name: Tag matches package versions
         run: |
           want="${GITHUB_REF_NAME#v}"
-          for p in packages/image packages/inbash packages/react; do
+          for p in packages/inbash packages/react; do
             got=$(node -p "require('./$p/package.json').version")
             if [ "$got" != "$want" ]; then
               echo "::error title=Version mismatch::tag $GITHUB_REF_NAME expects $want but $p/package.json has $got. Bump versions, commit, and re-tag."
@@ -41,44 +33,52 @@ jobs:
     needs: preflight
     uses: ./.github/workflows/ci.yml
 
-  release:
+  # Benchmarks on ubuntu-24.04 (bench.yml). A bench failure never blocks the release; bench.md is attached when it succeeded.
+  bench:
     needs: ci
+    uses: ./.github/workflows/bench.yml
+
+  release:
+    needs: [ci, bench]
+    if: ${{ !cancelled() && needs.ci.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
+      packages: write
+      pages: write
       id-token: write
+    outputs:
+      pages: ${{ steps.pages.outputs.enabled }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
-      # registry-url makes setup-node write an .npmrc that reads NODE_AUTH_TOKEN.
+      # GitHub Packages only takes packages scoped to the repo owner (@dev-dami). registry-url and
+      # scope make setup-node write an .npmrc that sends NODE_AUTH_TOKEN (the job's GITHUB_TOKEN).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+          registry-url: https://npm.pkg.github.com
+          scope: '@dev-dami'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: alpine-image
           path: images/alpine/dist
       - name: Build packages
-        run: pnpm --filter inbash --filter @inbash/react run build
-      - name: Collect the image into @inbash/image
-        run: node packages/image/scripts/collect.mjs
-      # Order matters and the job is re-runnable: publish to npm first (the default image URL needs
-      # @inbash/image on npm), then create the GitHub release idempotently as a mirror.
-      # pnpm publishes in dependency order (inbash before @inbash/react) and skips versions already on npm, so a re-run resumes.
-      - name: Dry-run publish
-        run: pnpm publish -r --dry-run --no-git-checks
-      - name: Publish to npm with provenance
+        run: pnpm --filter @dev-dami/inbash --filter @dev-dami/inbash-react run build
+      # Order matters and the job is re-runnable: publish the packages first, then create the GitHub
+      # release idempotently (a mirror of the image), then deploy the image to Pages.
+      # pnpm publishes in dependency order (inbash before inbash-react) and skips versions already
+      # in the registry, so a re-run resumes. GitHub Packages has no npm provenance.
+      - name: Publish to GitHub Packages
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: 'true'
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag=()
           case "$GITHUB_REF_NAME" in *-*) tag=(--tag next) ;; esac
-          pnpm publish -r --access public --no-git-checks "${tag[@]}"
+          pnpm publish -r --no-git-checks "${tag[@]}"
       - name: Assemble release assets
         run: |
           mkdir release-assets
@@ -95,3 +95,59 @@ jobs:
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" "${flags[@]}"
           gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+      # Bench attach: the release job's `if: !cancelled() && ci succeeded` (above) lets it run even when
+      # bench failed or was skipped, so a bench failure never blocks publishing. These steps are gated on
+      # bench success and sit after the release exists, so they only ever add bench.md.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.bench.result == 'success' }}
+        with:
+          name: bench
+          path: bench-out
+      - name: Attach bench.md to the GitHub release
+        if: ${{ needs.bench.result == 'success' }}
+        run: gh release upload "$GITHUB_REF_NAME" bench-out/bench.md --repo "$GITHUB_REPOSITORY" --clobber
+      # Browsers cannot fetch release assets (no CORS); GitHub Pages sends Access-Control-Allow-Origin: *.
+      # Pages needs a public repo (or a paid plan) and Source: GitHub Actions. If it is not ready,
+      # warn and skip: the packages and the release are already out, so this must not fail the run.
+      - name: Check GitHub Pages
+        id: pages
+        run: |
+          if build=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type 2>/dev/null) && [ "$build" = workflow ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=GitHub Pages not ready::Skipping the image deploy. Make the repo public and set Settings > Pages > Source: GitHub Actions, then re-run this job. Until then the default image URL answers 404 (the release assets still hold the image)."
+          fi
+      # A Pages deploy replaces the whole site, so the artifact must hold every earlier version's image
+      # too (old package versions point at image/v<their version>/). Rebuild the tree from all releases.
+      - name: Build the Pages tree from all releases
+        if: steps.pages.outputs.enabled == 'true'
+        run: |
+          mkdir -p site/image
+          for tag in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName'); do
+            mkdir -p "site/image/$tag"
+            if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "site/image/$tag" 2>/dev/null || [ ! -f "site/image/$tag/manifest.json" ]; then
+              echo "skipping $tag: no image assets"
+              rm -rf "site/image/$tag"
+            fi
+          done
+          ls site/image
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: steps.pages.outputs.enabled == 'true'
+        with:
+          path: site
+
+  pages:
+    needs: release
+    if: needs.release.outputs.pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

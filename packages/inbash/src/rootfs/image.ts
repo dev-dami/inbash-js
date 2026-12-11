@@ -27,6 +27,8 @@ export interface ImageManifest {
   readonly packages: readonly string[];
   /** Smallest legal guest RAM: 64 MiB + initrd bytes, rounded up to 16 MiB. */
   readonly minMemoryBytes: number;
+  /** Agent-trust pool users baked into the guest (INBASH_UID_POOL). Absent (older images): 16. */
+  readonly uidPool?: number;
   /** Optional published golden snapshot per (memory, network) so first visit skips the cold boot. */
   readonly snapshots?: readonly { readonly key: string; readonly artifact: Artifact }[];
 }
@@ -55,10 +57,11 @@ export interface ResolveImageOptions {
 }
 
 /**
- * Manifest of the `@inbash/image` npm package matching this package version (browsers' and Node's
- * last-resort default). jsDelivr serves npm files with CORS headers, which GitHub release downloads lack.
+ * Manifest of the image matching this package version (browsers' and Node's last-resort default),
+ * served from GitHub Pages, which sends `Access-Control-Allow-Origin: *`. GitHub release assets
+ * have no CORS headers, so browsers cannot fetch them. Pages works once the repo is public.
  */
-export const DEFAULT_IMAGE_MANIFEST: string = `https://cdn.jsdelivr.net/npm/@inbash/image@${VERSION}/manifest.json`;
+export const DEFAULT_IMAGE_MANIFEST: string = `https://dev-dami.github.io/inbash-js/image/v${VERSION}/manifest.json`;
 
 /** OPFS directory holding fetched artifacts, one file per sha256. */
 const OPFS_CACHE_DIR = "inbash-images";

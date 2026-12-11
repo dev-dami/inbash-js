@@ -32,7 +32,7 @@ function place(src, dest) {
 const fromInbash = createRequire(join(repo, "packages/inbash/package.json"));
 place(fromInbash.resolve("v86/build/v86.wasm"), join(out, "v86.wasm"));
 const sqliteWasm = join(repo, "packages/inbash/dist/sqlite3.wasm");
-if (!existsSync(sqliteWasm)) throw new Error(`assets: ${sqliteWasm} is missing; run \`pnpm --filter inbash build\`.`);
+if (!existsSync(sqliteWasm)) throw new Error(`assets: ${sqliteWasm} is missing; run \`pnpm --filter @dev-dami/inbash build\`.`);
 place(sqliteWasm, join(out, "sqlite3.wasm"));
 const OWN = new Set(["v86.wasm", "sqlite3.wasm"]);
 

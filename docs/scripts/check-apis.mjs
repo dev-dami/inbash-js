@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * check:apis — every name a docs code block imports from "inbash",
- * "inbash/command" or "@inbash/react" must be exported by that package's entry.
+ * check:apis — every name a docs code block imports from "@dev-dami/inbash",
+ * "@dev-dami/inbash/command" or "@dev-dami/inbash-react" must be exported by that package's entry.
  *
  * Reads the ```ts / ```tsx blocks in docs/content/**\/*.mdx, collects their
  * `import { ... } from "<pkg>"` statements (type-only imports included) and
@@ -16,9 +16,11 @@ const docs = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = join(docs, "..");
 
 const ENTRIES = {
-  inbash: "packages/inbash/src/index.ts",
-  "inbash/command": "packages/inbash/src/core/command.ts",
-  "@inbash/react": "packages/react/src/index.ts",
+  "@dev-dami/inbash": "packages/inbash/src/index.ts",
+  "@dev-dami/inbash/command": "packages/inbash/src/core/command.ts",
+  "@dev-dami/inbash/server": "packages/inbash/src/server/index.ts",
+  "@dev-dami/inbash/testing": "packages/inbash/src/testing/index.ts",
+  "@dev-dami/inbash-react": "packages/react/src/index.ts",
 };
 
 /** Names exported by one entry file: `export { a, b as c } from`, `export type { ... }`, declarations. */
@@ -46,6 +48,7 @@ function mdxFiles(dir) {
 
 const exported = Object.fromEntries(Object.entries(ENTRIES).map(([pkg, file]) => [pkg, exportsOf(file)]));
 const misses = [];
+const unmapped = [];
 let blocks = 0;
 let checked = 0;
 
@@ -58,7 +61,10 @@ for (const file of [...mdxFiles(join(docs, "content")), ...readmes]) {
     blocks += 1;
     for (const imp of block[1].matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g)) {
       const pkg = imp[2];
-      if (!(pkg in exported)) continue;
+      if (!(pkg in exported)) {
+        if (/^@dev-dami\//.test(pkg)) unmapped.push(`${relative(root, file)}: import from "${pkg}" has no entry in ENTRIES`);
+        continue;
+      }
       for (const part of imp[1].split(",")) {
         const name = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim();
         if (!name) continue;
@@ -69,6 +75,10 @@ for (const file of [...mdxFiles(join(docs, "content")), ...readmes]) {
   }
 }
 
+if (unmapped.length > 0) {
+  console.error(`check:apis: ${unmapped.length} import(s) from an unmapped @dev-dami/* specifier\n${unmapped.join("\n")}`);
+  process.exit(1);
+}
 if (misses.length > 0) {
   console.error(`check:apis: ${misses.length} unknown import(s)\n${misses.join("\n")}`);
   process.exit(1);

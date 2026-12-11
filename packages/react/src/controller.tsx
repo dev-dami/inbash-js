@@ -1,6 +1,6 @@
 "use client";
-import { availableVerbs } from "inbash";
-import type { AnyController, AnySnapshot, Controller, Kind, Semantics, Snapshot, Verb } from "inbash";
+import { availableVerbs } from "@dev-dami/inbash";
+import type { AnyController, AnySnapshot, Controller, Kind, Semantics, Snapshot, Verb } from "@dev-dami/inbash";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 

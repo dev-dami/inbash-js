@@ -113,6 +113,13 @@ export type Signal = "STOP" | "CONT" | "TERM" | "KILL" | "INT" | "HUP";
 
 export type MachinePhase = "fetching-image" | "booting" | "restoring" | "ready" | "halted" | "down";
 
+/** The agent-trust uid pool: `free` is size minus live runs minus quarantined uids (the guest's last report). */
+export interface PoolInfo {
+  readonly size: number;
+  readonly free: number;
+  readonly quarantined: number;
+}
+
 export interface MachineDetail {
   readonly phase: MachinePhase;
   readonly memoryBytes: number;
@@ -125,9 +132,13 @@ export interface MachineDetail {
    * candidate or the cold boot took over; null/absent: none was.
    */
   readonly restoreFallback?: { readonly candidate: "session" | "golden"; readonly reason: string } | null;
+  /** A snapshot restore failed once and the retry on the same blob succeeded. */
+  readonly restoreRetried?: boolean;
   /** The last snapshot save that failed (e.g. ENOSPC); the snapshot of that kind is stale. null/absent: none. */
   readonly saveError?: { readonly kind: "session" | "golden"; readonly reason: string } | null;
   readonly role: "leader" | "follower";
+  /** The agent-trust uid pool; absent until the image's size is known. */
+  readonly pool?: PoolInfo;
 }
 
 export interface ProcessDetail {
