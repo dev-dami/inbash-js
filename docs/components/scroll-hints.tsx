@@ -20,7 +20,15 @@ export function ScrollHints() {
         }
         const host = scroller.parentElement;
         if (!host) continue;
-        if (scroller.scrollWidth > scroller.clientWidth + 2) host.setAttribute("data-scroll", "");
+        // scrollWidth counts the code's trailing padding, so a line that just fits still
+        // "overflows" by that much. Compare the text's own extent with the visible width.
+        let right = 0;
+        for (const span of pre.querySelectorAll("span")) {
+          if (span.children.length > 0) continue; // leaf tokens only: a line span is as wide as its box
+          for (const r of span.getClientRects()) right = Math.max(right, r.right);
+        }
+        const textEnd = right - scroller.getBoundingClientRect().left + scroller.scrollLeft;
+        if (textEnd > scroller.clientWidth + 2) host.setAttribute("data-scroll", "");
         else host.removeAttribute("data-scroll");
       }
     };

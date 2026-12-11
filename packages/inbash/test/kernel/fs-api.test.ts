@@ -7,6 +7,7 @@ import { bootMachine, run, type Machine } from "./helpers.ts";
 
 let m: Machine;
 let fs: FsApi;
+let fsSmall: FsApi;
 const events: { path: string; size: number; sha256: string }[] = [];
 const report: Record<string, unknown> = {};
 const hex = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
@@ -15,6 +16,7 @@ beforeAll(async () => {
   m = await bootMachine();
   await m.guest.handshake("cold", 120_000);
   fs = createFs({ guest: async () => m.guest.fs!, emit: (e) => void events.push(e) });
+  fsSmall = createFs({ guest: async () => m.guest.fs!, emit: () => {}, watchMaxDirs: 4 });
 });
 afterAll(async () => {
   await m?.driver.destroy();
@@ -117,9 +119,82 @@ describe("createFs on v86", () => {
     for (let i = 0; i < 40 && !seen.some((e) => e.kind === "delete"); i++) await new Promise((r) => setTimeout(r, 250));
     off();
     report.watch = seen.map((e) => e.kind).join(",");
-    expect(seen.every((e) => e.path === "/tmp/wt/f.txt")).toBe(true);
+    expect(seen.every((e) => "path" in e && e.path === "/tmp/wt/f.txt")).toBe(true);
     expect(seen.map((e) => e.kind)).toEqual(["create", "modify", "delete"]);
     expect(seen.some((e) => e.kind === "delete")).toBe(true);
+  });
+
+  const until = async (cond: () => boolean): Promise<void> => {
+    for (let i = 0; i < 40 && !cond(); i++) await new Promise((r) => setTimeout(r, 250));
+  };
+
+  it("watch: ready resolves only once inotifyd is armed (no sleep needed)", async () => {
+    await fs.mkdir("/tmp/wr", { recursive: true });
+    const seen: FsWatchEvent[] = [];
+    const off = fs.watch("/tmp/wr", (e) => seen.push(e));
+    await off.ready;
+    await run(m.guest, "echo x > /tmp/wr/a");
+    await until(() => seen.some((e) => e.kind === "create"));
+    off();
+    expect(seen.filter((e) => e.kind === "create").map((e) => (e as { path: string }).path)).toEqual(["/tmp/wr/a"]);
+  });
+
+  it("watch recursive: existing and new subdirectories, and dropped ones", async () => {
+    await run(m.guest, "rm -rf /tmp/wrec && mkdir -p /tmp/wrec/a/b");
+    const seen: FsWatchEvent[] = [];
+    const off = fs.watch("/tmp/wrec", (e) => seen.push(e), { recursive: true });
+    await off.ready;
+    const has = (kind: string, path: string) => seen.some((e) => e.kind === kind && (e as { path?: string }).path === path);
+    await fs.writeFile("/tmp/wrec/a/b/deep.txt", "1");
+    await until(() => has("create", "/tmp/wrec/a/b/deep.txt"));
+    expect(has("create", "/tmp/wrec/a/b/deep.txt")).toBe(true);
+    await fs.mkdir("/tmp/wrec/new/sub", { recursive: true });
+    await until(() => has("create", "/tmp/wrec/new"));
+    await fs.writeFile("/tmp/wrec/new/sub/f", "2");
+    await until(() => has("create", "/tmp/wrec/new/sub/f"));
+    expect(has("create", "/tmp/wrec/new/sub/f")).toBe(true);
+    await fs.rm("/tmp/wrec/new", { recursive: true });
+    await until(() => has("delete", "/tmp/wrec/new"));
+    const n = seen.length;
+    await run(m.guest, "mkdir -p /tmp/wrec/new/sub && echo z > /tmp/wrec/new/sub/g");
+    await until(() => has("create", "/tmp/wrec/new/sub/g"));
+    expect(has("create", "/tmp/wrec/new/sub/g")).toBe(true);
+    off();
+    expect(seen.length).toBeGreaterThan(n);
+    expect(seen.some((e) => e.kind === "unknown")).toBe(false);
+  });
+
+  it("watch: non-recursive by default (no events from subdirectories)", async () => {
+    await run(m.guest, "rm -rf /tmp/wnr && mkdir -p /tmp/wnr/sub");
+    const seen: FsWatchEvent[] = [];
+    const off = fs.watch("/tmp/wnr", (e) => seen.push(e));
+    await off.ready;
+    await run(m.guest, "echo 1 > /tmp/wnr/sub/inner; echo 2 > /tmp/wnr/top");
+    await until(() => seen.some((e) => e.kind === "create" && (e as { path: string }).path === "/tmp/wnr/top"));
+    off();
+    expect(seen.some((e) => (e as { path?: string }).path?.includes("inner"))).toBe(false);
+  });
+
+  it("watch: a name with a newline gives an unknown event carrying the directory", async () => {
+    await run(m.guest, "rm -rf /tmp/wnl && mkdir -p /tmp/wnl");
+    const seen: FsWatchEvent[] = [];
+    const off = fs.watch("/tmp/wnl", (e) => seen.push(e));
+    await off.ready;
+    await run(m.guest, "echo x > \"$(printf '/tmp/wnl/we\\nird')\"");
+    await until(() => seen.some((e) => e.kind === "unknown"));
+    off();
+    expect(seen.find((e) => e.kind === "unknown")).toEqual({ kind: "unknown", dir: "/tmp/wnl" });
+  });
+
+  it("watch recursive: at most maxDirs dirs, then one fs.watch.limit event", async () => {
+    await run(m.guest, "rm -rf /tmp/wlim && mkdir -p /tmp/wlim/d1 /tmp/wlim/d2 /tmp/wlim/d3 /tmp/wlim/d4 /tmp/wlim/d5 /tmp/wlim/d6");
+    const seen: FsWatchEvent[] = [];
+    const off = fsSmall.watch("/tmp/wlim", (e) => seen.push(e), { recursive: true });
+    await off.ready;
+    await run(m.guest, "mkdir /tmp/wlim/d7");
+    await new Promise((r) => setTimeout(r, 1500));
+    off();
+    expect(seen.filter((e) => e.kind === "fs.watch.limit")).toHaveLength(1);
   });
 
   it("R1: planted /tmp/.inbash-w* symlinks never get written through (root file sha unchanged)", async () => {

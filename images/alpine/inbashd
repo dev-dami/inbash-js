@@ -134,7 +134,7 @@ watch() {
     relay "$id" "$((10000 + ${u#inb}))" 2>>"$D/agent.log" &
     echo $! > "$d/relay"
     ( exec 3>&- 4>&- 5>&- 8>&-
-      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
+      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; cd \"\$TMPDIR\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
         <"$d/in" >"$d/out" 2>"$d/err"
       echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
   else

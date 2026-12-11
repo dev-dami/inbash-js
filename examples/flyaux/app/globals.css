@@ -945,6 +945,11 @@ legend {
   }
   .pipe .p-text {
     font-size: 10.5px;
+    /* narrow: the detail (the fetch URL) wraps instead of being cut with an ellipsis */
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
   .results h1 {
     font-size: 22px;

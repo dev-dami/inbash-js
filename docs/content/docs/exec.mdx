@@ -40,7 +40,7 @@ The rule behind `sh`: every byte of a rendered script is either template text yo
 
 Quoting stops the shell from reading a value as syntax. It does not stop the program from reading a value that starts with `-` as an option. Put `--` before untrusted operands: `` sh`rm -- ${path}` ``, `argv("grep", "--", pattern, file)`.
 
-`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in `/tmp`, which is shared between runs; use `$TMPDIR` for scratch files in agent runs. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
+`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in their private `$TMPDIR`, which only that run can see (images built before this change start in the shared `/tmp`; the agent in the image decides, so use `$TMPDIR` explicitly if you must support both). An explicit `cwd` always wins. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
 
 ```ts
 import { sh, withOptions } from "@dev-dami/inbash";
