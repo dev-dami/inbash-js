@@ -20,6 +20,7 @@
   --ib-idle: #7a7566;
   --ib-paused: #a86200;
   --ib-running: #1e7b3c;
+  --ib-ready: #1e7b3c;
   --ib-failed: #b3261e;
   --badge: #0e1116;
   --badge-ink: #f4f4f1;
@@ -49,6 +50,7 @@
     --ib-idle: #8c8778;
     --ib-paused: #f2a93b;
     --ib-running: #5fd07f;
+    --ib-ready: #5fd07f;
     --ib-failed: #ff6b5e;
     --badge: #262b33;
     --badge-ink: #c9c6bd;
@@ -543,22 +545,28 @@ legend {
   scrollbar-width: thin;
   scrollbar-gutter: stable;
 }
+/* a soft fade at the bottom edge while the panel still has more to scroll */
+.device {
+  --fade: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: var(--fade);
+  mask-image: var(--fade);
+}
 .chip-running {
   color: var(--ib-running);
 }
-.chip-running i {
+.chip.chip-running i {
   background: var(--ib-running);
 }
 .chip-done {
   color: var(--ib-ink);
 }
-.chip-done i {
-  background: var(--ib-running);
+.chip.chip-done i {
+  background: var(--ib-ready);
 }
 .chip-failed {
   color: var(--ib-failed);
 }
-.chip-failed i {
+.chip.chip-failed i {
   background: var(--ib-failed);
 }
 .dot {
@@ -573,7 +581,7 @@ legend {
   animation: pulse 1s steps(2) infinite;
 }
 .dot-done {
-  background: var(--ib-running);
+  background: var(--ib-ready);
 }
 .dot-failed {
   background: var(--ib-failed);
@@ -650,9 +658,10 @@ legend {
   cursor: not-allowed;
 }
 .ledger-box {
-  /* 14 rows of 24px. Every row is 24px or 48px and snaps to its top, so the
-     scroll edge always falls on a row boundary, never mid-glyph. +1px: the top rule. */
-  max-height: calc(336px + 1px);
+  /* 8 rows of 24px (14 once the panel is static, below 1280px). Every row is 24px or 48px
+     and snaps to its top, so the scroll edge always falls on a row boundary, never
+     mid-glyph. +1px: the top rule. 8 keeps the Store rows above the fold at 1440x900. */
+  max-height: calc(192px + 1px);
   overflow-y: auto;
   scroll-snap-type: y mandatory;
   scrollbar-width: thin;
@@ -825,6 +834,11 @@ legend {
     position: static;
     height: auto;
     max-height: none;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .ledger-box {
+    max-height: calc(336px + 1px);
   }
   .device-strip {
     display: flex;
@@ -951,6 +965,20 @@ legend {
     text-overflow: clip;
     overflow-wrap: anywhere;
   }
+  /* narrow: ledger detail wraps like the pipeline detail; rows grow to fit */
+  .lrow,
+  .lrow.two {
+    height: auto;
+    min-height: 24px;
+    padding-bottom: 3px;
+    white-space: normal;
+  }
+  .l-what,
+  .l-key {
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
   .results h1 {
     font-size: 22px;
   }
@@ -967,7 +995,7 @@ legend {
     border-top: 1px solid var(--ink);
   }
   .fare {
-    grid-template-columns: minmax(0, auto) auto auto minmax(0, 1fr);
+    grid-template-columns: 104px 58px 56px minmax(0, 1fr);
     grid-template-areas:
       "times times times price"
       "carrier dur stops seller";
