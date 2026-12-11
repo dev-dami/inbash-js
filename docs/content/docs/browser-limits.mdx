@@ -58,6 +58,8 @@ scope <name> is open in another tab
 
 Restoring from a snapshot skips the cold boot. A browser reload restores in 1.65 s [observed, headless Chromium, this dev host, snapshot-boot test]; a clean restore under Node takes 1.3-1.9 s [observed]. The raw snapshot is about 73 MB [observed]. Keep anything that must outlive the snapshot in [store](/docs/store).
 
+A restore gets 20 s to answer (`restoreTimeoutMs`); on a timeout the snapshots are kept and the runtime tries the next one (session, then golden), then cold boots.
+
 ## Measured
 
 Each number carries its label: where and how it was measured.
