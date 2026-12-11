@@ -1,6 +1,6 @@
 // runtime.exec against real v86 + Alpine i386 + inbashd, with the default render. One cold boot for the file.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { sh } from "../../src/core/command.ts";
+import { sh, withOptions } from "../../src/core/command.ts";
 import type { Snapshot, Status } from "../../src/core/controller.ts";
 import type { KernelDriver } from "../../src/kernel/driver.ts";
 import { v86Driver } from "../../src/kernel/driver.ts";
@@ -50,6 +50,16 @@ describe("exec: real guest", () => {
     const hostile = ["it's \"quoted\"", "$(echo pwned)", "`id`", "line1\nline2", "-n", "--", "a;b|c&d", "*", "$HOME"];
     const r = await h.runtime.exec(sh`printf '%s\n' ${hostile}`);
     expect(r.stdout).toBe(hostile.map((a) => `${a}\n`).join(""));
+  });
+
+  it("agent run without cwd starts in its private $TMPDIR; explicit cwd and app runs unchanged", async () => {
+    const a = await h.runtime.exec('pwd; echo "$TMPDIR"');
+    const [pwd, tmp] = a.stdout.trim().split("\n");
+    expect(tmp).toMatch(/\/tmp$/);
+    expect(pwd).toBe(tmp);
+    expect((await h.runtime.exec(withOptions(sh`pwd`, { cwd: "/tmp" }))).stdout.trim()).toBe("/tmp");
+    expect((await h.runtime.exec("pwd", { trust: "app" })).stdout.trim()).toBe("/root");
+    expect((await h.runtime.exec(withOptions(sh`cat`, { stdin: "hi" }))).stdout).toBe("hi");
   });
 
   it("pause stops the process group (State T); resume continues it", async () => {

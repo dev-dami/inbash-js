@@ -23,7 +23,7 @@
  * signal KILL, code "machine-down", and ignores any later exit.
  */
 import type { Command } from "../../core/command.ts";
-import { describe } from "../../core/command.ts";
+import { describe, render as renderCommand, script } from "../../core/command.ts";
 import type { Trust } from "../../core/ops.ts";
 import { isTerminal, serializeError } from "../../core/controller.ts";
 import type { Caps, ControllerId, ProcessDetail, SerializedError, Signal, Snapshot, Unsubscribe, Verb } from "../../core/controller.ts";
@@ -173,10 +173,21 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     else await this.#terminate();
   }
 
+  /**
+   * An agent run without a `cwd` starts in its private `$TMPDIR`, not the shared /tmp the guest
+   * agent leaves it in. The command is re-rendered behind a `cd`; the Process keeps the original
+   * for its label and audit. An explicit `cwd` and app runs are untouched.
+   */
+  #spawnCommand(): Command {
+    const c = this.#command;
+    if (this.#trust !== "agent" || c.cwd !== undefined) return c;
+    return script(`cd -- "$TMPDIR" || exit\n${renderCommand(c)}`, c.stdin === undefined ? {} : { stdin: c.stdin });
+  }
+
   async #spawn(signal: AbortSignal): Promise<void> {
     let handle: SpawnHandle;
     try {
-      handle = this.#deps.guest.spawn({ id: this.guestId, command: this.#command, trust: this.#trust });
+      handle = this.#deps.guest.spawn({ id: this.guestId, command: this.#spawnCommand(), trust: this.#trust });
     } catch (error) {
       this.#end(null, { ...serializeError(error), code: "spawn" }, {}, []);
       return;
