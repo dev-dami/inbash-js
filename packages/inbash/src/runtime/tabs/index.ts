@@ -17,7 +17,6 @@
  * `observe` of exec/cron/net/machine) are re-attached to the new runtime on a switch.
  * Controller handles obtained from a follower are not: they end `failed`/`leader-lost`.
  */
-import { ControllerError } from "../../core/controller.ts";
 import type { Controller, Snapshot } from "../../core/controller.ts";
 import { defaultOnError } from "../../core/events.ts";
 import type { BootOptions, Runtime } from "../assemble/types.ts";
@@ -195,6 +194,5 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
     persist: () => current.persist(),
     shutdown,
   } satisfies Runtime;
-  void ControllerError;
   return facade;
 }

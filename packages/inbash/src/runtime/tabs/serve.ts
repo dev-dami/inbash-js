@@ -37,7 +37,7 @@ export function serveFollowers(rt: Runtime, ch: ChannelApi, tabId: string, onErr
     const snapshot = c.inspect();
     if (!force && sent.get(id) === snapshot.rev) return undefined;
     sent.set(id, snapshot.rev);
-    return { snapshot, caps: c.caps as Entry["caps"] };
+    return { snapshot: snapshot as Entry["snapshot"], caps: c.caps as Entry["caps"] };
   };
 
   let pending: Wire[] = [];
@@ -57,17 +57,17 @@ export function serveFollowers(rt: Runtime, ch: ChannelApi, tabId: string, onErr
     post({ t: "welcome", to, leader: tabId, seq: rt.events.seq(), controllers, policy: rt.net.policy() });
   };
 
-  const rpc: Readonly<Record<string, (...args: never[]) => Promise<unknown> | unknown>> = {
+  const rpc: Record<string, (...args: never[]) => Promise<unknown> | unknown> = {
     "store.open": (ns: string) => rt.store(ns).id,
     "store.get": (ns: string, key: string) => rt.store(ns).get(key),
     "store.entry": (ns: string, key: string) => rt.store(ns).entry(key),
     "store.list": (ns: string, options?: { prefix?: string; limit?: number }) => rt.store(ns).list(options),
-    "store.write": async (env: OpEnvelope) => {
+    "store.write": async (from: string, env: OpEnvelope) => {
       const op = env.op;
       if (op.op !== "store.set" && op.op !== "store.delete" && op.op !== "store.clear") throw new CommandError("bad-shape", "store.write takes a store op");
       const store = rt.store(op.ns);
       const before = op.op === "store.delete" ? (await store.entry(op.key)) !== undefined : op.op === "store.clear" ? (await store.list()).length : null;
-      await rt.dispatchEnvelope(env);
+      await rt.dispatchEnvelope({ ...env, origin: `tab:${from}` });
       return op.op === "store.set" ? store.entry(op.key) : before;
     },
     "exec.await": async (id: ControllerId<"process">) => {
@@ -94,6 +94,8 @@ export function serveFollowers(rt: Runtime, ch: ChannelApi, tabId: string, onErr
       if (job === undefined) throw Object.assign(new Error(`no job ${id}`), { code: "not-found" });
       return job.run();
     },
+    "events.history": (q: Parameters<Runtime["events"]["history"]>[0]) => rt.events.history(q),
+    "net.setPolicy": (p: Parameters<Runtime["net"]["setPolicy"]>[0]) => rt.net.setPolicy(p),
     persist: () => rt.persist(),
     estimate: () => rt.store.estimate(),
   };
@@ -132,7 +134,7 @@ export function serveFollowers(rt: Runtime, ch: ChannelApi, tabId: string, onErr
           }
           const fn = rpc[call.name];
           if (fn === undefined) throw Object.assign(new Error(`unknown rpc ${call.name}`), { code: "unsupported" });
-          return { value: await (fn as (...a: unknown[]) => unknown)(...call.args) };
+          return { value: await (fn as (...a: unknown[]) => unknown)(...(call.name === "store.write" ? [from, ...call.args] : call.args)) };
         });
       }
     } catch (error) {

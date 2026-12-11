@@ -12,7 +12,7 @@
  */
 import type { Controller } from "../../core/controller.ts";
 import type { EventStream } from "../../core/events.ts";
-import type { Op, OpResult } from "../../core/ops.ts";
+import type { Op, OpEnvelope, OpResult } from "../../core/ops.ts";
 import type { RuntimeState } from "../../core/state.ts";
 import type { GuestNetwork } from "../../kernel/driver.ts";
 import type { KernelSource } from "./kernel.ts";
@@ -24,6 +24,7 @@ import type { NetController, NetPolicy } from "../network.ts";
 import type { FsApi } from "../fs.ts";
 import type { ExecController } from "../process.ts";
 import type { StoreController } from "../storage.ts";
+import type { TabsEnv } from "../tabs/env.ts";
 
 export interface BootOptions {
   /**
@@ -48,8 +49,16 @@ export interface BootOptions {
   readonly net?: NetPolicy & { readonly guestNetwork?: GuestNetwork };
   /** Isolates OPFS directory, lock and channel names. Default "default". */
   readonly scope?: string;
-  /** "leader": Web Locks election (default in browsers). "solo": no election (Node, tests). */
-  readonly tabs?: "leader" | "solo";
+  /**
+   * "exclusive" (default): one runtime per scope; a second tab fails as before.
+   * "leader": Web Locks elect one leader per scope; other tabs are followers that relay
+   * ops to it and mirror its events. When the leader is lost a follower takes over.
+   */
+  readonly tabs?: "exclusive" | "leader";
+  /** @internal Web Locks and BroadcastChannel stand-ins (tests: two runtimes in one process). */
+  readonly tabsEnv?: TabsEnv;
+  /** @internal Continue seq above this value (a promoted follower passes the highest seq it saw). */
+  readonly seqFloor?: number;
   readonly events?: { readonly retain?: number; readonly persist?: number };
   /**
    * The kernel: a KernelAdapter factory (default `() => v86Adapter()`), called once per
@@ -91,6 +100,8 @@ export interface Runtime {
 
   /** The funnel every method above goes through. */
   readonly dispatch: (op: Op) => Promise<OpResult>;
+  /** Same funnel for an envelope that already has an id and origin (tab relay). */
+  readonly dispatchEnvelope: (envelope: OpEnvelope) => Promise<OpResult>;
   /** Ask for persistent storage (navigator.storage.persist) and report quota. */
   readonly persist: () => Promise<{ readonly persisted: boolean; readonly usage: number; readonly quota: number }>;
   /** machine.cancel() plus closing SQLite and channels. */

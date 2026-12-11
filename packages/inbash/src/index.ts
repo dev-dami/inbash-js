@@ -6,6 +6,7 @@
 export { Inbash } from "./sdk/inbash.ts";
 export { boot, create } from "./runtime/boot.ts";
 export type { BootOptions, Runtime } from "./runtime/boot.ts";
+export type { ChannelApi, LockApi, TabsEnv } from "./runtime/tabs/env.ts";
 
 export { sh, script, argv, toCommand, render, quote, canonical, describe, isCommand, withOptions, CommandError } from "./core/command.ts";
 export type { Argv, Command, CommandInput, Env, Script, ScriptArg, ShArg } from "./core/command.ts";

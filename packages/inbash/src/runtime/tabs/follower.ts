@@ -13,7 +13,7 @@ import { CommandError, toCommand } from "../../core/command.ts";
 import { ControllerError, isTerminal } from "../../core/controller.ts";
 import type { AnyController, AnySnapshot, Controller, ControllerId, Kind, Listener, SerializedError, Signal, Snapshot, Unsubscribe, Verb } from "../../core/controller.ts";
 import { createEventLog, type EventFilter, type RuntimeEvent } from "../../core/events.ts";
-import { envelope, type ExecSpec, type Json, type JobSpec, type Op, type OpResult, type RequestSpec } from "../../core/ops.ts";
+import { envelope, type ExecSpec, type Json, type JobSpec, type Op, type OpEnvelope, type OpResult, type RequestSpec } from "../../core/ops.ts";
 import type { RuntimeSnapshot, RuntimeState } from "../../core/state.ts";
 import type { Runtime } from "../assemble/types.ts";
 import type { CronController, Job } from "../cron.ts";
@@ -265,7 +265,7 @@ export function createFollower(options: FollowerOptions): Follower {
         let off: Unsubscribe | null = null;
         let gone = false;
         void target().then((rid) => {
-          if (!gone) off = base(rid, "process", slotOf(rid).caps).observe(fn as Listener<AnySnapshot>);
+          if (!gone) off = base(rid, "process", slotOf(rid).caps).observe(fn as never);
         }, () => undefined);
         return () => {
           gone = true;
@@ -304,7 +304,7 @@ export function createFollower(options: FollowerOptions): Follower {
         let off: Unsubscribe | null = null;
         let gone = false;
         void target().then((rid) => {
-          if (!gone) off = base(rid, "request", slotOf(rid).caps).observe(fn as Listener<AnySnapshot>);
+          if (!gone) off = base(rid, "request", slotOf(rid).caps).observe(fn as never);
         }, () => undefined);
         return () => {
           gone = true;
@@ -346,12 +346,12 @@ export function createFollower(options: FollowerOptions): Follower {
       for (const w of watchers) if (w.key === e.data.key) void rpc<StoreEntry | undefined>("store.entry", ns, e.data.key).then((entry) => safely(w.fn, remember(e.data.key, entry)), onError);
     });
     const store: Store = {
-      ...(base(id, "store", {} as Entry["caps"]) as unknown as Controller<"store">),
+      ...(base(id, "store", {} as Entry["caps"]) as unknown as Omit<Store, "caps">),
       get caps() {
-        return slots.get(id)?.caps ?? ({} as never);
+        return (slots.get(id)?.caps ?? {}) as unknown as Store["caps"];
       },
       inspect: () => slotOf(id).snapshot as Snapshot<"store">,
-      observe: (fn) => base(id, "store", {}).observe(fn as Listener<AnySnapshot>),
+      observe: (fn) => base(id, "store", {}).observe(fn as never),
       namespace: ns,
       get: async (key) => (await store.entry(key))?.value,
       entry: async (key) => {
@@ -469,6 +469,7 @@ export function createFollower(options: FollowerOptions): Follower {
       const spec: RequestSpec = typeof input === "string" ? { url: input, ...rest } : { ...input, ...rest };
       return requestProxy(null, spec, idOf(dispatch({ op: "net.fetch", spec })) as Promise<ControllerId<"request">>);
     },
+    setPolicy: (policy) => void rpc("net.setPolicy", policy).catch(onError),
     policy: () => policy,
     list: () => state.list("request") as unknown as readonly Request[],
     observe: observeKind("request"),
@@ -530,8 +531,8 @@ export function createFollower(options: FollowerOptions): Follower {
     store,
     net,
     fs,
-    dispatch: (op) => dispatch(op),
-    dispatchEnvelope: async (env) => {
+    dispatch: (op: Op) => dispatch(op),
+    dispatchEnvelope: async (env: OpEnvelope) => {
       const { value } = await call({ k: "dispatch", envelope: env });
       return { envelope: env, target: (value ?? null) as ControllerId | null };
     },

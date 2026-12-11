@@ -22,7 +22,7 @@ describe.each([3, 100])("boot over a db with max seq %i", (max) => {
   it("persists every pre-open event once, above the max, gap-free", async () => {
     const db = await prefilled(max);
     const errors: unknown[] = [];
-    const runtime = create({ kernel: { guest: createTestGuest() }, db, tabs: "solo" });
+    const runtime = create({ kernel: { guest: createTestGuest() }, db, tabs: "exclusive" });
     const kv = runtime.store("t");
     void runtime.store("u").set("x", 0);
     // Calls made before start commit their dispatch events now and wait for the db.
@@ -71,7 +71,7 @@ describe("two tabs in turn over one db", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const tab = mortal(shared);
-      const first = create({ kernel: { guest: createTestGuest() }, db: tab.db, tabs: "solo" });
+      const first = create({ kernel: { guest: createTestGuest() }, db: tab.db, tabs: "exclusive" });
       await first.machine.start();
       await first.store("s").set("k", 1);
       await first.events.history({ after: 0, limit: 1 }); // waits for the sink chain
@@ -85,7 +85,7 @@ describe("two tabs in turn over one db", () => {
       expect(first.state.events.seq()).toBeGreaterThan(persisted);
       errors.mockClear();
 
-      const second = create({ kernel: { guest: createTestGuest() }, db: shared, tabs: "solo" });
+      const second = create({ kernel: { guest: createTestGuest() }, db: shared, tabs: "exclusive" });
       await second.machine.start();
       expect(await second.store("s").get("k")).toBe(1);
       await second.store("s").set("k", 3);
