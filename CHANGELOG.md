@@ -12,6 +12,7 @@ First release of `@dev-dami/inbash` and `@dev-dami/inbash-react`.
 - `runtime.fs`: file access to the guest.
 - Kernel adapters behind a capabilities-as-data interface, a v86 adapter, and a conformance kit (`@dev-dami/inbash/testing`) for new adapters.
 - Trust levels and grants: agent runs are unprivileged and reach the store and network only through per-run grants; `trust: "app"` for setup that needs root.
+- `tabs: "leader"`: tabs of one scope share a machine through a Web Lock leader; followers relay calls, in-flight calls are re-sent to a new leader, and a relayed call times out with `leader-lost` after 30 s.
 - Bridge v2: the host-guest RPC channel, with per-run rate limits.
 - Snapshots: save and restore of the machine to skip cold boot.
 - Durable cron with catch-up, a report outbox for runs, and `@dev-dami/inbash/server`, a reference receiver for reported runs.
