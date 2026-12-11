@@ -83,4 +83,6 @@ Each number carries its label: where and how it was measured.
 
 `pnpm perf:bridge` reproduces the bridge rows. CI checks ratio limits, not these absolute times.
 
+The numbers above are dev-host numbers. Reference numbers come from the bench workflow (`.github/workflows/bench.yml`) on the GitHub-hosted `ubuntu-24.04` runner, which records `nproc`, CPU model and RAM next to every result. It runs `scripts/bench.mjs` (`pnpm bench --runs N`) and reports the median and p90 over N runs. The dev-host rows stay until the first bench run replaces them.
+
 Your numbers will differ with the machine, the browser and the guest RAM. Measure on the devices your users have.
