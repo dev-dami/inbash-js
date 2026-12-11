@@ -22,11 +22,13 @@ export function ScrollHints() {
         if (!host) continue;
         // scrollWidth counts the code's trailing padding, so a line that just fits still
         // "overflows" by that much. Compare the text's own extent with the visible width.
-        const range = document.createRange();
-        range.selectNodeContents(pre);
-        const text = range.getBoundingClientRect();
-        const start = text.left - scroller.getBoundingClientRect().left + scroller.scrollLeft;
-        if (start + text.width > scroller.clientWidth + 2) host.setAttribute("data-scroll", "");
+        let right = 0;
+        for (const span of pre.querySelectorAll("span")) {
+          if (span.children.length > 0) continue; // leaf tokens only: a line span is as wide as its box
+          for (const r of span.getClientRects()) right = Math.max(right, r.right);
+        }
+        const textEnd = right - scroller.getBoundingClientRect().left + scroller.scrollLeft;
+        if (textEnd > scroller.clientWidth + 2) host.setAttribute("data-scroll", "");
         else host.removeAttribute("data-scroll");
       }
     };
