@@ -95,4 +95,33 @@ describe("tabs: leader", () => {
     expect([a.role, b.role]).toEqual(["leader", "leader"]);
     expect(tabsEnv.touched()).toBe(false);
   });
+
+  it("(f) two followers racing for a dead leader's lock: exactly one leads", async () => {
+    const tabsEnv = fakeTabsEnv();
+    const a = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "r" });
+    const b = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "r" });
+    const c = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "r" });
+    open.push(a, b, c);
+    await a.shutdown();
+    await until(() => b.role === "leader" || c.role === "leader");
+    await tick(100);
+    expect([b.role, c.role].filter((r) => r === "leader")).toHaveLength(1);
+    await b.store("k").set("x", 1);
+    expect(await c.store("k").get("x")).toBe(1);
+  });
+
+  it("(g) a shutdown during promotion leaves no second leader", async () => {
+    const tabsEnv = fakeTabsEnv();
+    const a = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "s" });
+    const b = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "s" });
+    open.push(a, b);
+    await a.shutdown();
+    await tick(0);
+    await b.shutdown();
+    await tick(100);
+    expect(tabsEnv.openChannels()).toBe(0);
+    const d = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "s" });
+    open.push(d);
+    expect(d.role).toBe("leader");
+  });
 });
