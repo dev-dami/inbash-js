@@ -133,6 +133,7 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | kernel exploits | a root escape inside the guest defeats every row above |
 | CPU | a run can keep all 128 of its processes busy |
 | uid pool size | the pool has 16 uids (inb1..inb16): a 17th concurrent agent run fails with "no free user". A quarantined uid is unavailable until the machine restarts |
+| `inbash` lock wait | concurrent `inbash` calls in one agent run share a lock. A call that cannot get it within `INBASH_LOCK_TIMEOUT` seconds (digits, default 30) exits 2 with "lock busy" |
 | app-trust code | it is root and can do anything in the guest |
 | an escape from the v86 emulator into the page | the page's own JS sandbox is the next boundary |
 | enabling a guest NIC (`guestNetwork` `fetch` or `wisp`) | guest processes can open sockets directly, bypassing net grants and policy. Keep the default `gateway` mode for agent workloads |

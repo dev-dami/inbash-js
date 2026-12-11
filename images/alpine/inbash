@@ -88,7 +88,16 @@ woke=
 trap 'woke=1' USR1
 exec 9<>"$sleep" || die "agent not running"
 if [ -n "$c" ]; then
-  flock 9 || die "cannot lock $sleep"
+  if ! flock -n 9; then
+    # Another call of this run holds the lock: wait up to INBASH_LOCK_TIMEOUT s (digits only, default 30).
+    T=${INBASH_LOCK_TIMEOUT:-30}
+    case $T in *[!0-9]* | '') T=30 ;; esac
+    end=$(($(date +%s) + T))
+    until flock -n 9; do
+      [ "$(date +%s)" -ge $end ] && die "lock busy for ${T}s (another inbash call in this run is stuck)"
+      read -t 0.2 -r _ <&9 || usleep 200000 2>/dev/null || :
+    done
+  fi
   { echo "$$ $n"; fields "${INBASH_PROC:-}" $# "$@"
     if [ -n "$vf" ]; then cat "$q"; else printf '%s' "$v"; fi; } > "$Q" || die "cannot write $Q"
   flock -u 9
