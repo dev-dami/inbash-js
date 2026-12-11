@@ -25,7 +25,6 @@ First release of `@dev-dami/inbash` and `@dev-dami/inbash-react`.
 - Multi-tab leader election is not implemented; one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
 - Guest NIC modes (fetch/wisp) bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)).
 - Agent uid pool: 32 uids by default (`INBASH_UID_POOL` build arg); extra agent runs queue FIFO and fail `pool_exhausted` after `queueTimeoutMs`. A quarantined uid returns only when its processes are gone, re-swept when the pool runs dry ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
-- v86 has no raw bulk channel; `V86_CAPS.bulk` is false ([#5](https://github.com/dev-dami/inbash-js/issues/5)).
 - The guest `inbash` CLI has no bounded lock wait ([#6](https://github.com/dev-dami/inbash-js/issues/6)).
 - The default image is served from GitHub Pages, which needs the repository to be public. No golden snapshot yet.
 - Benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).

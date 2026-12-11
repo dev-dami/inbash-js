@@ -28,6 +28,10 @@
 # reply body) and nothing else (a fork + exec is ~20-80 ms on a loaded host); the
 # CLI's own forks are listed in inbash.
 #
+# Port 2 (/dev/vport0p2, raw, root 0600): the adapter's bulk channel (caps.bulk), bytes
+# with no framing. The agent keeps it open (a generic port admits one opener) and drains
+# host->guest bytes to /dev/null; edit the sink line to serve the bytes instead.
+#
 # Bulk channel: process output (OUT) goes raw over virtio-console port 0
 # (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
 # of payload at best (guest 8250 driver cost); hvc0 carries MiB/s. A frame is a
@@ -41,6 +45,7 @@ R=$D/rpc
 F=$D/out.fifo
 H=/dev/hvc0
 B=/dev/vport0p1
+B2=/dev/vport0p2
 Q=$D/rpcq.fifo
 MAX=8388608   # RPC request/reply limit (MAX_RPC_BYTES)
 PFX="$(printf '\036')INB1"
@@ -94,6 +99,8 @@ i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
 i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 8<>"$B"
+i=0; while [ ! -c "$B2" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+cat "$B2" >/dev/null 2>&1 &   # raw bulk sink: holds port 2 open so the host can write
 chmod 600 /dev/ttyS* /dev/hvc* /dev/vport* /dev/console 2>/dev/null
 
 emit() { echo "$PFX $*" >&3; }
