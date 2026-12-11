@@ -114,6 +114,7 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | leave files or SysV/POSIX IPC behind, or plant a symlink for the sweep | IPC removal at run end; the sweep never follows a symlink |
 | exhaust `/tmp/inbash` or another run's channel space | separate tmpfs caps: 25% of guest RAM for `/tmp/inbash`, 12 MiB per channel |
 | flood the host with RPCs | 4 in flight per run, plus the rate limits |
+| open a socket on a guest NIC (`guestNetwork` `fetch` or `wisp`), bypassing grants | `inbashd` installs a netfilter owner-match rule at boot: every pool uid's egress on any non-loopback interface (IPv4 and IPv6; TCP, UDP and raw) is rejected. Loopback stays open. Agents reach the network only through `inbash fetch`, which checks grants. If the rules cannot be installed, agent runs fail with "network isolation unavailable" |
 
 </div>
 
@@ -136,7 +137,7 @@ v86 is the sandbox between the guest and the host page. The tables below are abo
 | `inbash` lock wait | concurrent `inbash` calls in one agent run share a lock. A call that cannot get it within `INBASH_LOCK_TIMEOUT` seconds (digits, default 30) exits 2 with "lock busy" |
 | app-trust code | it is root and can do anything in the guest |
 | an escape from the v86 emulator into the page | the page's own JS sandbox is the next boundary |
-| enabling a guest NIC (`guestNetwork` `fetch` or `wisp`) | guest processes can open sockets directly, bypassing net grants and policy. Keep the default `gateway` mode for agent workloads |
+| a guest NIC given to app-trust code (`guestNetwork` `fetch` or `wisp`) | app runs are root and can use the NIC directly, bypassing grants. Agent runs cannot (see above). Root can also delete the NIC rules |
 
 </div>
 

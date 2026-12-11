@@ -321,6 +321,7 @@ do_run() {
   if [ -e "$d" ]; then emit ERR "$1" "$(b64 'id in use')"; return; fi
   case ${4:-agent} in app|agent) ;; *) emit ERR "$1" "$(b64 'bad trust')"; return;; esac
   if [ "${4:-agent}" = agent ]; then
+    [ "$NETISO" = 1 ] || { emit ERR "$1" "$(b64 'network isolation unavailable')"; return; }
     pick "$1" || { emit ERR "$1" "$(b64 "no free user (quarantined $qn)")"; return; }
     c=$C/$1
     rm -rf "$c"
@@ -661,6 +662,18 @@ do_reap() {
   emit ACK reap
   exec 7>&-
 }
+
+# Card NIC: a guest NIC (modprobe virtio_net, from an app run) must not give a pool uid a
+# route around the host's grants. Before any run, every pool uid is REJECTed on every
+# non-loopback egress (IPv4 and IPv6, TCP/UDP/raw: the owner match sees every socket);
+# agents reach the network only through `inbash fetch`. No rules, no agent runs.
+NETISO=0
+NICPOOL=16; [ -r /etc/inbash-uidpool ] && read -r NICPOOL < /etc/inbash-uidpool
+case $NICPOOL in ''|*[!0-9]*) NICPOOL=16;; esac
+for m in xt_owner iptable_filter ipt_REJECT ip6table_filter ip6t_REJECT; do modprobe "$m" 2>/dev/null; done
+if iptables-legacy -F OUTPUT && iptables-legacy -A OUTPUT -m owner --uid-owner 10001-$((10000 + NICPOOL)) ! -o lo -j REJECT \
+   && ip6tables-legacy -F OUTPUT && ip6tables-legacy -A OUTPUT -m owner --uid-owner 10001-$((10000 + NICPOOL)) ! -o lo -j REJECT; then NETISO=1
+else echo "network isolation unavailable" >> "$D/agent.log"; fi
 
 reader 2>>"$D/agent.log" &
 writer 2>>"$D/agent.log" &
