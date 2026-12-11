@@ -2,7 +2,7 @@
 
 All notable changes to this repository are listed here. Per-package changelogs: [`@dev-dami/inbash`](packages/inbash/CHANGELOG.md), [`@dev-dami/inbash-react`](packages/react/CHANGELOG.md). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the packages follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may change the API.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-11
 
 First release of `@dev-dami/inbash` and `@dev-dami/inbash-react`.
 
@@ -21,15 +21,21 @@ First release of `@dev-dami/inbash` and `@dev-dami/inbash-react`.
 - The default Alpine image (kernel, initrd, BIOS, manifest) is deployed to GitHub Pages under `image/v<version>/` and mirrored as GitHub release assets; `@dev-dami/inbash` fetches `https://dev-dami.github.io/inbash-js/image/v<version>/manifest.json` when no `image` option is given.
 - Packages are published to GitHub Packages as `@dev-dami/inbash` and `@dev-dami/inbash-react` (GitHub's npm registry only accepts packages scoped to the repository owner). Installing needs a token with `read:packages`.
 - Package metadata, `publishConfig`, and a published manifest without the workspace-only `inbash-source` export condition.
+- Agent uid pool: `INBASH_UID_POOL` image build arg (default 32); extra agent runs wait in a FIFO queue (`queueTimeoutMs`, `pool_exhausted`); quarantined uids are re-swept when the pool runs dry; `machine.inspect().detail.pool`.
+- The guest `inbash` CLI waits at most `INBASH_LOCK_TIMEOUT` seconds (default 30) for its run's lock, then exits 2.
+- A raw bulk channel on v86 (virtio-console port 2); `V86_CAPS.bulk` is true and the conformance bulk group passes.
+- `runtime.fs.watch(path, { recursive: true })` (up to 256 directories), an `unknown` event for names the watcher cannot parse, and `watch().ready`. Agent runs start in their private `$TMPDIR`.
+- Snapshot restore budget of 20 s (`restoreTimeoutMs`); a timed-out restore falls back to the next snapshot without deleting it; `restoreFallback` and `restoreRetried` on the machine detail.
+- `scripts/bench.mjs` and a bench workflow on `ubuntu-24.04`; results are attached to each release.
 
 ### Known limits
 
-- Multi-tab leader election is not implemented; one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
-- Guest NIC modes (fetch/wisp) bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)).
-- Agent uid pool: 32 uids by default (`INBASH_UID_POOL` build arg); extra agent runs queue FIFO and fail `pool_exhausted` after `queueTimeoutMs`. A quarantined uid returns only when its processes are gone, re-swept when the pool runs dry ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
-- The guest `inbash` CLI has no bounded lock wait ([#6](https://github.com/dev-dami/inbash-js/issues/6)).
-- The default image is served from GitHub Pages, which needs the repository to be public. No golden snapshot yet.
-- Benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
-- fs watch limits, agent default cwd and docs nits ([#10](https://github.com/dev-dami/inbash-js/issues/10)).
+- Nothing runs after the tab closes; schedules that must fire need a server fallback (`cron.export()`).
+- Installing from GitHub Packages needs a token with `read:packages`, even for public packages.
+- The default image is served from GitHub Pages, which needs the repository to be public; until then pass `image: { url }`. No golden snapshot is published yet.
+- Same-origin pages can disturb `tabs: "leader"` followers by posting on the scope's BroadcastChannel; they cannot raise a call's trust.
+- Root inside the guest (`trust: "app"`) can remove the network isolation rules; agent runs cannot.
+- The bulk channel's guest end is a sink until something reads it; guest-to-host bulk data is unused.
+- Benchmark numbers in the docs come from one loaded dev host until the first bench workflow run on reference hardware.
 
 [0.1.0]: https://github.com/dev-dami/inbash-js/releases/tag/v0.1.0

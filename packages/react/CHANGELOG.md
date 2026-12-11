@@ -2,7 +2,7 @@
 
 All notable changes to `@dev-dami/inbash-react` are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); before 1.0, minor versions may change the API.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-11
 
 First release. Peer dependencies: `@dev-dami/inbash` ^0.1.0, `react` ^19.
 
@@ -17,6 +17,6 @@ First release. Peer dependencies: `@dev-dami/inbash` ^0.1.0, `react` ^19.
 ### Known limits
 
 - The runtime lives in the browser tab; server rendering shows `fallback` only.
-- Inherits the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), the default image is served from GitHub Pages once the repository is public. See the [full list](https://github.com/dev-dami/inbash-js/blob/main/CHANGELOG.md).
+- Inherits the runtime's limits, for example the default image is served from GitHub Pages once the repository is public. See the [full list](https://github.com/dev-dami/inbash-js/blob/main/CHANGELOG.md).
 
 [0.1.0]: https://github.com/dev-dami/inbash-js/releases/tag/v0.1.0
