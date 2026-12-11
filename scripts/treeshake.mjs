@@ -1,5 +1,5 @@
 // Tree-shaking proof for the built `inbash` package (run `pnpm build` first).
-// Bundles `import { sh }` from `inbash/command` and from `inbash` with the
+// Bundles `import { sh }` from `@dev-dami/inbash/command` and from `inbash` with the
 // rolldown that tsdown ships, then checks that the command-only bundle pulls in
 // no v86 or SQLite code and prints both sizes.
 import { createRequire } from "node:module";
@@ -23,8 +23,8 @@ const { rolldown } = await import(pathToFileURL(fromTsdown.resolve("rolldown")).
 
 // Resolve `inbash` the way a consumer would, through the package's exports.
 const alias = {
-  "inbash/command": join(dist, "command.js"),
-  inbash: join(dist, "index.js"),
+  "@dev-dami/inbash/command": join(dist, "command.js"),
+  "@dev-dami/inbash": join(dist, "index.js"),
 };
 // The runtime's own dependencies stay external, as in a consumer's bundle; an
 // import of them surviving tree-shaking shows up as its specifier in the output.
@@ -44,10 +44,10 @@ async function bundle(name, specifier, source = useSh(specifier)) {
 }
 
 try {
-  const command = await bundle("command", "inbash/command");
-  const full = await bundle("full", "inbash");
+  const command = await bundle("command", "@dev-dami/inbash/command");
+  const full = await bundle("full", "@dev-dami/inbash");
   // Reference point: everything `inbash` exports, nothing shaken away.
-  const all = await bundle("all", "inbash", `import * as m from "inbash";\nconsole.log(m);\n`);
+  const all = await bundle("all", "@dev-dami/inbash", `import * as m from "@dev-dami/inbash";\nconsole.log(m);\n`);
   all.specifier = "inbash (all)";
   for (const r of [command, full, all]) {
     const hits = banned.filter((s) => r.code.toLowerCase().includes(s));
@@ -55,10 +55,10 @@ try {
   }
   const leaks = banned.filter((s) => command.code.toLowerCase().includes(s));
   if (leaks.length > 0) {
-    console.error(`treeshake: FAIL, inbash/command bundle mentions ${leaks.join(", ")}`);
+    console.error(`treeshake: FAIL, @dev-dami/inbash/command bundle mentions ${leaks.join(", ")}`);
     process.exitCode = 1;
   } else {
-    console.log("treeshake: PASS, inbash/command bundle has no v86/sqlite");
+    console.log("treeshake: PASS, @dev-dami/inbash/command bundle has no v86/sqlite");
   }
 } finally {
   await rm(work, { recursive: true, force: true });

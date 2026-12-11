@@ -7,7 +7,7 @@
 // v86.worker answers a `halt` call with a "not booted" reply (so v86 loaded and its
 // handler is live, no "window is not defined"), db.worker raises no error.
 import { useEffect, useState } from "react";
-import { Inbash } from "inbash";
+import { Inbash } from "@dev-dami/inbash";
 
 function probeV86() {
   return new Promise((resolve, reject) => {

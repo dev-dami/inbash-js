@@ -1,5 +1,5 @@
 /**
- * inbash/testing. TEST DOUBLES ONLY. Never ship this in an app.
+ * @dev-dami/inbash/testing. TEST DOUBLES ONLY. Never ship this in an app.
  *
  * `TestGuest` implements `Guest` with scripted responses keyed by the
  * *canonical Command* (never by parsing shell). It does not run anything and

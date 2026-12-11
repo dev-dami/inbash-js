@@ -1,21 +1,21 @@
-# @inbash/react
+# @dev-dami/inbash-react
 
 React hooks and headless components for [inbash](https://github.com/dev-dami/inbash-js/tree/main/packages/inbash). `InbashProvider` boots one runtime per scope outside React, so StrictMode double mounts and remounts reuse the same machine. `useController` subscribes to any controller, and `ControllerVerbs` renders one unstyled button per verb that is legal right now.
 
 ## Install
 
 ```sh
-npm install @inbash/react inbash react
+pnpm add @dev-dami/inbash-react @dev-dami/inbash react
 ```
 
-ESM only. React 19, `inbash` ^0.1.0. The bundle is marked `"use client"`.
+ESM only. React 19, `@dev-dami/inbash` ^0.1.0. The bundle is marked `"use client"`.
 
 ## Quick start
 
 ```tsx
-import { ControllerVerbs, InbashProvider, useController, useRuntime } from "@inbash/react";
-import { v86Driver } from "inbash";
-import type { BootOptions, Process } from "inbash";
+import { ControllerVerbs, InbashProvider, useController, useRuntime } from "@dev-dami/inbash-react";
+import { v86Driver } from "@dev-dami/inbash";
+import type { BootOptions, Process } from "@dev-dami/inbash";
 import { useState } from "react";
 
 const options: BootOptions = {
@@ -54,7 +54,7 @@ Also exported: `useBoot` (boot progress and errors), `useMachine`, `useVerbs`, `
 ## Limits
 
 - The runtime runs in the browser tab; during server rendering `InbashProvider` renders `fallback` only.
-- The hooks inherit the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), the default image is served from npm via jsDelivr (verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7))). See the [changelog](./CHANGELOG.md).
+- The hooks inherit the runtime's limits: one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)), the default image is served from GitHub Pages once the repository is public. See the [changelog](./CHANGELOG.md).
 - `useBoot` reads its options once; changing them later does not reboot.
 
 ## License

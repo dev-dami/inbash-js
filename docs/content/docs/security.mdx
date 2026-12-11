@@ -29,7 +29,7 @@ A kernel whose capabilities say `users: false` has one identity for every proces
 A grant says what an agent process may reach through the [guest `inbash` CLI](/docs/exec#the-guest-inbash-cli). Nothing is granted by default.
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 runtime.net.setPolicy({ allow: ["self"], guest: ["api.example.com"] });
 
@@ -82,7 +82,7 @@ An agent process cannot open the serial line, the bulk port or the agent's FIFOs
 | all agent runs together | 200 calls/s, burst 400 | `guestRpcRate.globalPerSecond` / `globalBurst` |
 
 ```ts
-import { Inbash } from "inbash";
+import { Inbash } from "@dev-dami/inbash";
 
 const runtime = await Inbash.boot({
   guestRpcRate: { perSecond: 50, burst: 100 },

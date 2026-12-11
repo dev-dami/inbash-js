@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * check:apis — every name a docs code block imports from "inbash",
- * "inbash/command" or "@inbash/react" must be exported by that package's entry.
+ * check:apis — every name a docs code block imports from "@dev-dami/inbash",
+ * "@dev-dami/inbash/command" or "@dev-dami/inbash-react" must be exported by that package's entry.
  *
  * Reads the ```ts / ```tsx blocks in docs/content/**\/*.mdx, collects their
  * `import { ... } from "<pkg>"` statements (type-only imports included) and
@@ -17,8 +17,8 @@ const root = join(docs, "..");
 
 const ENTRIES = {
   inbash: "packages/inbash/src/index.ts",
-  "inbash/command": "packages/inbash/src/core/command.ts",
-  "@inbash/react": "packages/react/src/index.ts",
+  "@dev-dami/inbash/command": "packages/inbash/src/core/command.ts",
+  "@dev-dami/inbash-react": "packages/react/src/index.ts",
 };
 
 /** Names exported by one entry file: `export { a, b as c } from`, `export type { ... }`, declarations. */

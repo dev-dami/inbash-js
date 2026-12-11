@@ -5,7 +5,7 @@
  * re-runs search.sh instead of rendering a value it cannot read.
  * Bump RESULT_V here, in reconcile.jq and in search.sh's key together.
  */
-import type { Entry } from "inbash";
+import type { Entry } from "@dev-dami/inbash";
 import type { GuestResult, Query } from "./types.ts";
 
 export const RESULT_V = 2;

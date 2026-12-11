@@ -13,7 +13,7 @@
 //  4. any import cycle exists between dist files.
 //  5. any value-import cycle exists between src/kernel files (`import type` is erased
 //     and ignored).
-//  6. dist/server.js (`inbash/server`, imported by route handlers and edge functions)
+//  6. dist/server.js (`@dev-dami/inbash/server`, imported by route handlers and edge functions)
 //     reaches any bare import or any `new URL(` worker spawn: it must stay standalone.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -128,9 +128,9 @@ reached["index.js"] = reach(
 reached["server.js"] = reach(
   "server.js",
   (f, code) => {
-    if (/new URL\(\s*["']\.\/[^"']+\.worker\.js["']/.test(code)) failures.push(`server.js reaches ${f}, which spawns a worker: inbash/server must not pull in the runtime`);
+    if (/new URL\(\s*["']\.\/[^"']+\.worker\.js["']/.test(code)) failures.push(`server.js reaches ${f}, which spawns a worker: @dev-dami/inbash/server must not pull in the runtime`);
   },
-  (f, s) => failures.push(`server.js reaches ${f}, which imports "${s}": inbash/server must have no dependencies`),
+  (f, s) => failures.push(`server.js reaches ${f}, which imports "${s}": @dev-dami/inbash/server must have no dependencies`),
 );
 
 // 4: dist cycles.

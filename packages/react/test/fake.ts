@@ -1,8 +1,8 @@
 /**
- * Test doubles for @inbash/react. Not shipped. They implement the inbash types
+ * Test doubles for @dev-dami/inbash-react. Not shipped. They implement the inbash types
  * so the hooks are exercised through the same contract a real runtime offers.
  */
-import { ControllerError, TRANSITIONS } from "inbash";
+import { ControllerError, TRANSITIONS } from "@dev-dami/inbash";
 import type {
   Caps,
   Controller,
@@ -25,7 +25,7 @@ import type {
   Store,
   StoreController,
   Verb,
-} from "inbash";
+} from "@dev-dami/inbash";
 import type { InbashRuntime } from "../src/index.ts";
 
 const notUsed = (): never => {

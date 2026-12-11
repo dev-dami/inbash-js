@@ -1,5 +1,5 @@
 "use client";
-import type { Entry, Json, SetOptions, Store } from "inbash";
+import type { Entry, Json, SetOptions, Store } from "@dev-dami/inbash";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 const getNothing = (): undefined => undefined;

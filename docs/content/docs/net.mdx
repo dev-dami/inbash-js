@@ -16,7 +16,7 @@ If a provider blocks browsers, or needs an API key, put an authenticated gateway
 Pass the policy at boot as `net`, or replace it later with `runtime.net.setPolicy(policy)`. A new policy applies to requests dispatched after the call.
 
 ```ts
-import { Inbash, type NetPolicy } from "inbash";
+import { Inbash, type NetPolicy } from "@dev-dami/inbash";
 
 const net: NetPolicy = {
   allow: ["self", "api.example.com"],

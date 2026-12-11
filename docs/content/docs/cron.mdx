@@ -10,7 +10,7 @@ There is no `crond` in the guest. The scheduler runs on the host, in the one tab
 ## Registering a job
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 const route = "LOS-LHR";
 
@@ -42,7 +42,7 @@ job.inspect().detail;   // { nextRun, missed, skipped, … }
 A job whose command writes to the store needs a grant for that namespace. Without one, `inbash store set` is denied:
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 await runtime.cron.register({
   id: "fare-cache",
@@ -67,7 +67,7 @@ A schedule is read in UTC unless `tz` is set. An invalid schedule, or an `@every
 A pure helper lets you preview a schedule without a runtime:
 
 ```ts
-import { nextFires } from "inbash";
+import { nextFires } from "@dev-dami/inbash";
 
 // the next three fire times, ms epoch
 nextFires("0 7 * * 1-5", Date.now(), 3, "Africa/Lagos");
