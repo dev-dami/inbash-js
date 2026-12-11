@@ -72,7 +72,7 @@ export interface KernelAdapter {
   readonly channels?: Readonly<Record<string, BulkChannel>>;
 }
 
-/** The capabilities v86 + inbashd have: users (SEC); no raw bulk channel. */
+/** The capabilities v86 + inbashd have: users (SEC); bulk is the raw virtio-console port 2 (/dev/vport0p2). */
 export const V86_CAPS: Capabilities = {
   processes: true,
   signals: true,
@@ -80,8 +80,8 @@ export const V86_CAPS: Capabilities = {
   posix: true,
   users: true,
   networking: ["gateway", "fetch", "wisp"],
-  // false: both virtio-console ports carry the agent's own framing (bridge v2), so v86 has no free raw bulk channel to expose.
-  bulk: false,
+  // virtio-console port 2 (guest /dev/vport0p2): raw bytes, no framing; ports 0 and 1 carry the agent's own.
+  bulk: true,
 };
 
 /** Every capability true (the default for `testAdapter`). */

@@ -10,7 +10,7 @@ import { opaqueImport } from "./opaque-import.ts";
 
 const MIB = 1024 * 1024;
 /** Virtio-console ports the driver relays (0: process output, 1: INB2 RPC frames). */
-const CONSOLE_PORTS = [0, 1] as const;
+const CONSOLE_PORTS = [0, 1, 2] as const;
 /** Bytes per `virtio-consoleN-input-bytes` send: one guest receive buffer (Linux posts PAGE_SIZE buffers; v86 truncates to the buffer). */
 const INPUT_CHUNK = 4096;
 /** With the notify hook installed, a wait still ends after this long (guards a notify the hook missed). */
@@ -162,7 +162,7 @@ export function createV86Driver(options: {
     const send = vc?.SendEvent;
     if (vc !== undefined && typeof send === "function") {
       vc.SendEvent = function (this: unknown, port: number, event: number, value: number): void {
-        if (port === 1 && event === 4) return;
+        if (port >= 1 && event === 4) return;
         send.call(this, port, event, value);
       };
       stats.port1Generic = true;
@@ -259,7 +259,7 @@ export function createV86Driver(options: {
       disable_keyboard: true,
       disable_mouse: true,
       disable_speaker: true,
-      // Bulk channel (onBulk). v86 0.5.494 exposes 4 console ports; inbashd uses port 0.
+      // Bulk channel (onBulk). v86 0.5.494 fixes the console at 4 ports (`this.ports=4` in libv86); inbashd uses 0 (output), 1 (RPC), 2 (raw bulk).
       virtio_console: { type: "none" },
       ...(o.state ? { initial_state: { buffer: o.state } } : {}),
       ...net,
