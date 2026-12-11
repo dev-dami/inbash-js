@@ -34,7 +34,7 @@ export interface Harness {
   readonly runtime: ExecRuntime;
 }
 
-export function harness(guest: Guest, extra: Partial<Pick<ExecRuntimeOptions, "rpc" | "now">> = {}): Harness {
+export function harness(guest: Guest, extra: Partial<Pick<ExecRuntimeOptions, "rpc" | "now" | "pool">> = {}): Harness {
   const state = createState(extra.now ? { now: extra.now } : {});
   new TestMachine(state);
   let dispatch: Dispatch = () => Promise.reject(new Error("dispatch not wired"));

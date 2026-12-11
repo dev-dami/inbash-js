@@ -9,14 +9,17 @@ CACHE=${INBASH_CACHE:-$HOME/.cache/inbash/images}
 AGENT_VERSION=$(sed -n 's/^VERSION=//p' inbashd)
 # Every build input is hashed: Dockerfile (base digests + apk pins), guest files,
 # this script and fetch-bios.sh (BIOS commit + sha256 pins).
-key=$(cat Dockerfile inittab inbashd inbash build.sh fetch-bios.sh | sha256sum | cut -c1-16)
+# INBASH_UID_POOL (agent-trust pool users, default 32) is an input too.
+POOL=${INBASH_UID_POOL:-32}
+case $POOL in ''|*[!0-9]*|0) echo "INBASH_UID_POOL must be a positive integer" >&2; exit 1;; esac
+key=$( { cat Dockerfile inittab inbashd inbash build.sh fetch-bios.sh; echo "uidpool=$POOL"; } | sha256sum | cut -c1-16)
 out=$CACHE/alpine-$key
 bios=$CACHE/bios
 mkdir -p "$CACHE"
 start=$(date +%s)
 if [ ! -f "$out/initrd.gz" ]; then
   rm -rf "$out.tmp"
-  DOCKER_BUILDKIT=1 docker build --target dist --output "type=local,dest=$out.tmp" .
+  DOCKER_BUILDKIT=1 docker build --target dist --build-arg INBASH_UID_POOL="$POOL" --output "type=local,dest=$out.tmp" .
   rm -rf "$out" && mv "$out.tmp" "$out"
   echo "build: $(( $(date +%s) - start ))s -> $out"
 else
@@ -44,7 +47,8 @@ cat > dist/manifest.json <<EOF
   "cmdline": "console=ttyS0 rdinit=/sbin/init quiet loglevel=1",
   "agentVersion": "$AGENT_VERSION",
   "packages": [$pkgs],
-  "minMemoryBytes": $min
+  "minMemoryBytes": $min,
+  "uidPool": $POOL
 }
 EOF
 ls -la dist

@@ -40,7 +40,7 @@ The rule behind `sh`: every byte of a rendered script is either template text yo
 
 Quoting stops the shell from reading a value as syntax. It does not stop the program from reading a value that starts with `-` as an option. Put `--` before untrusted operands: `` sh`rm -- ${path}` ``, `argv("grep", "--", pattern, file)`.
 
-`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in `/tmp`, which is shared between runs; use `$TMPDIR` for scratch files in agent runs. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
+`cwd`, `env` and `stdin` are part of the command. `cwd` defaults to `/root` for `app` runs. Agent runs start in their private `$TMPDIR`, which only that run can see (images built before this change start in the shared `/tmp`; the agent in the image decides, so use `$TMPDIR` explicitly if you must support both). An explicit `cwd` always wins. `env` adds to the guest environment and never inherits the host's. `stdin` is UTF-8 written to the process, then closed.
 
 ```ts
 import { sh, withOptions } from "@dev-dami/inbash";
@@ -100,7 +100,10 @@ if (r.exitCode !== 0) console.log("not found");
 | `parent` | none | a controller id this process cascades from; cron sets it to `job:<id>` |
 | `start` | `true` | `false` creates the controller `idle`; call `start()` |
 | `trust` | `"agent"` | `"agent"` runs as an unprivileged pool uid; `"app"` runs as root. See [security](/docs/security) |
+| `queueTimeoutMs` | `60000` | agent trust only: how long to wait for a free pool uid before failing `pool_exhausted` |
 | `grants` | nothing | what an agent process may reach through the guest CLI: `{ store: [namespaces], net: [origins], rate }` |
+
+Agent runs each take one uid from a pool of 32 (set at image build with the `INBASH_UID_POOL` build arg; the image manifest records `uidPool`). When every uid is taken, the next run waits in a first-in-first-out queue and the process emits `process.queued` (with its `position`, the queue `depth` and the pool state) and later `process.dequeued`. A wait longer than `queueTimeoutMs` fails the process with `error.code` `pool_exhausted`. A uid whose processes would not die is quarantined and re-swept when the pool runs dry; `machine.inspect().detail.pool` shows `{ size, free, quarantined }`. App-trust runs never use the pool.
 
 A process runs as an unprivileged user unless you ask for root. Commands that need it, such as installing packages, opt in:
 
