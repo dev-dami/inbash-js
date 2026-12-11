@@ -2,7 +2,7 @@
  * tabs: "leader": two runtimes of one scope share a fake lock and channel.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { boot } from "../../src/runtime/boot.ts";
+import { boot, create } from "../../src/runtime/boot.ts";
 import type { Runtime } from "../../src/runtime/assemble/types.ts";
 import type { RuntimeEvent } from "../../src/core/events.ts";
 import { sh } from "../../src/core/command.ts";
@@ -123,5 +123,17 @@ describe("tabs: leader", () => {
     const d = await boot({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "s" });
     open.push(d);
     expect(d.role).toBe("leader");
+  });
+
+  it("(h) shutdown of a follower that never got a welcome resolves promptly", { timeout: 2000 }, async () => {
+    const tabsEnv = fakeTabsEnv();
+    // A lock holder that serves no channel: the booted tab becomes a follower no leader answers.
+    void tabsEnv.locks.request("inbash:h", { mode: "exclusive" }, () => new Promise<void>(() => undefined));
+    const b = create({ kernel: { guest: createTestGuest() }, tabs: "leader", tabsEnv, scope: "h" });
+    open.push(b);
+    const started = b.machine.start().then(() => "started", (e: unknown) => e);
+    await tick(30);
+    await b.shutdown();
+    expect(await started).toBeDefined();
   });
 });

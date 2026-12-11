@@ -220,6 +220,7 @@ export function createFollower(options: FollowerOptions): Follower {
 
   const call = async (call: Extract<Message, { t: "call" }>["call"]): Promise<{ value: unknown }> => {
     await connected;
+    if (closed) throw lost("machine:main", "this tab left the scope");
     const cid = crypto.randomUUID();
     const reply = await new Promise<Extract<Message, { t: "reply" }>>((resolve, reject) => {
       if (closed) return reject(lost("machine:main", "this tab left the scope"));
@@ -532,7 +533,11 @@ export function createFollower(options: FollowerOptions): Follower {
       get caps() {
         return slot().caps as never;
       },
-      start: async () => (await connected, slot().snapshot as Snapshot<"machine">),
+      start: async () => {
+        await connected;
+        if (closed) throw lost("machine:main", "this tab left the scope");
+        return slot().snapshot as Snapshot<"machine">;
+      },
       // The facade re-attaches observers on a switch, before the leader's welcome has arrived.
       observe: (fn: Listener<Snapshot<"machine">>): Unsubscribe => {
         let off: Unsubscribe | null = null;
@@ -564,6 +569,8 @@ export function createFollower(options: FollowerOptions): Follower {
     if (hello !== undefined) clearInterval(hello);
     channel.onmessage = null;
     channel.close();
+    // Release anything parked on `connected`; each waiter re-checks `closed`.
+    settle?.();
   };
 
   const runtime: Runtime = {

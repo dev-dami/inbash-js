@@ -153,4 +153,16 @@ describe("follower relay", () => {
     expect(h.follower.runtime.machine.inspect().status).toBe("running");
     off();
   });
+
+  it("a call issued while no leader exists rejects with leader-lost when the follower closes", { timeout: 2000 }, async () => {
+    const h = harness();
+    open.push(h.follower);
+    void h.follower.connect();
+    const p = h.follower.runtime.dispatch({ op: "store.set", ns: "k", key: "a", value: 1 });
+    const settled = p.then(() => "resolved", (e: unknown) => e);
+    await tick();
+    h.follower.close();
+    const result = await settled;
+    expect(result).toBeInstanceOf(Error);
+  });
 });
