@@ -551,6 +551,10 @@ legend {
   -webkit-mask-image: var(--fade);
   mask-image: var(--fade);
 }
+.device[data-end] {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
 .chip-running {
   color: var(--ib-running);
 }
@@ -658,10 +662,10 @@ legend {
   cursor: not-allowed;
 }
 .ledger-box {
-  /* 8 rows of 24px (14 once the panel is static, below 1280px). Every row is 24px or 48px
+  /* 5 rows of 24px (14 once the panel is static, below 1280px). Every row is 24px or 48px
      and snaps to its top, so the scroll edge always falls on a row boundary, never
-     mid-glyph. +1px: the top rule. 8 keeps the Store rows above the fold at 1440x900. */
-  max-height: calc(192px + 1px);
+     mid-glyph. +1px: the top rule. 5 keeps three Store rows above the fold at 1440x900. */
+  max-height: calc(120px + 1px);
   overflow-y: auto;
   scroll-snap-type: y mandatory;
   scrollbar-width: thin;
@@ -995,7 +999,7 @@ legend {
     border-top: 1px solid var(--ink);
   }
   .fare {
-    grid-template-columns: 104px 58px 56px minmax(0, 1fr);
+    grid-template-columns: 116px 58px 56px minmax(0, 1fr);
     grid-template-areas:
       "times times times price"
       "carrier dur stops seller";

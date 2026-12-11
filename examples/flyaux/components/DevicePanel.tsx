@@ -53,7 +53,7 @@ function eventLine(e: RuntimeEvent): Line {
       return { ...base, what: op.op, subject };
     }
     case "process.exited":
-      return { ...base, what: `exit ${e.data.exitCode ?? e.data.signal} · ${Math.round(e.data.durationMs)} ms`, subject: "" };
+      return { ...base, what: `exit ${e.data.exitCode ?? e.data.signal} · ${Math.round(e.data.durationMs)}\u00a0ms`, subject: "" };
     case "request.response":
       return { ...base, what: `${e.data.httpStatus} · ${kb(e.data.bytes)} · ${e.data.cache}`, subject: "" };
     case "store.written":
@@ -64,7 +64,7 @@ function eventLine(e: RuntimeEvent): Line {
 }
 
 function appLine(a: AppLedgerEntry): Line {
-  return { id: `a${a.id}`, seq: "—", src: a.source, type: a.type, what: `get · ${a.hit ? "hit" : "miss"} · ${a.ms} ms`, subject: a.key };
+  return { id: `a${a.id}`, seq: "—", src: a.source, type: a.type, what: `get · ${a.hit ? "hit" : "miss"} · ${a.ms}\u00a0ms`, subject: a.key };
 }
 
 function LedgerRow({ l }: { l: Line }) {
@@ -126,12 +126,21 @@ function usePanelHeight(ref: RefObject<HTMLElement | null>): void {
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(update);
     };
+    // drop the bottom fade once the panel is scrolled to its end (or has nothing to scroll)
+    const edge = () => el.toggleAttribute("data-end", el.scrollHeight - el.scrollTop - el.clientHeight <= 2);
+    const observer = new ResizeObserver(edge);
+    observer.observe(el);
+    for (const child of Array.from(el.children)) observer.observe(child);
+    el.addEventListener("scroll", edge, { passive: true });
+    edge();
     update();
     addEventListener("scroll", schedule, { passive: true });
     addEventListener("resize", schedule);
     return () => {
       removeEventListener("scroll", schedule);
       removeEventListener("resize", schedule);
+      el.removeEventListener("scroll", edge);
+      observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
   }, [ref]);
