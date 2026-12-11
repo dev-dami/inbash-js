@@ -100,7 +100,10 @@ if (r.exitCode !== 0) console.log("not found");
 | `parent` | none | a controller id this process cascades from; cron sets it to `job:<id>` |
 | `start` | `true` | `false` creates the controller `idle`; call `start()` |
 | `trust` | `"agent"` | `"agent"` runs as an unprivileged pool uid; `"app"` runs as root. See [security](/docs/security) |
+| `queueTimeoutMs` | `60000` | agent trust only: how long to wait for a free pool uid before failing `pool_exhausted` |
 | `grants` | nothing | what an agent process may reach through the guest CLI: `{ store: [namespaces], net: [origins], rate }` |
+
+Agent runs each take one uid from a pool of 32 (set at image build with the `INBASH_UID_POOL` build arg; the image manifest records `uidPool`). When every uid is taken, the next run waits in a first-in-first-out queue and the process emits `process.queued` (with its `position`, the queue `depth` and the pool state) and later `process.dequeued`. A wait longer than `queueTimeoutMs` fails the process with `error.code` `pool_exhausted`. A uid whose processes would not die is quarantined and re-swept when the pool runs dry; `machine.inspect().detail.pool` shows `{ size, free, quarantined }`. App-trust runs never use the pool.
 
 A process runs as an unprivileged user unless you ask for root. Commands that need it, such as installing packages, opt in:
 

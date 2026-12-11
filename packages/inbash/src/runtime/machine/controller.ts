@@ -29,7 +29,7 @@
  */
 import { ControllerMachine } from "../../core/machine.ts";
 import { isTerminal, serializeError } from "../../core/controller.ts";
-import type { Caps, MachineDetail, MachinePhase, Verb } from "../../core/controller.ts";
+import type { Caps, MachineDetail, MachinePhase, PoolInfo, Verb } from "../../core/controller.ts";
 import type { StateWriter } from "../../core/state.ts";
 import { bootSession, gateGuest, type Capabilities, type KernelAdapter } from "../../kernel/adapter.ts";
 import type { GuestNetwork } from "../../kernel/driver.ts";
@@ -84,7 +84,7 @@ export interface MachineDeps {
   readonly image: (signal: AbortSignal) => Promise<ResolvedImage>;
   /** Runs first on start: wait for a previous runtime's shutdown, open storage. */
   readonly prepare?: () => Promise<void>;
-  readonly exec: Pick<ExecRuntime, "machineUp" | "machineDown">;
+  readonly exec: Pick<ExecRuntime, "machineUp" | "machineDown" | "setPool" | "pool" | "onPool">;
   readonly cron: Pick<CronRuntime, "open" | "wake" | "close">;
   readonly handshakeMs?: number;
   /** Absent: always cold boot. */
@@ -104,6 +104,7 @@ export class MachineController extends ControllerMachine<"machine"> {
   #sessionP: Promise<void> = Promise.resolve();
   #sessionInFlight = false;
   #stopSession: (() => void) | null = null;
+  #offPool: (() => void) | null = null;
 
   constructor(deps: MachineDeps) {
     const detail: MachineDetail = {
@@ -116,6 +117,13 @@ export class MachineController extends ControllerMachine<"machine"> {
     };
     super(deps.state, { id: "machine:main", kind: "machine", caps: MACHINE_CAPS, label: "main", detail });
     this.#deps = deps;
+  }
+
+  /** Record the agent-trust uid pool in `detail.pool` with a machine.pool event. */
+  #pool(info: PoolInfo): void {
+    const prev = this.inspect().detail.pool;
+    if (prev !== undefined && prev.size === info.size && prev.free === info.free && prev.quarantined === info.quarantined) return;
+    this.update({ detail: { ...this.inspect().detail, pool: info } }, [{ type: "machine.pool", data: info }]);
   }
 
   #phase(phase: MachinePhase, patch: Partial<MachineDetail> = {}, note: string | null = null): void {
@@ -158,6 +166,8 @@ export class MachineController extends ControllerMachine<"machine"> {
         const image = await deps.image(signal);
         const bytes = image.manifest.kernel.bytes + image.manifest.initrd.bytes;
         signal.throwIfAborted();
+        // Images before the configurable pool had 16 pool users baked in.
+        this.#pool(deps.exec.setPool(image.manifest.uidPool ?? 16));
         const imageDetail = { id: image.manifest.id, bytesFetched: bytes, bytesTotal: bytes };
         let adapter = await this.#newAdapter();
         // A kernel without snapshots never keys, restores or saves one.
@@ -212,6 +222,9 @@ export class MachineController extends ControllerMachine<"machine"> {
       if (deps.snapshots?.mode === "session" && this.#key !== null) this.#watchSession(deps.snapshots);
       deps.gate.open();
       deps.exec.machineUp();
+      this.#offPool?.();
+      this.#offPool = deps.exec.onPool((info) => this.#pool(info));
+      this.#pool(deps.exec.pool());
       await deps.cron.open(restored ? { restored: true } : undefined);
     } catch (error) {
       if (signal.aborted) throw error;
@@ -354,6 +367,8 @@ export class MachineController extends ControllerMachine<"machine"> {
     await this.#sessionP.catch(() => undefined);
     await this.saveSession();
     await this.#saving;
+    this.#offPool?.();
+    this.#offPool = null;
     deps.exec.machineDown("the machine shut down");
     deps.gate.close("shutdown");
     await this.#teardown();
