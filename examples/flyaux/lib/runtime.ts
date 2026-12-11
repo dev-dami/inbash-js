@@ -14,10 +14,10 @@
  * store. The page renders what the store holds; it never recomputes the list.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useBoot, useController } from "@inbash/react";
-import type { Boot } from "@inbash/react";
-import { sh, v86Driver, withOptions } from "inbash";
-import type { BootOptions, Job, JobInput, Json, Runtime, Snapshot, Store } from "inbash";
+import { useBoot, useController } from "@dev-dami/inbash-react";
+import type { Boot } from "@dev-dami/inbash-react";
+import { sh, v86Driver, withOptions } from "@dev-dami/inbash";
+import type { BootOptions, Job, JobInput, Json, Runtime, Snapshot, Store } from "@dev-dami/inbash";
 import { GUEST_SCRIPTS } from "./guest-scripts.gen.ts";
 import { asGuest, searchKey, type GuestEntry } from "./guest-result.ts";
 import type { Query } from "./types.ts";

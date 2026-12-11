@@ -8,20 +8,20 @@ The typed stubs in `packages/inbash/src` and `packages/react/src` are the bindin
 
 ```
 package.json  pnpm-workspace.yaml  tsconfig.base.json     one pnpm store, TS 7
-packages/inbash/          npm "inbash": ESM-only, sideEffects:false, tsdown
+packages/inbash/          npm "@dev-dami/inbash": ESM-only, sideEffects:false, tsdown
   src/core/               command.ts (Command + sh), controller.ts (contract), ops.ts (Op), state.ts, events.ts
   src/kernel/             driver.ts (KernelDriver, v86Driver), guest.ts (agent protocol)
   src/rootfs/             image.ts (manifest, runtime fetch), snapshot.ts (OPFS snapshots)
   src/runtime/            boot.ts process.ts network.ts storage.ts cron.ts  (+ db/ worker, wave 1)
   src/sdk/                inbash.ts (Inbash.boot / Inbash.create)
-  src/testing/            TestGuest: a test double, exported as inbash/testing
-packages/react/           @inbash/react: hooks over useSyncExternalStore, headless components
+  src/testing/            TestGuest: a test double, exported as @dev-dami/inbash/testing
+packages/react/           @dev-dami/inbash-react: hooks over useSyncExternalStore, headless components
 images/alpine/            the spike's Dockerfile/build.sh + inbashd agent + inbash CLI; exports dist/, never npm
 examples/flyaux/          Next.js 16 App Router
 docs/                     Fumadocs site
 ```
 
-Subpath exports: `inbash` (everything), `inbash/command` (pure, no v86, so servers can audit and replay), `inbash/testing`. Workspace consumers resolve `src` through the `inbash-source` export condition. The condition is for in-repo dev and tests only: the published package ships `dist` and no `src`, and no consumer sets the condition, so it never matches outside the workspace.
+Subpath exports: `@dev-dami/inbash` (everything), `@dev-dami/inbash/command` (pure, no v86, so servers can audit and replay), `@dev-dami/inbash/testing`. Workspace consumers resolve `src` through the `inbash-source` export condition. The condition is for in-repo dev and tests only: the published package ships `dist` and no `src`, and no consumer sets the condition, so it never matches outside the workspace.
 
 ## 2. Spine: commands, ops, state, events
 

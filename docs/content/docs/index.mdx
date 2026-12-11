@@ -9,17 +9,26 @@ This page boots a machine and touches each primitive once. The pages after it sa
 
 ## Install
 
-```sh
-pnpm add inbash
-pnpm add @inbash/react   # optional: hooks and headless components
+GitHub Packages hosts these packages, and it asks for a token even to install a public package. Create a personal access token (classic) with `read:packages`, export it as `GITHUB_TOKEN`, and add a `.npmrc` next to your `package.json`:
+
+```ini
+@dev-dami:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
 ```
 
-`inbash` has four entry points you import from: `inbash` (the runtime), `inbash/command` (the pure `Command` helpers, no v86, safe on a server), `inbash/server` (a reference receiver for [reported cron runs](/docs/durable-cron#reporting-runs-to-a-server)) and `inbash/testing`. Two more, `inbash/v86.worker` and `inbash/db.worker`, are worker bundles; you do not import them yourself.
+Then:
+
+```sh
+pnpm add @dev-dami/inbash
+pnpm add @dev-dami/inbash-react   # optional: hooks and headless components
+```
+
+`@dev-dami/inbash` has four entry points you import from: `@dev-dami/inbash` (the runtime), `@dev-dami/inbash/command` (the pure `Command` helpers, no v86, safe on a server), `@dev-dami/inbash/server` (a reference receiver for [reported cron runs](/docs/durable-cron#reporting-runs-to-a-server)) and `@dev-dami/inbash/testing`. Two more, `@dev-dami/inbash/v86.worker` and `@dev-dami/inbash/db.worker`, are worker bundles; you do not import them yourself.
 
 ## Boot in Node
 
 ```ts
-import { Inbash, v86Driver } from "inbash";
+import { Inbash, v86Driver } from "@dev-dami/inbash";
 
 const runtime = await Inbash.boot({
   storage: "memory",                       // Node is always "memory" in v1
@@ -38,7 +47,7 @@ Guest RAM must exceed 64 MiB plus the initrd. With the default image that is abo
 ## Boot in the browser
 
 ```ts
-import { Inbash, v86Driver } from "inbash";
+import { Inbash, v86Driver } from "@dev-dami/inbash";
 
 const runtime = await Inbash.boot({
   // SQLite on OPFS; the browser default
@@ -51,7 +60,7 @@ const runtime = await Inbash.boot({
 
 Three things have to be reachable from the page.
 
-1. **The image.** `image: { url }` points at the image's `manifest.json`; kernel, initrd and BIOS paths resolve relative to it. Each artifact is checked against its sha256 and cached in OPFS. Pass `integrity` next to `url` for an SRI check on the manifest itself. Leave `image` out and the runtime fetches `https://cdn.jsdelivr.net/npm/@inbash/image@<version>/manifest.json`: the default image ships as the `@inbash/image` npm package at the `inbash` version you installed, and jsDelivr serves npm files with CORS headers (GitHub release downloads do not, so browsers cannot fetch them). Every artifact is still checked against its sha256. If that fetch fails (say, the version is not published yet), boot rejects with an error naming the URL and telling you to pass `options.image` or host the image. Self-hosting with `image: { url }` stays supported; the same files are attached to each GitHub release as a mirror. There is no environment override in browsers; `options.image` is the knob.
+1. **The image.** `image: { url }` points at the image's `manifest.json`; kernel, initrd and BIOS paths resolve relative to it. Each artifact is checked against its sha256 and cached in OPFS. Pass `integrity` next to `url` for an SRI check on the manifest itself. Leave `image` out and the runtime fetches `https://dev-dami.github.io/inbash-js/image/v<version>/manifest.json`: the default image is deployed to GitHub Pages for each release, at the `@dev-dami/inbash` version you installed, and Pages sends CORS headers (GitHub release downloads do not, so browsers cannot fetch them). Pages works once the repository is public. Every artifact is still checked against its sha256. If that fetch fails (say, the repository is still private or the version is not released yet), boot rejects with an error naming the URL and telling you to pass `options.image` or host the image. Self-hosting with `image: { url }` stays supported; the same files are attached to each GitHub release as a mirror. There is no environment override in browsers; `options.image` is the knob.
 2. **The v86 wasm.** Serve `node_modules/v86/build/v86.wasm` and pass its URL as `wasmUrl`. Relative URLs resolve against the page.
 3. **The two workers.** The runtime starts v86 and SQLite in dedicated workers with the literal form `new Worker(new URL("./v86.worker.js", import.meta.url), { type: "module" })`, and the same for `./db.worker.js`. Vite, webpack 5 and Next detect that form and bundle the worker for you. With any other bundler, emit `inbash/v86.worker` and `inbash/db.worker` as `v86.worker.js` and `db.worker.js` next to the chunk that contains the runtime. Our browser test also serves `sqlite3.wasm` from `@sqlite.org/sqlite-wasm` at the same path.
 
@@ -60,7 +69,7 @@ The opfs-sahpool VFS needs no COOP/COEP headers.
 While it boots, the machine controller reports where it is. `detail.phase` moves through `fetching-image`, `booting` and `ready`; during the download `detail.image.bytesFetched` and `bytesTotal` grow.
 
 ```ts
-import { create, v86Driver } from "inbash";
+import { create, v86Driver } from "@dev-dami/inbash";
 
 const runtime = create({
   image: { url: "/image/manifest.json" },
@@ -79,7 +88,7 @@ stop();
 ## Run a command
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 // a string becomes Script data
 const { stdout } = await runtime.exec("uname -a");
@@ -139,7 +148,7 @@ Every request, from your code or from the guest, goes through one host-side gate
 
 ## React
 
-`@inbash/react` holds the runtime outside React, one per scope, so StrictMode double mounts and quick remounts reuse the same machine.
+`@dev-dami/inbash-react` holds the runtime outside React, one per scope, so StrictMode double mounts and quick remounts reuse the same machine.
 
 ```tsx
 import {
@@ -148,9 +157,9 @@ import {
   useBoot,
   useController,
   useRuntime,
-} from "@inbash/react";
-import { v86Driver } from "inbash";
-import type { BootOptions, Process } from "inbash";
+} from "@dev-dami/inbash-react";
+import { v86Driver } from "@dev-dami/inbash";
+import type { BootOptions, Process } from "@dev-dami/inbash";
 import { useState } from "react";
 
 const options: BootOptions = {
@@ -186,8 +195,8 @@ function Runner() {
 - `ControllerVerbs` renders one button per supported verb, enabled exactly when the verb is legal now. A button's name is the verb; its `title` is the kind's meaning (`SIGSTOP`). It ships unstyled: `role="group"` with `data-kind`, `data-status` and `data-verb` attributes to style against.
 
 ```tsx
-import { useBoot } from "@inbash/react";
-import { v86Driver } from "inbash";
+import { useBoot } from "@dev-dami/inbash-react";
+import { v86Driver } from "@dev-dami/inbash";
 
 const opts = {
   image: { url: "/image/manifest.json" },

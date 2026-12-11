@@ -59,7 +59,7 @@ Values must be JSON. A `ttl` makes a row expire. An expired row is invisible to 
 `ifRev` writes only if the key's current `rev` equals the one you pass. `0` means "the key is absent", so `ifRev: 0` is create-only.
 
 ```ts
-import { StoreError } from "inbash";
+import { StoreError } from "@dev-dami/inbash";
 
 const cur = await flights.entry("LOS-LHR");
 try {

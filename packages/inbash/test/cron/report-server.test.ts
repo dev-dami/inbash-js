@@ -1,4 +1,4 @@
-/** `inbash/server` createRunsHandler: the reference receiver for cron.report. */
+/** `@dev-dami/inbash/server` createRunsHandler: the reference receiver for cron.report. */
 import { describe, expect, it } from "vitest";
 import { createMemoryRunsStore, createRunsHandler, parseRun } from "../../src/server/index.ts";
 import type { ReportedRun } from "../../src/server/index.ts";
@@ -45,7 +45,7 @@ function setup(options: { burst?: number; refillMs?: number; maxBodyBytes?: numb
   return { store, handler, post, tick: (ms: number) => (clock += ms), now: () => clock };
 }
 
-describe("inbash/server createRunsHandler", () => {
+describe("@dev-dami/inbash/server createRunsHandler", () => {
   it("acks stored keys, keeps client fields and stamps user + server receive time", async () => {
     const s = setup();
     const res = await s.post({ runs: [run("a|1|0"), run("a|2|0", { status: "failed", exit_code: 1 })] });

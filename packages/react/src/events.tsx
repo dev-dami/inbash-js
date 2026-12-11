@@ -1,5 +1,5 @@
 "use client";
-import type { Controller, EventFilter, EventStream, RuntimeEvent } from "inbash";
+import type { Controller, EventFilter, EventStream, RuntimeEvent } from "@dev-dami/inbash";
 import { useMemo, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { useController } from "./controller.tsx";

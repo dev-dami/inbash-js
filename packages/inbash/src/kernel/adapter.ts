@@ -1,6 +1,6 @@
 /**
  * KernelAdapter (ARCHITECTURE.md §4a). Implementations: `v86Adapter` (kernel/v86-adapter.ts)
- * and the test double `testAdapter` (inbash/testing).
+ * and the test double `testAdapter` (@dev-dami/inbash/testing).
  *
  * An adapter owns one machine: boot or restore it, hand back a GuestSession, halt,
  * run, save, destroy. Capabilities are data so the runtime can degrade: a verb whose

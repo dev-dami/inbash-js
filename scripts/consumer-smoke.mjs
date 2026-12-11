@@ -1,5 +1,5 @@
 // Consumer smoke test for the built `inbash` package (run `pnpm build` first).
-// Bundles `import { Inbash, sh } from "inbash"` from dist the way a browser app
+// Bundles `import { Inbash, sh } from "@dev-dami/inbash"` from dist the way a browser app
 // would: rolldown, platform "browser", package resolved through its exports, no
 // Node polyfills, aliases or externals. It fails on any unresolved import, any
 // warning naming a Node built-in, or any `node:` import left in the output, and
@@ -28,10 +28,10 @@ const fromRoot = createRequire(join(root, "package.json"));
 const fromTsdown = createRequire(fromRoot.resolve("tsdown/package.json"));
 const { rolldown } = await import(pathToFileURL(fromTsdown.resolve("rolldown")).href);
 
-// A throwaway app that depends on `inbash` through node_modules (a symlink to the package).
+// A throwaway app that depends on `@dev-dami/inbash` through node_modules (a symlink to the package).
 const app = await mkdtemp(join(tmpdir(), "inbash-consumer-"));
-await mkdir(join(app, "node_modules"), { recursive: true });
-await symlink(pkg, join(app, "node_modules/inbash"), "dir");
+await mkdir(join(app, "node_modules/@dev-dami"), { recursive: true });
+await symlink(pkg, join(app, "node_modules/@dev-dami/inbash"), "dir");
 
 const builtins = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
 const namesBuiltin = (text) => /node:[a-z_/]+/.test(text) || [...text.matchAll(/'([^']+)'|"([^"]+)"/g)].some((m) => builtins.has(m[1] ?? m[2]));
@@ -62,8 +62,8 @@ async function bundle(name, input, options = {}) {
 
 try {
   const entry = join(app, "app.js");
-  await writeFile(entry, `import { Inbash, sh } from "inbash";\nconsole.log(Inbash, sh\`echo \${"hi"}\`);\n`);
-  const main = await bundle("inbash", entry);
+  await writeFile(entry, `import { Inbash, sh } from "@dev-dami/inbash";\nconsole.log(Inbash, sh\`echo \${"hi"}\`);\n`);
+  const main = await bundle("@dev-dami/inbash", entry);
   const leaked = [...main.code.matchAll(NODE_IMPORT)].map((m) => m[0]);
   if (leaked.length > 0) failures.push(`inbash: node imports in the bundle: ${[...new Set(leaked)].join(", ")}`);
   // libv86.mjs is the only source of "perf_hooks": v86 belongs in the worker bundle only.
@@ -76,7 +76,7 @@ try {
   // (stubbed) into dist/v86.worker.js at package build time.
   for (const name of ["v86.worker", "db.worker"]) {
     // As an entry, the way `new Worker(new URL("./<name>.js", import.meta.url))` makes it one.
-    const w = join(app, "node_modules/inbash/dist", `${name}.js`);
+    const w = join(app, "node_modules/@dev-dami/inbash/dist", `${name}.js`);
     const r = await bundle(name, w);
     if (r.bytes < 1000) failures.push(`${name}: bundle is empty (${r.bytes} bytes)`);
     const wLeaked = [...r.code.matchAll(NODE_IMPORT)].map((m) => m[0]);

@@ -111,7 +111,7 @@ stop();
 Use `0o600` for something only your own code and `trust: "app"` commands may read. Use `0o644` for an input you want an agent run to see. See [security](/docs/security).
 
 ```ts
-import { sh } from "inbash";
+import { sh } from "@dev-dami/inbash";
 
 // jq must be installed: await runtime.exec("apk add jq", { trust: "app" })
 await runtime.fs.writeFile("/data/in.json", JSON.stringify({ flights: results }), {

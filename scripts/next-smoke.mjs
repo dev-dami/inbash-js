@@ -1,5 +1,5 @@
 // Next consumer smoke (run `pnpm build` first): `next build` of test/consumer/next-app,
-// a "use client" page importing `{ Inbash }` from "inbash", with Turbopack (Next 16's
+// a "use client" page importing `{ Inbash }` from "@dev-dami/inbash", with Turbopack (Next 16's
 // default) and with webpack. Each build must exit 0 within 240 s and print no
 // circular-chunk warning. Next 16.5.1 used to hang (Turbopack) or report "Circular
 // dependency between chunks with runtime" (webpack) when v86.worker.js imported the

@@ -4,7 +4,7 @@ import { Ledger } from "@/components/ledger";
 import { Mark, Status } from "@/components/mark";
 import { inbashDark, inbashLight } from "@/lib/shiki-theme";
 
-const SNIPPET = `import { Inbash, sh } from "inbash";
+const SNIPPET = `import { Inbash, sh } from "@dev-dami/inbash";
 
 const runtime = await Inbash.boot({
   storage: "persistent",

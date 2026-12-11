@@ -1,6 +1,6 @@
 "use client";
 /**
- * @inbash/react: hooks over useSyncExternalStore, plus headless components.
+ * @dev-dami/inbash-react: hooks over useSyncExternalStore, plus headless components.
  *
  * Every hook subscribes to exactly one thing: a controller's `observe`, a
  * store key's `watch`, or the EventStream. Snapshots are referentially stable,

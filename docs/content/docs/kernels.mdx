@@ -36,11 +36,11 @@ The process controller reads these at verb time. Until the machine reports its c
 
 ## Conformance
 
-`inbash/testing` exports `runConformance`, the one suite every adapter must pass. It is framework-neutral: you hand it your runner's `describe`, `it`, `beforeAll`, `afterAll` and `skip`.
+`@dev-dami/inbash/testing` exports `runConformance`, the one suite every adapter must pass. It is framework-neutral: you hand it your runner's `describe`, `it`, `beforeAll`, `afterAll` and `skip`.
 
 ```ts
 import { describe, it, beforeAll, afterAll } from "vitest";
-import { conformanceScripts, runConformance, testAdapter, TEST_BOOT } from "inbash/testing";
+import { conformanceScripts, runConformance, testAdapter, TEST_BOOT } from "@dev-dami/inbash/testing";
 
 // the scripted double; pass your own adapter factory instead
 runConformance(

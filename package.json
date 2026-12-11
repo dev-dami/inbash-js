@@ -8,14 +8,14 @@
   },
   "scripts": {
     "build": "pnpm -r build",
-    "check:pkg": "pnpm -r --filter \"./packages/*\" exec publint --strict && pnpm -r --filter \"./packages/*\" --filter \"!@inbash/image\" exec attw --pack --profile esm-only",
+    "check:pkg": "pnpm -r --filter \"./packages/*\" exec publint --strict && pnpm -r --filter \"./packages/*\" exec attw --pack --profile esm-only",
     "treeshake": "node scripts/treeshake.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
     "test": "pnpm -r --parallel run test",
     "smoke:consumer": "node scripts/consumer-smoke.mjs",
     "check:graph": "node scripts/check-graph.mjs",
     "smoke:next": "node scripts/next-smoke.mjs",
-    "perf:bridge": "pnpm --filter inbash run perf:bridge"
+    "perf:bridge": "pnpm --filter @dev-dami/inbash run perf:bridge"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",

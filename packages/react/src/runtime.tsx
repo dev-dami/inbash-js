@@ -1,6 +1,6 @@
 "use client";
-import { create } from "inbash";
-import type { BootOptions, Runtime, Snapshot } from "inbash";
+import { create } from "@dev-dami/inbash";
+import type { BootOptions, Runtime, Snapshot } from "@dev-dami/inbash";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useController } from "./controller.tsx";

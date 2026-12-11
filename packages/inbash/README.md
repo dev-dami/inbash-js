@@ -4,8 +4,17 @@ Local-first compute runtime for agentic web applications. It boots an emulated A
 
 ## Install
 
+GitHub Packages hosts these packages, and it asks for a token even to install a public package. Create a personal access token (classic) with `read:packages`, export it as `GITHUB_TOKEN`, and add a `.npmrc` next to your `package.json`:
+
+```ini
+@dev-dami:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${GITHUB_TOKEN}
+```
+
+Then:
+
 ```sh
-npm install inbash
+pnpm add @dev-dami/inbash
 ```
 
 ESM only. Node 22 or later, or a modern browser bundler.
@@ -13,7 +22,7 @@ ESM only. Node 22 or later, or a modern browser bundler.
 ## Quick start
 
 ```ts
-import { Inbash, sh, v86Driver } from "inbash";
+import { Inbash, sh, v86Driver } from "@dev-dami/inbash";
 
 // Node. In a browser use image: { url } and v86Driver({ wasmUrl }); see Browser setup.
 const runtime = await Inbash.boot({ storage: "memory", image: { dir: "images/alpine/dist" }, kernel: v86Driver() });
@@ -36,9 +45,9 @@ The guest image is not bundled; build it with `images/alpine/build.sh` in the re
 ## Entry points
 
 - `inbash`: the runtime (`create`, `boot`, `Inbash`) plus every public type.
-- `inbash/command`: command builders (`sh`, `script`, `argv`, ...) with no runtime dependencies. Import from here to keep v86 and SQLite out of a bundle that only builds commands.
-- `inbash/server`: a reference receiver for cron runs reported by a tab.
-- `inbash/testing`: `createTestGuest()`, a scripted guest for tests.
+- `@dev-dami/inbash/command`: command builders (`sh`, `script`, `argv`, ...) with no runtime dependencies. Import from here to keep v86 and SQLite out of a bundle that only builds commands.
+- `@dev-dami/inbash/server`: a reference receiver for cron runs reported by a tab.
+- `@dev-dami/inbash/testing`: `createTestGuest()`, a scripted guest for tests.
 - `inbash/v86.worker`, `inbash/db.worker`: worker scripts. The runtime starts them itself with `new Worker(new URL("./v86.worker.js", import.meta.url), { type: "module" })`, a form Vite, webpack 5 and Next detect and bundle. They are exported so tools can resolve the files; a bare `import "inbash/v86.worker"` is not the intended use and does nothing useful (the package is `sideEffects: false`).
 
 SQLite (`@sqlite.org/sqlite-wasm`) is loaded with a dynamic `import()` the first time storage opens, so it is never in the main chunk.
@@ -46,7 +55,7 @@ SQLite (`@sqlite.org/sqlite-wasm`) is loaded with a dynamic `import()` the first
 ## Browser setup
 
 ```ts
-import { boot, v86Driver } from "inbash";
+import { boot, v86Driver } from "@dev-dami/inbash";
 
 const runtime = await boot({
   kernel: v86Driver({ wasmUrl: "/assets/v86.wasm" }),
@@ -69,7 +78,7 @@ const runtime = await boot({
 - Closing the tab stops the machine; cron fires only while a tab is open.
 - One tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
 - Guest NIC modes can bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)); the agent uid pool is capped at 16 runs ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
-- The default image ships as `@inbash/image` on npm via jsDelivr (self-host with `image: { url }`; verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7))); no golden snapshot yet; the guest is emulated i386 and slow (Node cold boot 8-11 s).
+- The default image is served from GitHub Pages once the repository is public (self-host with `image: { url }`); no golden snapshot yet; the guest is emulated i386 and slow (Node cold boot 8-11 s).
 - See the [changelog](./CHANGELOG.md) for the full list.
 
 ## Licenses

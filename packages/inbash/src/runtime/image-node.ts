@@ -42,8 +42,8 @@ export function isNode(): boolean {
 }
 
 /**
- * Resolve the release image for this package version. Any failure is rethrown
- * naming the URL, since a private repo or an unpublished tag answers 404.
+ * Resolve the GitHub Pages image for this package version. Any failure is rethrown
+ * naming the URL, since a private repo (no Pages yet) or an unpublished tag answers 404.
  */
 export async function resolveDefaultImage(options: ResolveImageOptions = {}): Promise<ResolvedImage> {
   try {
@@ -52,7 +52,7 @@ export async function resolveDefaultImage(options: ResolveImageOptions = {}): Pr
     if (options.signal?.aborted === true) throw cause;
     const detail = cause instanceof Error ? cause.message : String(cause);
     throw new Error(
-      `Inbash.boot: could not load the default image from ${DEFAULT_IMAGE_MANIFEST} (${detail}); pass options.image or host the image, e.g. { image: { url: "/inbash/alpine/manifest.json" } }`,
+      `Inbash.boot: could not load the default image from ${DEFAULT_IMAGE_MANIFEST} (${detail}); pass options.image or host the image (the default image is served from GitHub Pages once the repo is public), e.g. { image: { url: "/inbash/alpine/manifest.json" } }`,
       { cause },
     );
   }
@@ -61,8 +61,8 @@ export async function resolveDefaultImage(options: ResolveImageOptions = {}): Pr
 /**
  * The image for boot(): a URL source goes through resolveImage (browser or Node);
  * a `{ dir }` source reads a build.sh dist directory. With no source, Node uses
- * INBASH_IMAGE or the newest ~/.cache build, and falls back to the GitHub release
- * of this version; browsers go straight to the release.
+ * INBASH_IMAGE or the newest ~/.cache build, and falls back to the GitHub Pages
+ * image of this version; browsers go straight to it.
  */
 export async function loadImage(source: ImageSource | undefined, options: ResolveImageOptions = {}): Promise<ResolvedImage> {
   let dir: string;

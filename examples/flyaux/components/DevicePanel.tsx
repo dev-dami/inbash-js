@@ -1,8 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { ControllerVerbs, InbashProvider, useEvents } from "@inbash/react";
-import type { RuntimeEvent } from "inbash";
+import { ControllerVerbs, InbashProvider, useEvents } from "@dev-dami/inbash-react";
+import type { RuntimeEvent } from "@dev-dami/inbash";
 import { FLIGHT_SEARCH_JOB, RESULT_TTL_S } from "@/lib/runtime.ts";
 import type { AppLedgerEntry, FlyauxRuntime } from "@/lib/runtime.ts";
 
