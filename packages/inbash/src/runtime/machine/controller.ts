@@ -87,6 +87,8 @@ export interface MachineDeps {
   readonly exec: Pick<ExecRuntime, "machineUp" | "machineDown" | "setPool" | "pool" | "onPool">;
   readonly cron: Pick<CronRuntime, "open" | "wake" | "close">;
   readonly handshakeMs?: number;
+  /** Restore handshake budget (ms); default 20 s. */
+  readonly restoreHandshakeMs?: number;
   /** Absent: always cold boot. */
   readonly snapshots?: MachineSnapshots;
   readonly onError: (error: unknown) => void;
@@ -157,6 +159,9 @@ export class MachineController extends ControllerMachine<"machine"> {
       await deps.prepare?.();
       signal.throwIfAborted();
       let restored = false;
+      let retriedOk = false;
+      // Recorded only if the boot ends up on a lower candidate or cold; a retry that works leaves it null.
+      let fallback: MachineDetail["restoreFallback"] = null;
       if ("guest" in deps.kernel) {
         deps.gate.attach(deps.kernel.guest);
         this.#phase("booting", { image: { id: "injected", bytesFetched: 0, bytesTotal: null } });
@@ -177,10 +182,12 @@ export class MachineController extends ControllerMachine<"machine"> {
           const key = await snaps.store.key(keyParts(image.manifest, adapter.name, deps.memoryBytes, deps.network.mode));
           this.#key = key;
           let retried: string | null = null;
+          const skip: string[] = [];
           for (;;) {
-            const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => {
+            const best = await snaps.store.loadBest(key, snaps.mode, skip).catch((error: unknown) => {
               deps.onError(error);
-              this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: snaps.mode === "session" ? "session" : "golden", reason: `load failed: ${reasonOf(error)}` } }, "snapshot load failed; cold boot");
+              fallback = { candidate: snaps.mode === "session" ? "session" : "golden", reason: `load failed: ${reasonOf(error)}` };
+              this.#phase("restoring", { image: imageDetail }, "snapshot load failed; cold boot");
               return null;
             });
             signal.throwIfAborted();
@@ -194,23 +201,27 @@ export class MachineController extends ControllerMachine<"machine"> {
               // A clean snapshot (no live process at save, none in PONG) needs no REAP.
               if (best.info.live !== false || orphans.length > 0) await guest.reap();
               restored = true;
+              retriedOk = retried === best.info.file;
               break;
             } catch (error) {
               if (signal.aborted) throw error;
               const reason = `restore failed: ${reasonOf(error)}`;
-              // One retry on the same blob before rejecting it: rejecting deletes the snapshot, and a
-              // restore that only missed its handshake window on a loaded box would cost the user their disk.
-              if (retried !== best.info.file) {
+              // A handshake timeout says the box was slow, not that the blob is bad: keep it, skip it, try
+              // the next candidate. Anything else gets one retry on the same blob, then the blob is rejected.
+              const timedOut = /timed out/.test(reasonOf(error));
+              if (!timedOut && retried !== best.info.file) {
                 retried = best.info.file;
                 deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${reasonOf(error)}); retrying once`));
-                this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: best.info.kind, reason: `${reason} (retrying once)` } }, `${best.info.kind} snapshot ${reason}; retrying once`);
+                this.#phase("restoring", { image: imageDetail }, `${best.info.kind} snapshot ${reason}; retrying once`);
                 await this.#teardown();
                 adapter = await this.#newAdapter();
                 continue;
               }
               deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${reasonOf(error)}); trying the next`));
-              this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: best.info.kind, reason } }, `${best.info.kind} snapshot ${reason}; trying the next`);
-              await snaps.store.reject(best.info).catch(deps.onError);
+              fallback = { candidate: best.info.kind, reason: timedOut ? `${reason} (kept)` : reason };
+              this.#phase("restoring", { image: imageDetail }, `${best.info.kind} snapshot ${reason}; trying the next`);
+              if (timedOut) skip.push(best.info.file);
+              else await snaps.store.reject(best.info).catch(deps.onError);
               await this.#teardown();
               adapter = await this.#newAdapter();
             }
@@ -229,7 +240,7 @@ export class MachineController extends ControllerMachine<"machine"> {
       }
       signal.throwIfAborted();
       const ms = Math.round(performance.now() - t0);
-      this.#phase("ready", restored ? { bootMs: ms, restoreMs: ms } : { bootMs: ms, restoreMs: null }, restored ? "restored" : null);
+      this.#phase("ready", { bootMs: ms, restoreMs: restored ? ms : null, ...(fallback === null ? {} : { restoreFallback: fallback }), ...(retriedOk ? { restoreRetried: true } : {}) }, restored ? "restored" : null);
       if (deps.snapshots?.mode === "session" && this.#key !== null) this.#watchSession(deps.snapshots);
       deps.gate.open();
       deps.exec.machineUp();

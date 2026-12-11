@@ -46,6 +46,8 @@ export interface BootOptions {
   readonly image?: ImageSource;
   /** Default "session" when storage is persistent, else "golden". */
   readonly snapshot?: SnapshotMode;
+  /** Budget (ms) for the guest to answer after a snapshot restore. Default 20 000. A timeout skips the blob; it never deletes it. */
+  readonly restoreTimeoutMs?: number;
   readonly net?: NetPolicy & { readonly guestNetwork?: GuestNetwork };
   /** Isolates OPFS directory, lock and channel names. Default "default". */
   readonly scope?: string;

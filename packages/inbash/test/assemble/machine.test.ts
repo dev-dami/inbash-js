@@ -151,13 +151,13 @@ describe("createMachine", () => {
         key: async () => "k",
         // Not a testAdapter snapshot: restore throws state-mismatch.
         loadBest: async () => {
-          const kind = queue.shift();
+          const kind = queue[0];
           return kind === undefined ? null : { info: info(kind), state: new TextEncoder().encode("junk").buffer as ArrayBuffer };
         },
         save: async () => {
           throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
         },
-        reject: async (i) => void rejected.push(i.kind),
+        reject: async (i) => void (rejected.push(i.kind), queue.shift()),
         prune: async () => 0,
         usage: async () => 0,
         list: async () => [],
@@ -179,8 +179,96 @@ describe("createMachine", () => {
       // The last candidate to fall back is the one recorded.
       expect(detail.restoreFallback).toMatchObject({ candidate: "golden" });
       expect(detail.restoreFallback!.reason).toMatch(/restore failed: .*not a testAdapter snapshot/);
-      expect(seen.filter((p) => p.detail?.includes("snapshot restore failed")).map((p) => p.detail!.split(" ")[0])).toEqual(["session", "golden"]);
+      expect(seen.filter((p) => p.detail?.includes("snapshot restore failed") && p.detail.includes("trying the next")).map((p) => p.detail!.split(" ")[0])).toEqual(["session", "golden"]);
       expect(errors.length).toBeGreaterThanOrEqual(2);
+      await machine.cancel("test");
+    });
+
+    /** A store serving session then golden, honouring `skip`; records rejections. */
+    const keepingStore = () => {
+      const rejected: string[] = [];
+      const skips: (readonly string[])[] = [];
+      const gone = new Set<string>();
+      const store: SnapshotStore = {
+        key: async () => "k",
+        loadBest: async (_k, _m, skip = []) => {
+          skips.push([...skip]);
+          const kind = (["session", "golden"] as const).find((c) => !gone.has(c) && !skip.includes(`${c}.v86`));
+          return kind === undefined ? null : { info: info(kind), state: new TextEncoder().encode("junk").buffer as ArrayBuffer };
+        },
+        save: async () => {
+          throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+        },
+        reject: async (i) => void (rejected.push(i.kind), gone.add(i.kind)),
+        prune: async () => 0,
+        usage: async () => 0,
+        list: async () => [],
+        clear: async () => {},
+      };
+      return { store, rejected, skips };
+    };
+    const timingOut = (restoreFails: number): (() => TestAdapter) => {
+      let left = restoreFails;
+      return () => {
+        const adapter = testAdapter();
+        const real = adapter.restore.bind(adapter);
+        Object.assign(adapter, {
+          restore: async (...args: Parameters<typeof real>) => {
+            if (left-- > 0) throw new Error("handshake (restored) timed out after 20000 ms");
+            return adapter.boot((({ state: _s, ...o }) => o)(args[0]));
+          },
+        });
+        return adapter;
+      };
+    };
+
+    it("a handshake timeout keeps every blob: the next candidate is tried, then a cold boot", async () => {
+      const { store, rejected, skips } = keepingStore();
+      const { machine } = harness(timingOut(99), { store, mode: "session" });
+      await machine.start();
+      expect(rejected).toEqual([]);
+      expect(skips.at(-1)).toEqual(["session.v86", "golden.v86"]);
+      const detail = machine.inspect().detail;
+      expect(detail.restoreMs).toBeNull();
+      expect(detail.restoreFallback).toMatchObject({ candidate: "golden" });
+      expect(detail.restoreRetried).toBeUndefined();
+      await machine.cancel("test");
+    });
+
+    it("a corrupt blob (restore throws) is rejected alone; the next candidate survives", async () => {
+      const { store, rejected } = keepingStore();
+      const { machine } = harness(() => testAdapter(), { store, mode: "session" });
+      await machine.start();
+      expect(rejected).toEqual(["session", "golden"]);
+      await machine.cancel("test");
+      const second = keepingStore();
+      let n = 0;
+      const { machine: m2 } = harness(() => {
+        const adapter = testAdapter();
+        const real = adapter.restore.bind(adapter);
+        Object.assign(adapter, { restore: async (...a: Parameters<typeof real>) => (n++ < 2 ? Promise.reject(new Error("bad state")) : adapter.boot((({ state: _s, ...o }) => o)(a[0]))) });
+        return adapter;
+      }, { store: second.store, mode: "session" });
+      await m2.start();
+      expect(second.rejected).toEqual(["session"]);
+      expect(m2.inspect().detail.restoreFallback).toMatchObject({ candidate: "session" });
+      await m2.cancel("test");
+    });
+
+    it("a retry that succeeds leaves no restoreFallback and records restoreRetried", async () => {
+      const { store, rejected } = keepingStore();
+      let n = 0;
+      const { machine } = harness(() => {
+        const adapter = testAdapter();
+        const real = adapter.restore.bind(adapter);
+        Object.assign(adapter, { restore: async (...a: Parameters<typeof real>) => (n++ < 1 ? Promise.reject(new Error("transient")) : adapter.boot((({ state: _s, ...o }) => o)(a[0]))) });
+        return adapter;
+      }, { store, mode: "session" });
+      await machine.start();
+      expect(rejected).toEqual([]);
+      const detail = machine.inspect().detail;
+      expect(detail.restoreFallback ?? null).toBeNull();
+      expect(detail.restoreRetried).toBe(true);
       await machine.cancel("test");
     });
 
