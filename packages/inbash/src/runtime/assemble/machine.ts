@@ -73,7 +73,7 @@ export interface MachineAssembly extends Omit<MachineDeps, "kernel" | "image"> {
 }
 
 export function createMachine({ kernel, image, onCrash, ...deps }: MachineAssembly): Machine {
-  const plan = resolveKernel(kernel, deps.handshakeMs);
+  const plan = resolveKernel(kernel, deps.handshakeMs, deps.restoreHandshakeMs);
   const watch = (adapter: KernelAdapter): void => {
     adapter.onDown((error) => {
       if (isTerminal(machine.inspect().status) || machine.inspect().detail.phase === "restoring") return;

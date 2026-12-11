@@ -29,12 +29,12 @@ export type KernelPlan =
     };
 
 const COLD_HANDSHAKE_MS = 120_000;
-const RESTORE_HANDSHAKE_MS = 5_000;
+const RESTORE_HANDSHAKE_MS = 20_000;
 
 const isAdapter = (value: unknown): value is KernelAdapter =>
   typeof value === "object" && value !== null && "caps" in value && "restore" in value && "boot" in value;
 
-export function resolveKernel(source: KernelSource | undefined, handshakeMs?: number): KernelPlan {
+export function resolveKernel(source: KernelSource | undefined, handshakeMs?: number, restoreHandshakeMs?: number): KernelPlan {
   if (source !== undefined && typeof source === "object" && "guest" in source) return source;
   let current: Capabilities | null = null;
   if (isAdapter(source)) {
@@ -49,12 +49,12 @@ export function resolveKernel(source: KernelSource | undefined, handshakeMs?: nu
       },
     };
   }
-  const factory = source ?? ((): KernelAdapter => v86Adapter(handshakeMs === undefined ? {} : { handshakeMs }));
+  const factory = source ?? ((): KernelAdapter => v86Adapter({ ...(handshakeMs === undefined ? {} : { handshakeMs }), ...(restoreHandshakeMs === undefined ? {} : { restoreHandshakeMs }) }));
   return {
     caps: () => current,
     adapter: async () => {
       const made: unknown = await (factory as () => unknown)();
-      const adapter = isAdapter(made) ? made : driverAdapter(made as KernelDriver, handshakeMs);
+      const adapter = isAdapter(made) ? made : driverAdapter(made as KernelDriver, handshakeMs, restoreHandshakeMs);
       current = adapter.caps;
       return adapter;
     },
@@ -62,7 +62,7 @@ export function resolveKernel(source: KernelSource | undefined, handshakeMs?: nu
 }
 
 /** Compatibility: a KernelDriver (+ inbashd via agentGuest) as a KernelAdapter with V86_CAPS. */
-export function driverAdapter(driver: KernelDriver, handshakeMs: number = COLD_HANDSHAKE_MS): KernelAdapter {
+export function driverAdapter(driver: KernelDriver, handshakeMs: number = COLD_HANDSHAKE_MS, restoreHandshakeMs: number = RESTORE_HANDSHAKE_MS): KernelAdapter {
   const caps = V86_CAPS;
   let destroying: Promise<void> | null = null;
   const start = async (boot: AdapterBootOptions, state?: ArrayBuffer): Promise<GuestSession> => {
@@ -75,7 +75,7 @@ export function driverAdapter(driver: KernelDriver, handshakeMs: number = COLD_H
       ...(state === undefined ? {} : { state }),
       ...(boot.signal === undefined ? {} : { signal: boot.signal }),
     });
-    const handshake = state === undefined ? await guest.handshake("cold", handshakeMs) : await guest.handshake("restored", RESTORE_HANDSHAKE_MS);
+    const handshake = state === undefined ? await guest.handshake("cold", handshakeMs) : await guest.handshake("restored", restoreHandshakeMs);
     return { guest: gateGuest(guest, caps), handshake };
   };
   return {

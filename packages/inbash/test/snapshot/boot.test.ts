@@ -2,7 +2,7 @@
 // a visibility save with a live process -> restore with REAP; a key change -> cold.
 // Every test seeds its own scope (snapshot dir) and Db, so any one runs alone (`-t`). Two "tabs" share one Db (BootOptions.db); the first one's Db dies before its shutdown, like a tab
 // that closes mid-run, so its live cron run is still `running` when the second one restores.
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,14 @@ function freshScope(): Scoped {
   const dir = join(homedir(), ".cache", "inbash", "snapshots", scope);
   dirs.push(dir);
   return { scope, dir, store: snapshotStore({ scope, backend: "fs" }) };
+}
+
+/** Why a restore did not happen: the machine's fallback + save error and what the snapshot dir holds. Appended to assertion messages so a CI flake explains itself. */
+async function why(r: Runtime, sd: Scoped): Promise<string> {
+  const d = r.machine.inspect().detail;
+  const index = await readFile(join(sd.dir, "index.json"), "utf8").catch((e: unknown) => `<no index: ${String(e)}>`);
+  const files = await readdir(sd.dir).catch(() => [] as string[]);
+  return `restoreFallback=${JSON.stringify(d.restoreFallback ?? null)} saveError=${JSON.stringify(d.saveError ?? null)} index=${index} files=${files.join(",")}`;
 }
 
 /** `sleep 100` processes in the guest as [pid, ppid]. Harness execs (ps across uids, /root writes)
@@ -148,7 +156,7 @@ describe("snapshot boot path (real v86)", () => {
     const second = await start(sd, 128 * MB, sd.db);
     const detail = second.machine.inspect().detail;
     expect(detail.phase).toBe("ready");
-    expect(detail.restoreMs).not.toBeNull();
+    expect.soft(detail.restoreMs, `second boot cold-booted: ${await why(second, sd)}`).not.toBeNull();
     expect(detail.restoreFallback ?? null).toBeNull();
     expectFastRestore("node", detail.restoreMs!, sd.coldMs);
     const phases = (await second.events.history({ after: 0, limit: 10_000, filter: { types: ["machine.phase"] } })).map((e) => (e.data as { phase: string }).phase);
@@ -176,7 +184,7 @@ describe("snapshot boot path (real v86)", () => {
     }
     const aside = await mkdtemp(join(tmpdir(), "inbash-snap-"));
     try {
-      expect(third.machine.inspect().detail.restoreMs).not.toBeNull();
+      expect.soft(third.machine.inspect().detail.restoreMs, `third boot cold-booted: ${await why(third, sd)}`).not.toBeNull();
       const sleep = third.exec("sleep 100", { reject: false });
       await until(() => sleep.inspect().detail.pid ?? undefined, 20_000, "sleep to spawn");
       expect((await sleeps(third)).length).toBeGreaterThan(0);
@@ -197,7 +205,7 @@ describe("snapshot boot path (real v86)", () => {
     const fourth = await start(sd, 128 * MB, sd.db);
     const detail = fourth.machine.inspect().detail;
     // A cold boot here would be a silent fallback: say why.
-    expect(detail.restoreMs, `restoreFallback=${JSON.stringify(detail.restoreFallback)}`).not.toBeNull();
+    expect.soft(detail.restoreMs, `fourth boot cold-booted: ${await why(fourth, sd)}`).not.toBeNull();
     expect(await sleeps(fourth)).toEqual([]);
     expectFastRestore("node live", detail.restoreMs!, sd.coldMs);
   });

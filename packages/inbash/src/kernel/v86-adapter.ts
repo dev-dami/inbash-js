@@ -24,14 +24,14 @@ export interface V86AdapterOptions {
   readonly render?: (command: Command) => string;
   /** Cold-boot handshake timeout. Default 120 s. */
   readonly handshakeMs?: number;
-  /** Restore handshake timeout. Default 5 s (a restore that takes longer is treated as bad). */
+  /** Restore handshake timeout. Default 20 s: a loaded box restores slowly, and a timeout only skips the blob, it never deletes it. */
   readonly restoreHandshakeMs?: number;
 }
 
 /** virtio-console port of the raw bulk channel (guest /dev/vport0p2). */
 const BULK_PORT = 2;
 const COLD_HANDSHAKE_MS = 120_000;
-const RESTORE_HANDSHAKE_MS = 5_000;
+const RESTORE_HANDSHAKE_MS = 20_000;
 
 export function v86Adapter(options: V86AdapterOptions = {}): KernelAdapter {
   const caps = V86_CAPS;

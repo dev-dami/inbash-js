@@ -86,6 +86,7 @@ function createLeader(options: BootOptions): Runtime {
     },
     cron: { open: (o) => cron.open(o), wake: () => cron.wake(), close: () => cron.close() },
     ...(snapshots === undefined ? {} : { snapshots }),
+    ...(options.restoreTimeoutMs === undefined ? {} : { restoreHandshakeMs: options.restoreTimeoutMs }),
     onError,
     onCrash: (error) => lifecycle.crashed(error),
   });

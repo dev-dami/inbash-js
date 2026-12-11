@@ -132,6 +132,8 @@ export interface MachineDetail {
    * candidate or the cold boot took over; null/absent: none was.
    */
   readonly restoreFallback?: { readonly candidate: "session" | "golden"; readonly reason: string } | null;
+  /** A snapshot restore failed once and the retry on the same blob succeeded. */
+  readonly restoreRetried?: boolean;
   /** The last snapshot save that failed (e.g. ENOSPC); the snapshot of that kind is stale. null/absent: none. */
   readonly saveError?: { readonly kind: "session" | "golden"; readonly reason: string } | null;
   readonly role: "leader" | "follower";
