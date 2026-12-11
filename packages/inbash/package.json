@@ -106,7 +106,7 @@
   },
   "dependencies": {
     "@sqlite.org/sqlite-wasm": "3.54.1-build1",
-    "croner": "11.0.1",
+    "croner": "11.1.0",
     "v86": "0.5.494"
   },
   "devDependencies": {
