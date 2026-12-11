@@ -17,6 +17,7 @@ ARG PIN_CURL=8.14.1-r3
 ARG PIN_JQ=1.8.2-r0
 ARG PIN_SQLITE=3.48.0-r4
 ARG PIN_CPIO=2.15-r0
+ARG PIN_IPTABLES=1.8.11-r1
 
 # Stage 1: take the kernel out of linux-virt, plus only the virtio-net
 # and virtio-console modules (8250 serial and gzip initramfs support are built in).
@@ -26,7 +27,7 @@ RUN apk add --no-cache linux-virt=$PIN_LINUX_VIRT kmod=$PIN_KMOD && cp /boot/vml
     rel=$(cat /usr/share/kernel/virt/kernel.release) && echo $rel > /kernel.release && \
     grep -E 'CONFIG_(VIRTIO_PCI|VIRTIO_NET|SERIAL_8250|NET_9P|9P_FS)=' /boot/config-virt; \
     mkdir -p /mods && \
-    for m in virtio_net virtio_pci virtio_console; do modprobe -S $rel --show-depends $m; done | \
+    for m in virtio_net virtio_pci virtio_console xt_owner iptable_filter ipt_REJECT ip6table_filter ip6t_REJECT; do modprobe -S $rel --show-depends $m; done | \
       awk '/^insmod/{print $2}' | sort -u | while read f; do \
         mkdir -p /mods$(dirname $f) && cp $f /mods$f; done && \
     cp /lib/modules/$rel/modules.order /lib/modules/$rel/modules.builtin* /mods/lib/modules/$rel/ && \
@@ -34,8 +35,8 @@ RUN apk add --no-cache linux-virt=$PIN_LINUX_VIRT kmod=$PIN_KMOD && cp /boot/vml
 
 # Stage 2: the guest rootfs. Base alpine = busybox + apk-tools + musl.
 FROM --platform=linux/386 ${I386_ALPINE} AS rootfs
-ARG PIN_CURL PIN_JQ PIN_SQLITE
-RUN apk add curl=$PIN_CURL jq=$PIN_JQ sqlite=$PIN_SQLITE && apk info -v | sort > /etc/inbash-packages
+ARG PIN_CURL PIN_JQ PIN_SQLITE PIN_IPTABLES
+RUN apk add curl=$PIN_CURL jq=$PIN_JQ sqlite=$PIN_SQLITE iptables=$PIN_IPTABLES iptables-legacy=$PIN_IPTABLES && apk info -v | sort > /etc/inbash-packages
 COPY inittab /etc/inittab
 COPY inbashd /usr/sbin/inbashd
 COPY inbash /usr/bin/inbash

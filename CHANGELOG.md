@@ -13,6 +13,7 @@ First release of `@dev-dami/inbash` and `@dev-dami/inbash-react`.
 - Kernel adapters behind a capabilities-as-data interface, a v86 adapter, and a conformance kit (`@dev-dami/inbash/testing`) for new adapters.
 - Trust levels and grants: agent runs are unprivileged and reach the store and network only through per-run grants; `trust: "app"` for setup that needs root.
 - Bridge v2: the host-guest RPC channel, with per-run rate limits.
+- Guest NIC modes (`fetch`/`wisp`) no longer bypass grants for agent runs: the guest kernel rejects non-loopback egress of every pool uid (netfilter owner match); agent runs fail with "network isolation unavailable" if the rules cannot be installed.
 - Snapshots: save and restore of the machine to skip cold boot.
 - Durable cron with catch-up, a report outbox for runs, and `@dev-dami/inbash/server`, a reference receiver for reported runs.
 - `@dev-dami/inbash-react`: `InbashProvider`, `useBoot`, `useRuntime`, `useController`, `useVerbs`, `useEvents`, `useStoreKey`, `ControllerVerbs`, `EventLog`, `ProcessOutput`.

@@ -136,6 +136,8 @@ Progress arrives as events. `request.progress` carries `bytes` with `phase: "bod
 
 ## From the guest
 
+With a guest NIC (`guestNetwork` `fetch` or `wisp`), agent-trust runs still cannot open sockets directly: the guest kernel rejects every pool uid's non-loopback egress, so agents keep using `inbash fetch` and its grants. App-trust runs (root) can use the NIC.
+
 ```sh
 inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
 ```
