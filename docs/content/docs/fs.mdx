@@ -141,4 +141,4 @@ The agent run reads `/data/in.json` through its own uid. `/data` was created by 
 
 ## How fast
 
-On the dev host a 1 MiB `writeFile` takes 229 ms, a 1 MiB `readFile` 184 ms, and a 5 MiB streamed write 2.1 s [observed, dev host]. The first cold run was slower: 419 ms and 310 ms. The bytes travel as raw frames on the guest port, not as JSON, so there is no base64 overhead. See [browser limits](/docs/browser-limits).
+On the dev host a 1 MiB `writeFile` takes 229 ms, a 1 MiB `readFile` 184 ms, and a 5 MiB streamed write 2.1 s [observed, dev host]. The first cold run was slower: 419 ms and 310 ms. The bytes travel as raw frames on the guest port, not as JSON, so there is no base64 overhead. These are dev-host numbers; reference numbers come from the bench workflow on `ubuntu-24.04` (`scripts/bench.mjs`) and replace them after its first run. See [browser limits](/docs/browser-limits).

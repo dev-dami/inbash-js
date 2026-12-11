@@ -204,7 +204,7 @@ Wire: host-initiated frames on port 1 (protocol in `kernel/guest.ts`, `GuestFs`)
 
 `watch` is NOT recursive: it reports entries directly inside the watched directory (inotifyd). The guest's temp file is hidden; a rename of it onto a new name is reported as `create`, onto a known name as `modify` (the watch seeds its known names from a listing). Follower tabs get no `fs` (it needs the guest on port 1).
 
-Measured on real v86 (128 MiB guest, Node) [observed]: 1 MiB `writeFile` 229 ms and `readFile` 184 ms, against 635 ms for one raw 1 MiB guest-to-host port-1 frame measured in the same run (the raw figure includes the guest writing the frame); 5 MiB ReadableStream write 2.1 s. First cold run: 419 ms and 310 ms.
+Measured on real v86 (128 MiB guest, Node) [observed]: 1 MiB `writeFile` 229 ms and `readFile` 184 ms, against 635 ms for one raw 1 MiB guest-to-host port-1 frame measured in the same run (the raw figure includes the guest writing the frame); 5 MiB ReadableStream write 2.1 s. First cold run: 419 ms and 310 ms. These are dev-host numbers; reference numbers come from the bench workflow on `ubuntu-24.04` (`scripts/bench.mjs`) and replace them after its first run.
 
 ## 13. Runtime composition (DESIGNED; card RD)
 

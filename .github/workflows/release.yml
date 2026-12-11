@@ -41,8 +41,14 @@ jobs:
     needs: preflight
     uses: ./.github/workflows/ci.yml
 
-  release:
+  # Benchmarks on ubuntu-24.04 (bench.yml). A bench failure never blocks the release; bench.md is attached when it succeeded.
+  bench:
     needs: ci
+    uses: ./.github/workflows/bench.yml
+
+  release:
+    needs: [ci, bench]
+    if: ${{ !cancelled() && needs.ci.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -95,3 +101,11 @@ jobs:
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" "${flags[@]}"
           gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.bench.result == 'success' }}
+        with:
+          name: bench
+          path: bench-out
+      - name: Attach bench.md to the GitHub release
+        if: ${{ needs.bench.result == 'success' }}
+        run: gh release upload "$GITHUB_REF_NAME" bench-out/bench.md --repo "$GITHUB_REPOSITORY" --clobber

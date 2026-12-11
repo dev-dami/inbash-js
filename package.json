@@ -15,7 +15,8 @@
     "smoke:consumer": "node scripts/consumer-smoke.mjs",
     "check:graph": "node scripts/check-graph.mjs",
     "smoke:next": "node scripts/next-smoke.mjs",
-    "perf:bridge": "pnpm --filter inbash run perf:bridge"
+    "perf:bridge": "pnpm --filter inbash run perf:bridge",
+    "bench": "node scripts/bench.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
