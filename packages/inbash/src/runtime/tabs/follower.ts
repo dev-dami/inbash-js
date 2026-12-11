@@ -533,6 +533,20 @@ export function createFollower(options: FollowerOptions): Follower {
         return slot().caps as never;
       },
       start: async () => (await connected, slot().snapshot as Snapshot<"machine">),
+      // The facade re-attaches observers on a switch, before the leader's welcome has arrived.
+      observe: (fn: Listener<Snapshot<"machine">>): Unsubscribe => {
+        let off: Unsubscribe | null = null;
+        let gone = false;
+        const attach = (): void => {
+          if (!gone) off = base("machine:main", "machine", slot().caps).observe(fn as never);
+        };
+        if (slots.has("machine:main")) attach();
+        else void connected.then(attach);
+        return () => {
+          gone = true;
+          off?.();
+        };
+      },
       cancel: async () => {
         close("left the scope");
         return slot().snapshot as Snapshot<"machine">;

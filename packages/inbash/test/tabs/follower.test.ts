@@ -140,4 +140,17 @@ describe("follower relay", () => {
     h.welcome("L1", 1);
     expect(seen).toHaveLength(0);
   });
+
+  it("lets the machine be observed before the first welcome", async () => {
+    const h = harness();
+    open.push(h.follower);
+    const seen: string[] = [];
+    const off = h.follower.runtime.machine.observe((snap) => seen.push(snap.status));
+    const c = h.follower.connect();
+    h.send({ t: "welcome", to: TAB, leader: "L1", seq: 0, policy: { allow: [] }, controllers: [{ snapshot: { id: "machine:main", kind: "machine", status: "running", rev: 1 } as never, caps: {} }] });
+    await c;
+    await tick();
+    expect(h.follower.runtime.machine.inspect().status).toBe("running");
+    off();
+  });
 });
