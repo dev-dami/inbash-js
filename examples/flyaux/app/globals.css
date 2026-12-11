@@ -662,12 +662,11 @@ legend {
   cursor: not-allowed;
 }
 .ledger-box {
-  /* 5 rows of 24px (14 once the panel is static, below 1280px). Every row is 24px or 48px
-     and snaps to its top, so the scroll edge always falls on a row boundary, never
-     mid-glyph. +1px: the top rule. 5 keeps three Store rows above the fold at 1440x900. */
+  /* 5 rows of 24px (14 once the panel is static, below 1280px); rows are 24px or 48px.
+     Newest first, so scrollTop 0 shows the latest rows. No scroll snap: it pinned stale
+     rows. +1px: the top rule. 5 keeps three Store rows above the fold at 1440x900. */
   max-height: calc(120px + 1px);
   overflow-y: auto;
-  scroll-snap-type: y mandatory;
   scrollbar-width: thin;
   scrollbar-gutter: stable;
   border-top: 1px solid var(--ib-rule);
@@ -688,7 +687,6 @@ legend {
   font-size: 11px;
   line-height: 17px;
   white-space: nowrap;
-  scroll-snap-align: start;
 }
 .lrow.two {
   height: 48px;
