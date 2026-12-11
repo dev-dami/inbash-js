@@ -38,13 +38,20 @@ const now = await runtime.store.estimate();
 
 `runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. In Node there is no browser quota: `estimate()` sums open store handle bytes, reports `quota` as `Number.MAX_SAFE_INTEGER` and `persisted` as `false`, and `persist()` returns zeros. Anything you cannot afford to lose should also live on a server.
 
-## One tab per scope
+## Tabs per scope
 
-Today a storage scope is open in one tab at a time. A second tab that opens the same scope fails with:
+By default a storage scope is open in one tab at a time (`tabs: "exclusive"`). A second tab that opens the same scope fails with:
 
 ```
 scope <name> is open in another tab
 ```
+
+Pass `tabs: "leader"` to share a scope between tabs. A Web Lock `inbash:<scope>` elects one leader, which owns the machine, SQLite and cron. Every other tab is a follower: its `exec`, `store`, `net` and `cron` calls relay to the leader over a BroadcastChannel, and it mirrors the leader's event stream under the leader's own seqs. Followers have no `fs`, no `fs.watch`, no `exec(..., { start: false })` and no `cron.report`.
+
+- **Trust does not change in transit.** Every tab is the same origin and the same app, so a relayed call keeps the `trust` and `grants` the caller set; an agent-trust run stays an agent. The leader only rewrites `origin` to the sending tab. A same-origin sender can still disrupt followers (flood the channel, announce itself as leader), but it cannot raise its own trust.
+- **Handover.** When the leader's tab closes, the lock frees and one follower wins it, restores the snapshot and recovers cron. Seqs continue above the highest one any tab saw. Controller handles taken from a follower end `failed` with `leader-lost`.
+- **In-flight calls survive a handover.** A relayed dispatch (and a relayed store write) that has not been answered is sent again to the new leader with the same envelope id, which the leader dedupes, so it runs once.
+- **Relay timeout.** A relayed call with no answer for 30 s rejects with `leader-lost`.
 
 ## The guest machine
 

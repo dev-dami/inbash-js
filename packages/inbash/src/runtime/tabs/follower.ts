@@ -32,6 +32,8 @@ export interface FollowerOptions {
   readonly onError: (error: unknown) => void;
   /** Resend `hello` this often until a leader answers. */
   readonly helloMs?: number;
+  /** Reject a relayed call with `leader-lost` after this long without a reply (default 30000). */
+  readonly relayTimeoutMs?: number;
 }
 
 export interface Follower {
@@ -51,9 +53,14 @@ interface Slot {
 }
 
 interface Waiter {
+  readonly call: Extract<Message, { t: "call" }>["call"];
+  readonly timer: ReturnType<typeof setTimeout>;
   readonly resolve: (reply: Extract<Message, { t: "reply" }>) => void;
   readonly reject: (error: unknown) => void;
 }
+
+/** Safe to post again to a new leader: the leader dedupes by envelope id. */
+const resendable = (c: Waiter["call"]): boolean => c.k === "dispatch" || (c.k === "rpc" && c.name === "store.write");
 
 const lost = (target: ControllerId, message = "the leader tab went away"): ControllerError => new ControllerError("leader-lost", target, message);
 
@@ -115,11 +122,24 @@ export function createFollower(options: FollowerOptions): Follower {
     dirty = true;
   };
 
+  const post = (m: Message, cid: string): void => {
+    try {
+      channel.postMessage(m);
+    } catch (error) {
+      const w = waiters.get(cid);
+      waiters.delete(cid);
+      if (w !== undefined) {
+        clearTimeout(w.timer);
+        w.reject(error);
+      }
+    }
+  };
+
   const resync = (): void => {
     if (!closed) channel.postMessage({ t: "hello", from: tabId } satisfies Message);
   };
 
-  const failLive = (message: string): void => {
+  const failLive = (message: string, all = false): void => {
     for (const [id, slot] of slots) {
       if (isTerminal(slot.snapshot.status)) continue;
       const error = serializeLost(id, message);
@@ -128,7 +148,9 @@ export function createFollower(options: FollowerOptions): Follower {
       dirty = true;
     }
     for (const [cid, w] of [...waiters]) {
+      if (!all && resendable(w.call)) continue;
       waiters.delete(cid);
+      clearTimeout(w.timer);
       w.reject(lost("machine:main", message));
     }
     notify();
@@ -136,15 +158,17 @@ export function createFollower(options: FollowerOptions): Follower {
 
   const onMessage = (m: Message): void => {
     if (m.t === "welcome" && m.to === tabId) {
-      if (leader !== null && leader !== m.leader) failLive("the leader tab went away");
+      const changed = leader !== m.leader;
+      if (leader !== null && changed) failLive("the leader tab went away");
       leader = m.leader;
       policy = m.policy;
       for (const e of m.controllers) apply(e);
-      if (m.seq > seq) {
+      if (m.seq > seq || (changed && m.seq < seq)) {
         seq = m.seq;
         log.rebase(m.seq);
       }
       notify();
+      for (const [cid, w] of [...waiters]) if (resendable(w.call)) post({ t: "call", from: tabId, cid, call: w.call } satisfies Message, cid);
       if (hello !== undefined) clearInterval(hello);
       hello = undefined;
       settle?.();
@@ -172,11 +196,13 @@ export function createFollower(options: FollowerOptions): Follower {
         failLive("the leader tab closed");
         leader = null;
         connected = new Promise<void>((resolve) => (settle = resolve));
+        hello ??= setInterval(resync, options.helloMs ?? 500);
       }
     } else if (m.t === "reply" && m.to === tabId) {
       const w = waiters.get(m.cid);
       if (w === undefined) return;
       waiters.delete(m.cid);
+      clearTimeout(w.timer);
       if (m.ok) for (const e of m.entries) apply(e);
       notify();
       w.resolve(m);
@@ -197,8 +223,12 @@ export function createFollower(options: FollowerOptions): Follower {
     const cid = crypto.randomUUID();
     const reply = await new Promise<Extract<Message, { t: "reply" }>>((resolve, reject) => {
       if (closed) return reject(lost("machine:main", "this tab left the scope"));
-      waiters.set(cid, { resolve, reject });
-      channel.postMessage({ t: "call", from: tabId, cid, call } satisfies Message);
+      const timer = setTimeout(() => {
+        waiters.delete(cid);
+        reject(lost("machine:main", "the leader did not answer in time"));
+      }, options.relayTimeoutMs ?? 30_000);
+      waiters.set(cid, { call, timer, resolve, reject });
+      post({ t: "call", from: tabId, cid, call } satisfies Message, cid);
     });
     if (!reply.ok) throw revive(reply.error, reply.result);
     return { value: reply.value };
@@ -326,6 +356,7 @@ export function createFollower(options: FollowerOptions): Follower {
     }) as unknown as Job;
   };
 
+  const storeOffs = new Set<Unsubscribe>();
   const storeCache = new Map<string, Map<string, StoreEntry>>();
   const storeProxy = (ns: string): Store => {
     const id = `store:${ns}` as ControllerId<"store">;
@@ -340,11 +371,11 @@ export function createFollower(options: FollowerOptions): Follower {
       return (await call({ k: "rpc", name: "store.write", args: [env] })).value;
     };
     const watchers = new Set<{ key: string; fn: Listener<StoreEntry | undefined> }>();
-    log.stream.subscribe((e) => {
+    storeOffs.add(log.stream.subscribe((e) => {
       if (e.type !== "store.written" || e.data.ns !== ns) return;
       cache.delete(e.data.key);
       for (const w of watchers) if (w.key === e.data.key) void rpc<StoreEntry | undefined>("store.entry", ns, e.data.key).then((entry) => safely(w.fn, remember(e.data.key, entry)), onError);
-    });
+    }));
     const store: Store = {
       ...(base(id, "store", {} as Entry["caps"]) as unknown as Omit<Store, "caps">),
       get caps() {
@@ -502,6 +533,20 @@ export function createFollower(options: FollowerOptions): Follower {
         return slot().caps as never;
       },
       start: async () => (await connected, slot().snapshot as Snapshot<"machine">),
+      // The facade re-attaches observers on a switch, before the leader's welcome has arrived.
+      observe: (fn: Listener<Snapshot<"machine">>): Unsubscribe => {
+        let off: Unsubscribe | null = null;
+        let gone = false;
+        const attach = (): void => {
+          if (!gone) off = base("machine:main", "machine", slot().caps).observe(fn as never);
+        };
+        if (slots.has("machine:main")) attach();
+        else void connected.then(attach);
+        return () => {
+          gone = true;
+          off?.();
+        };
+      },
       cancel: async () => {
         close("left the scope");
         return slot().snapshot as Snapshot<"machine">;
@@ -512,8 +557,10 @@ export function createFollower(options: FollowerOptions): Follower {
 
   const close = (reason = "this tab left the scope"): void => {
     if (closed) return;
-    failLive(reason);
+    failLive(reason, true);
     closed = true;
+    for (const off of storeOffs) off();
+    storeOffs.clear();
     if (hello !== undefined) clearInterval(hello);
     channel.onmessage = null;
     channel.close();

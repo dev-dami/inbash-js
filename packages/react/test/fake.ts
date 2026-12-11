@@ -254,6 +254,7 @@ export class FakeRuntime implements InbashRuntime {
   readonly cron: InbashRuntime["cron"] = { register: notUsed, get: notUsed, list: notUsed, remove: notUsed, export: notUsed, observe: notUsed, report: notUsed };
   readonly net: InbashRuntime["net"] = { fetch: notUsed, policy: notUsed, setPolicy: notUsed, list: notUsed, observe: notUsed };
   readonly dispatch: InbashRuntime["dispatch"] = notUsed;
+  readonly dispatchEnvelope: InbashRuntime["dispatchEnvelope"] = notUsed;
   readonly persist: InbashRuntime["persist"] = notUsed;
   readonly fs: InbashRuntime["fs"] = { readFile: notUsed as InbashRuntime["fs"]["readFile"], writeFile: notUsed, list: notUsed, stat: notUsed, mkdir: notUsed, rm: notUsed, rename: notUsed, watch: notUsed };
   shutdowns: number = 0;

@@ -1,7 +1,7 @@
 /** In-memory Web Locks and BroadcastChannel: two runtimes in one process stand in for two tabs. */
 import type { ChannelApi, LockApi, TabsEnv } from "../../src/runtime/tabs/env.ts";
 
-export function fakeTabsEnv(): TabsEnv & { readonly touched: () => boolean } {
+export function fakeTabsEnv(): TabsEnv & { readonly touched: () => boolean; readonly openChannels: () => number } {
   let used = false;
   const held = new Set<string>();
   const waiting = new Map<string, { run: () => void }[]>();
@@ -62,5 +62,5 @@ export function fakeTabsEnv(): TabsEnv & { readonly touched: () => boolean } {
     bus.add(ch);
     return ch;
   };
-  return { locks, channel, touched: () => used };
+  return { locks, channel, touched: () => used, openChannels: () => [...buses.values()].reduce((n, b) => n + b.size, 0) };
 }

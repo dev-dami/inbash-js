@@ -42,7 +42,10 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
   let serving: Serving | null = null;
   let follower: Follower | null = null;
   let release: (() => void) | null = null;
-  const released = new Promise<void>((resolve) => (release = resolve));
+  /** One promise per lock hold: `release` frees the hold made last. */
+  const hold = (): Promise<void> => new Promise<void>((resolve) => (release = resolve));
+  const released = hold();
+  let promoting: Promise<boolean> | null = null;
   const waitLock = new AbortController();
   const tracked = new Set<Tracked>();
   let started: Promise<Snapshot<"machine">> | null = null;
@@ -90,7 +93,8 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
     serving.announce();
   };
 
-  const promote = async (): Promise<void> => {
+  /** True when this tab now leads (a shutdown that raced it still gets the new leader to stop). */
+  const promote = async (): Promise<boolean> => {
     const floor = follower?.seq() ?? 0;
     follower?.close("this tab became the leader");
     follower = null;
@@ -99,11 +103,32 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
       await lead(next);
     } catch (error) {
       onError(error);
+      serving?.close();
+      serving = null;
       await next.shutdown().catch(onError);
-      release?.();
-      return;
+      return false;
     }
+    // Even when a shutdown is waiting on this promotion, `current` must be the new leader so it stops it.
     switchTo(next);
+    return true;
+  };
+
+  /** Become a follower and wait on the lock: when it comes, this tab leads. */
+  const follow = (): void => {
+    follower = createFollower({ tabId, channel: env.channel(name), retain: options.events?.retain, onError });
+    switchTo(follower.runtime);
+    void env.locks
+      .request(name, { mode: "exclusive", signal: waitLock.signal }, async () => {
+        if (closing !== null) return;
+        const mine = hold();
+        const run = (promoting = promote());
+        if (await run) return void (await mine);
+        // A failed boot: give the lock back, rejoin as a follower and try again later.
+        if (closing === null) setTimeout(() => closing === null && follow(), 1_000);
+      })
+      .catch((error: unknown) => {
+        if ((error as { name?: string } | null)?.name !== "AbortError") onError(error);
+      });
   };
 
   const start = async (): Promise<Snapshot<"machine">> => {
@@ -129,20 +154,9 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
     }
     // Follower: the idle candidate never opened anything.
     const candidate = current;
-    follower = createFollower({ tabId, channel: env.channel(name), retain: options.events?.retain, onError });
-    switchTo(follower.runtime);
+    follow();
     await candidate.shutdown().catch(onError);
-    // Wait for the lock too: when it comes, this tab leads.
-    void env.locks
-      .request(name, { mode: "exclusive", signal: waitLock.signal }, async () => {
-        if (closing !== null) return;
-        await promote();
-        await released;
-      })
-      .catch((error: unknown) => {
-        if ((error as { name?: string } | null)?.name !== "AbortError") onError(error);
-      });
-    await follower.connect();
+    await follower!.connect();
     return current.machine.inspect();
   };
 
@@ -171,6 +185,7 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
       const running = started;
       if (running !== null) await running.catch(() => undefined);
       // Flush first (the runtime's own shutdown drains the persist chain), then release the lock.
+      if (promoting !== null) await promoting.catch(() => undefined);
       await current.shutdown().catch(onError);
       serving?.close();
       follower?.close();
