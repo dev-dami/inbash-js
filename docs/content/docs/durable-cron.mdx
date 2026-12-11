@@ -1,0 +1,185 @@
+---
+title: Durable cron
+description: What happens to fires that came due while the tab was closed, paused or crashed.
+---
+
+[cron](/docs/cron) keeps its state in SQLite, not in memory. In the browser that database lives in OPFS (`opfs-sahpool`); in Node it is in-memory and lasts as long as the process. This page covers the browser case: what is on disk, what a reopened tab does with it, and what no tab can do.
+
+## The jobs table
+
+The spec's tables, as shipped in schema version 1 (versions 1-3 in all; v3 adds the outbox table):
+
+```sql
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY,
+  schedule TEXT NOT NULL,
+  command TEXT NOT NULL,              -- canonical(Command) JSON
+  next_run INTEGER,
+  last_run INTEGER,
+  status TEXT NOT NULL,               -- idle | active | paused | cancelled
+  retries INTEGER DEFAULT 0,
+  tz TEXT,
+  catch_up TEXT NOT NULL DEFAULT 'false',          -- JSON: false | true | {"max":n}
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  backoff_ms INTEGER NOT NULL DEFAULT 30000,
+  timeout_ms INTEGER NOT NULL DEFAULT 600000,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE runs (
+  job_id TEXT NOT NULL,
+  scheduled_for INTEGER NOT NULL,
+  attempt INTEGER NOT NULL,
+  -- running | succeeded | failed | interrupted | skipped
+  status TEXT NOT NULL,
+  process_id TEXT,
+  lease_tab TEXT,
+  lease_until INTEGER,
+  started_at INTEGER,
+  ended_at INTEGER,
+  exit_code INTEGER,
+  PRIMARY KEY (job_id, scheduled_for, attempt)
+) WITHOUT ROWID;
+```
+
+Schema version 2 adds three columns (version 3 adds the outbox table). They are bookkeeping, not part of the original spec:
+
+```sql
+-- fires due while closed and not run
+ALTER TABLE jobs ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
+-- fires due while paused or idle
+ALTER TABLE jobs ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+-- when a scheduled retry is due
+ALTER TABLE runs ADD COLUMN retry_at INTEGER;
+```
+
+The rows are typed as `JobRow` and `RunRow`. `job.history()` returns `RunRow`s; the same counters show in the job snapshot's `detail` as `nextRun`, `missed` and `skipped`.
+
+## What survives a reload
+
+**Survives a reload**
+
+- job rows: spec, status, `next_run`, counters
+- run rows: attempts, leases, exit codes, pending `retry_at`
+- [store](/docs/store) namespaces
+
+**Does not survive**
+
+- running guest processes
+- the guest file system (survives a snapshot restore, not a cold boot)
+- timers armed by the old tab
+
+A process does not survive a reload because the VM it ran in is gone. Its run row survives with `status = running` and a lease that is about to expire. That is how the next tab to open the scope knows the run was interrupted.
+
+## Recovery on reopen
+
+When a tab opens the database and takes the scope, the scheduler runs three steps before it arms anything.
+
+1. **Recover interrupted runs.** Every run with `status = running` whose `lease_until` is in the past is marked `interrupted`. If the job has retries left, a new attempt is due now (reason `retry`); otherwise the fire is `failed`. Each emits `job.recovered` with `outcome` `retry` or `failed`. Then failed or interrupted runs whose `retry_at` has come get their next attempt. That check also runs on every tick.
+2. **Count missed fires.** For every `active` job with `next_run <= now`, count the fires in `[next_run, now]` and apply `catchUp`: `false` skips them all, `true` runs one coalesced run, `{ max }` runs the last `max`. Emit `job.missed { count, firstAt, lastAt, ran }`, add `count - ran` to `jobs.missed`, and set `next_run` to the first fire after now. Jobs that are `paused` or `idle` do not catch up: their due fires emit `job.skipped` and add to `jobs.skipped`.
+3. **Arm one timer** for the earliest `next_run`. Re-check on `visibilitychange` to visible and on machine resume, because background timers are throttled. A fire that is late by more than min(60 s, one period), such as one from a hidden tab, counts as missed and follows `catchUp`: with `false`, even the latest slot is skipped.
+
+<div className="ib-inline-only">
+  <PageLedger page="durable-cron" />
+</div>
+
+The tab crashed at 08:57, during the 08:55 run of `flight-search`, and reopened two hours later. The interrupted run gets its second attempt. `flight-search` has `catchUp: true`, so its 24 missed fires become one run. `nightly-export` has the default `catchUp: false`, so its missed fire is counted and dropped. `digest` was paused, so its fire is skipped.
+
+## Leases and heartbeat
+
+A run that starts writes `lease_tab` (this tab) and `lease_until` (now plus `leaseMs`, 30 s). While the process runs, the tab renews the lease every `leaseMs / 3`, 10 s. Neither value is a boot option.
+
+The lease is how a reopened tab tells a dead run from a live one. A run whose lease is still in the future belongs to a tab that is alive, so recovery leaves it alone. Today one tab owns a scope, so this double run needs a second tab and cannot happen yet. It is the limit of the multi-tab design, which is not built (see [browser limits](/docs/browser-limits#one-tab-per-scope)).
+
+The failure case is a tab that is alive but stops renewing: a frozen main thread, or a hidden tab throttled hard enough to miss three heartbeats. Its lease expires while its process is still running. Once multi-tab lands, if another tab takes over in that window, recovery marks the run `interrupted` and starts the next attempt. **For a moment two attempts of the same fire run at once.** The primary key does not prevent this, because the second attempt is a different row.
+
+When the first tab next tries to renew, it finds the row no longer leased to it and emits `job.lease-lost` with the job and its process id. Listen for it if a double run matters:
+
+```ts
+runtime.events.subscribe((e) => console.warn("lease lost", e.data), {
+  filter: { types: ["job.lease-lost"] },
+});
+```
+
+The fix that always works is the one from [cron](/docs/cron#fires-are-idempotent): make the command safe to run twice.
+
+## Reporting runs to a server
+
+A server that wants a log of what ran, and when, can have the tab send it. `runtime.cron.report` is opt-in. It sends only confirmed runs, and it goes through the runtime's [net gateway](/docs/net), so the policy, credentials and redirect rules apply. The url's host must be in `allow`.
+
+```ts
+runtime.cron.report({
+  url: "https://app.example.com/api/runs",
+  headers: { authorization: `Bearer ${sessionToken}` },
+});
+
+runtime.cron.report(null); // off again
+```
+
+Each settle writes a row to an `outbox` table in the same transaction as the run's own row. A run is either settled and queued, or neither. The tab POSTs `{ "runs": [...] }` and the server answers `{ "acked": [key, ...] }`. **A row is deleted only when the server acks its key.** A lost ack resends the same keys. Keys are `job|scheduled_for|attempt`, so the server can drop the duplicates.
+
+The sender is built so that many tabs cannot hurt the server, and a server in trouble does not get more load:
+
+- **One flush in flight** per tab, and only the leader tab flushes.
+- **A token bucket**: at most one send per `minIntervalMs`, 5 s by default.
+- **Jitter on open.** The first send after open or after the browser comes `online` waits a random 0 to `jitterMs`, 30 s by default, so clients that reconnect together spread out.
+- **Full-jitter backoff** per failed send, from 5 s up to 15 min.
+- **Retry-After** on 429 and 503, as a header or `retryAfter` in the body. It is saved on the rows, so a reload cannot skip it.
+- **401 and 403 pause reporting** until you call `report(options)` again or the browser fires `online`.
+- **413 halves the batch** once, and only when the batch has more than one row, then retries with the smaller one. A repeated or single-row 413 backs off 15 min. Other 4xx responses except 408 also back off 15 min. A 2xx that acks nothing counts as a failure.
+
+The queue is bounded. Above `maxQueue` (1000) succeeded runs fold into one summary row per job, with a count and the first and last fire. Failures are kept. Above twice `maxQueue` the oldest rows are dropped, and the tab emits `job.report-dropped`. The other events are `job.reported` and `job.report-failed`.
+
+The reference receiver is `createRunsHandler` from `inbash/server`, a Web-standard `Request` to `Response` handler for Next route handlers, Hono, Deno, Bun and workers:
+
+```ts
+import { createRunsHandler, createMemoryRunsStore } from "inbash/server";
+
+export const POST = createRunsHandler({
+  authenticate: (req) => userFromSession(req), // null gives 401
+  store: createMemoryRunsStore(),              // swap for your database
+});
+```
+
+It authenticates first, applies a per-user rate limit (429 with `Retry-After`), caps the body as a stream and the row count (both 413), and validates rows. Malformed rows come back as `rejected`, so a client never resends them forever. The store dedupes on (user, key). Client fields are kept as sent, and the server adds its own `received_at`.
+
+The limits, stated plainly:
+
+- **The client clock is not trusted.** Times in a report are what the tab claims. Use `received_at` for anything that matters.
+- **A spoofed report is bounded, not prevented.** Someone with a valid session can send false runs for their own account. Authentication and the rate cap limit how many.
+- **Runs missed while every tab was closed are not reported.** Nothing ran, so there is nothing to send. The server can see the gap, but only a server-side schedule fills it. Use the `cron.export()` fallback below.
+
+## The honest limits
+
+Durable means the schedule's *state* survives. It does not mean the schedule *runs*.
+
+- **Nothing runs after the tab closes.** The scheduler is JavaScript in a page. No page, no clock. Fires that come due while closed are handled on reopen by `catchUp`; they are never run on time.
+- **Hidden tabs are throttled.** Browsers slow timers in background tabs. A fire in a hidden tab can be late; the scheduler re-checks when the tab becomes visible. If it is more than min(60 s, one period) late it counts as missed and follows `catchUp`, so with the default `false` it is skipped.
+- **Periodic Background Sync is not a scheduler.** It is experimental, Chrome-only, limited to installed apps and gated on site engagement, and the browser chooses when it fires. Inbash does not use it.
+- **The whole origin can be evicted.** Under storage pressure the browser deletes all of an origin's data, jobs and runs included. Safari can delete script-writable storage after seven days without interaction. See [browser limits](/docs/browser-limits).
+
+If a job must run on schedule whether or not anyone has the page open, it needs a server. `cron.export()` gives you the job definitions as data to feed one:
+
+```ts
+const specs = await runtime.cron.export();
+
+await fetch("/api/cron-fallback", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(specs),
+});
+```
+
+On the server, `inbash/command` checks and renders each `command` without a runtime or v86:
+
+```ts
+import { isCommand, render } from "inbash/command";
+
+for (const spec of specs) {
+  if (!isCommand(spec.command)) throw new Error(`bad command in ${spec.id}`);
+  // your server's scheduler
+  schedule(spec.id, spec.schedule, spec.tz ?? "UTC", render(spec.command));
+}
+```
+
+Treat the server as the guarantee and the tab as the fast path. Both write to their own run history; if both may run the same fire, the command has to be idempotent.

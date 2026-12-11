@@ -1,0 +1,156 @@
+---
+title: net
+description: One gateway with an allowlist policy, coalescing and a cache. Every request is a controller.
+---
+
+`runtime.net.fetch(url)` sends a request through one host-side gateway and returns a `Request`. Requests from app code and from the guest (`inbash fetch`) all go through it. A `Request` is two things at once: a promise of the response, and a `Controller<"request">` you can hold, release and abort.
+
+## CORS and credentials
+
+The gateway runs in the page, so CORS binds it like any other `fetch`. It cannot reach a provider that does not allow your origin, and it never holds provider credentials. There is no setting that gets around this. Page JavaScript cannot bypass CORS.
+
+If a provider blocks browsers, or needs an API key, put an authenticated gateway on your own server. The server keeps the credentials, talks to the provider server side, and exposes routes your origin may call. Then allowlist those routes (often just `self`). The example app, Flyaux, works this way.
+
+## Policy
+
+Pass the policy at boot as `net`, or replace it later with `runtime.net.setPolicy(policy)`. A new policy applies to requests dispatched after the call.
+
+```ts
+import { Inbash, type NetPolicy } from "inbash";
+
+const net: NetPolicy = {
+  allow: ["self", "api.example.com"],
+  guest: ["api.example.com"],
+  maxBytes: 4 * 1024 * 1024,
+};
+
+const runtime = await Inbash.boot({ /* storage, image, kernel */ net });
+runtime.net.policy();   // the policy in force
+```
+
+| field | default | meaning |
+|---|---|---|
+| `allow` | required when you pass a policy; `["self"]` only when `net` is omitted | hosts app code may reach |
+| `guest` | `[]` | hosts the guest may reach through `inbash fetch`; a separate list, so the guest reaches nothing until you name hosts |
+| `stripFromGuest` | `[]` | extra headers dropped from guest requests, added to the defaults, never replacing them |
+| `credentials` | `"omit"` | fetch `credentials` for host requests; guest requests always use `"omit"` |
+| `private` | `false` | let `*` and `*.domain` match private and loopback addresses |
+| `maxBytes` | 8 MiB | response body cap; over it the upstream is aborted, the request fails `too-large` and nothing is cached |
+| `maxConcurrent` | unlimited (`Infinity`) | how many requests may be in flight at once; the rest wait queued |
+
+Patterns in `allow` and `guest`:
+
+| pattern | matches |
+|---|---|
+| `self` | the page's own origin: same scheme, host and port; matches nothing in Node |
+| `*` | any public host |
+| `*.example.com` | subdomains only, not `example.com` itself |
+| `example.com` | that hostname, any port |
+| `example.com:8080` | that host and port; default ports compare equal, so `example.com:443` matches `https://example.com` |
+| `https://example.com` | that exact origin |
+
+A request whose host matches nothing fails with `NetError("blocked")` before anything is sent.
+
+## Headers
+
+Guest requests always lose `Authorization`, `Cookie` and every `Proxy-*` header, plus anything in `stripFromGuest`. Host requests keep their headers, except on a cross-origin redirect (below). Credentials default to `"omit"`, so the browser attaches no cookies unless you opt in for host requests.
+
+## Private addresses
+
+`*` and `*.domain` never match private or loopback addresses unless `private: true`. That covers `localhost`, `*.localhost`, 127.0.0.0/8, 0.0.0.0/8, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 192.0.0/24, 198.18/15, 224/4, 240/4, `::1`, `::`, fc00::/7, fe80::/10, fec0::/10, and the IPv4-mapped, IPv4-compatible and NAT64 forms of those. To allow one such host, list it explicitly: `127.0.0.1`, `10.0.0.5:8080`.
+
+This check sees the URL only, never the resolved address. In Node it is not an SSRF boundary: a public name that resolves to a private address, or re-resolves to one between checks (DNS rebinding), is not caught. A server that needs SSRF protection must pin and check the resolved IP itself, with a custom lookup or agent, or run behind an egress proxy.
+
+## Redirects
+
+The gateway follows redirects by hand (`redirect: "manual"`), at most 5 hops.
+
+- Every hop is checked against the policy again and stripped again.
+- A cross-origin hop also drops `Authorization`, `Cookie` and `Proxy-*`. Every other header (an `X-Api-Key`, a custom token) is forwarded to an allowlisted cross-origin hop. Keep secrets in `Authorization` or `Cookie`, or allowlist only hosts you trust with them.
+- An `https` to `http` hop fails closed with `NetError("blocked")` and `blockedBy` `downgrade`, even when both URLs are allowlisted.
+- In a browser, a manual redirect comes back as an `opaqueredirect` response with no status and no `Location`, because the browser hides cross-origin redirect targets from page code. The gateway cannot check a target it cannot see, so it fails closed with `NetError("blocked")`. Point the request at the final URL instead.
+
+## Requests and responses
+
+```ts
+const r = await runtime.net.fetch("https://api.example.com/fares?from=LOS&to=LHR");
+r.ok;          // status 200-299
+r.json();      // parsed body
+r.cache;       // "miss" | "hit" | "stale" | "coalesced" | "bypass"
+
+await runtime.net.fetch({
+  url: "/api/search",
+  method: "POST",
+  headers: [["content-type", "application/json"]],
+  body: JSON.stringify({ from: "LOS", to: "LHR" }),
+  timeoutMs: 15_000,
+});
+```
+
+A request is data, like a [command](/docs/exec#commands-are-data). Headers are ordered pairs, not a `Headers` object, and the body is a UTF-8 string. A response has `url`, `status`, `headers`, `body` and `cache`, plus `ok`, `json()`, `text()` and `bytes()`. Use `bytes()` for a binary body, where `body` text is lossy.
+
+`runtime.net` is also a namespace over every request: `runtime.net.list()` and `runtime.net.observe(fn)`.
+
+## Dedup
+
+Identical GETs that are in flight at the same time share one upstream request. The first caller gets the response; every other caller gets the same response with `cache: "coalesced"`. `dedup` defaults to `true` for `GET` and `HEAD` and `false` for everything else. Pass `dedup: false` to opt out.
+
+## Cache and stale-while-revalidate
+
+```ts
+await runtime.net.fetch({
+  url: "https://api.example.com/airports",
+  cache: { ttl: 3600, staleWhileRevalidate: 86_400 },   // seconds
+});
+```
+
+A cached response lives in the [store](/docs/store) namespace `__net`, keyed by `cache.key` or by a hash of method, URL and body. It survives reloads like any other store row.
+
+| age of the cached entry | you get |
+|---|---|
+| under `ttl` | the cached response, `cache: "hit"`, no request sent |
+| under `ttl + staleWhileRevalidate` | the cached response, `cache: "stale"`, and a background refetch replaces it |
+| older | a fresh request, `cache: "miss"` |
+
+The entry is kept for `ttl + staleWhileRevalidate` seconds in all. A response over `maxBytes` is never cached.
+
+## The Request controller
+
+| verb | label | what happens |
+|---|---|---|
+| `start` | `dispatch` | policy check, dedup and cache lookup, then `fetch` |
+| `pause` | `hold` | if queued, it is not sent; if streaming, the body is no longer pulled |
+| `resume` | `release` | sending or pulling continues |
+| `cancel` | `abort` | `AbortController.abort()`; the awaited request rejects `aborted` |
+
+```ts
+// idle
+const req = runtime.net.fetch("https://api.example.com/big.json", { start: false });
+await req.start();
+await req.pause("user scrolled away");
+await req.resume();
+await req.cancel();
+```
+
+Progress arrives as events. `request.progress` carries `bytes` with `phase: "body"`, at most one per 50 ms. `request.response` fires once at headers (bytes 0) and once at completion (final bytes).
+
+## From the guest
+
+```sh
+inbash fetch [-X METHOD] [-H 'Name: value']... [-d BODY] <url>
+```
+
+`inbash fetch` sends the request through the same gateway, checked against `guest`, never `allow`. Its headers are stripped as above and it uses `credentials: "omit"`. In the default `gateway` mode the guest has no network card and no TLS of its own, so `curl https://…` inside the guest fails; `inbash fetch` is the way out. Requests and replies are capped at 8 MiB of JSON each. See [exec](/docs/exec#the-guest-inbash-cli).
+
+## Errors
+
+Requests reject with a `NetError` whose `code` is one of:
+
+| code | when |
+|---|---|
+| `blocked` | the policy refused the host, a redirect downgraded to `http`, or a browser hid a redirect target |
+| `cors` | the browser refused the response under CORS |
+| `too-large` | the body passed `maxBytes` |
+| `timeout` | past `timeoutMs` |
+| `aborted` | `cancel()` |
+| `network` | the request failed below HTTP |

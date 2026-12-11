@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to `inbash` are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the packages follow [Semantic Versioning](https://semver.org/); before 1.0, minor versions may change the API.
+
+## [0.1.0] - Unreleased
+
+First release.
+
+### Added
+
+- `inbash`: exec, cron, store and net primitives on one `Runtime`, all built on one controller contract (the same verbs, snapshot and lifecycle for every running thing, and one ordered event stream).
+- `runtime.fs`: file access to the guest.
+- Kernel adapters behind a capabilities-as-data interface, a v86 adapter, and a conformance kit (`inbash/testing`) for new adapters.
+- Trust levels and grants: agent runs are unprivileged and reach the store and network only through per-run grants; `trust: "app"` for setup that needs root.
+- Bridge v2: the host-guest RPC channel, with per-run rate limits.
+- Snapshots: save and restore of the machine to skip cold boot.
+- Durable cron with catch-up, a report outbox for runs, and `inbash/server`, a reference receiver for reported runs.
+- Published manifest without the workspace-only `inbash-source` export condition.
+
+### Known limits
+
+- Multi-tab leader election is not implemented; one tab per storage scope ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
+- Guest NIC modes (fetch/wisp) bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)).
+- Agent uid pool: 16-run cap and quarantined uids until restart ([#4](https://github.com/dev-dami/inbash-js/issues/4)).
+- v86 has no raw bulk channel; `V86_CAPS.bulk` is false ([#5](https://github.com/dev-dami/inbash-js/issues/5)).
+- The guest `inbash` CLI has no bounded lock wait ([#6](https://github.com/dev-dami/inbash-js/issues/6)).
+- The default image ships as `@inbash/image` on npm (served via jsDelivr; GitHub release assets are a mirror). Verify browser CORS on first release ([#7](https://github.com/dev-dami/inbash-js/issues/7)). No golden snapshot yet.
+- Benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
+- fs watch limits, agent default cwd and docs nits ([#10](https://github.com/dev-dami/inbash-js/issues/10)).
+
+[0.1.0]: https://github.com/dev-dami/inbash-js/releases/tag/v0.1.0

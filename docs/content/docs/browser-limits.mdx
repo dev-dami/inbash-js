@@ -1,0 +1,86 @@
+---
+title: Browser limits
+description: What a tab cannot do, measured where we could.
+---
+
+Inbash runs a Linux machine inside a browser tab. The tab sets the limits: when it lives, how fast it runs, how much it may store and what it may reach. This page lists the limits we know of, and the numbers we measured.
+
+## The tab is the computer
+
+Close the tab and the machine stops. Every guest process, cron timer and in-flight request goes with it. Nothing runs between visits.
+
+- **Closing.** `pagehide` does not fire reliably [assumed]. Save state on `visibilitychange` to `hidden`, not on unload. Better still, write to [store](/docs/store) as you go.
+- **Throttling.** Browsers throttle timers in hidden tabs [assumed: browsers may also freeze or discard a hidden tab]. A cron job in a background tab fires late, or not at all. When the tab comes back, the [cron](/docs/cron) catch-up policy decides what happens to the runs it missed.
+- **Background work.** Periodic Background Sync is experimental. It works only in Chrome, only for an installed app, and only when the browser's engagement rules allow it. Do not count on it.
+
+## Storage
+
+Store data lives in OPFS, in the page's origin. The browser decides how much the origin may keep and when to drop it.
+
+<div className="ib-stack ib-plain">
+
+| browser | quota per origin | eviction |
+|---|---|---|
+| Chrome | up to 60% of disk | whole-origin, least recently used |
+| Firefox | best-effort: the smaller of 10% of disk and 10 GiB; persistent: 50% of disk | whole-origin, least recently used |
+| Safari | not published | deletes script-writable storage after 7 days of Safari use without interaction with the site |
+
+</div>
+
+Eviction removes an origin's data whole, "all of its data, not parts of it". You never lose one namespace and keep another. Safari's 7-day rule does not name OPFS; treat OPFS as at risk.
+
+```ts
+// ask the browser to keep this origin's data
+const { persisted, usage, quota } = await runtime.persist();
+// { usage, quota, persisted }
+const now = await runtime.store.estimate();
+```
+
+`runtime.persist()` asks the browser for persistent storage and reports whether it agreed. The browser may say no. In Node there is no browser quota: `estimate()` sums open store handle bytes, reports `quota` as `Number.MAX_SAFE_INTEGER` and `persisted` as `false`, and `persist()` returns zeros. Anything you cannot afford to lose should also live on a server.
+
+## One tab per scope
+
+Today a storage scope is open in one tab at a time. A second tab that opens the same scope fails with:
+
+```
+scope <name> is open in another tab
+```
+
+## The guest machine
+
+- **Emulated.** The guest is an i386 machine emulated by v86 in WebAssembly. It is much slower than native code. Prefer a few large commands over many small ones.
+- **Baked tools.** The Alpine image ships with `jq`, `sqlite` and `curl`. `apk add curl jq sqlite` works offline because those packages are baked into the image; other packages need a network.
+- **No network card, no TLS.** The guest has no NIC by default and no TLS stack to the outside. `curl https://…` in the guest fails. Use `inbash fetch`, which goes through the host's [net](/docs/net) policy.
+- **8 MiB RPC limit.** Each guest RPC request and reply (`inbash store`, `inbash fetch`) is capped at 8 MiB of JSON.
+- **Slow output.** Bytes cross the bulk virtio path (hvc0 for output, vport0p1 for RPC). Big results belong in a file or in store, not in stdout.
+
+## Snapshot restore
+
+Restoring from a snapshot skips the cold boot. A browser reload restores in 1.65 s [observed, headless Chromium, this dev host, snapshot-boot test]; a clean restore under Node takes 1.3-1.9 s [observed]. The raw snapshot is about 73 MB [observed]. Keep anything that must outlive the snapshot in [store](/docs/store).
+
+## Measured
+
+Each number carries its label: where and how it was measured.
+
+<div className="ib-stack">
+
+| what | number | label |
+|---|---|---|
+| image size | 17 MB | [observed, images/alpine/dist] |
+| Node cold boot | 8-11 s | [observed, P0 spike, Node 24] |
+| browser cold boot | 15-22 s | [observed, headless Chromium, this dev host, B2a test] |
+| command round trip | ~10 ms median | [observed, P0 spike] |
+| 1 MiB of stdout | 3-5 s | [observed, kernel test] |
+| raw snapshot size | ~73 MB | [observed, B2b test] |
+| browser reload restore | 1.65 s | [observed, headless Chromium, this dev host, snapshot-boot test] |
+| Node clean restore | 1.3-1.9 s | [observed] |
+| bridge v2: 1 MiB `store get` | 460-590 ms | [observed, dev host under load 5-12] |
+| bridge v2: 300 KB `store set` | ~320 ms | [observed, dev host under load 5-12] |
+| bridge v2: raw 1 MiB host to guest | 75-489 ms | [observed, dev host under load 5-12] |
+| bridge v2: raw 1 MiB guest to host | 286-383 ms | [observed, dev host under load 5-12] |
+
+</div>
+
+`pnpm perf:bridge` reproduces the bridge rows. CI checks ratio limits, not these absolute times.
+
+Your numbers will differ with the machine, the browser and the guest RAM. Measure on the devices your users have.

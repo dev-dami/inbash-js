@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Called by release.yml, which skips the browser and flyaux jobs (they key off github.ref_type, not an input).
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - run: pnpm -r build
+      - name: Generated version is committed
+        run: git diff --exit-code packages/inbash/src/version.ts
+      - run: pnpm -r run typecheck
+      - run: pnpm check:pkg
+      - run: pnpm check:graph
+      - run: pnpm treeshake
+      - run: pnpm smoke:consumer
+      - name: Docs API check
+        run: pnpm --filter docs run check:apis
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      # k2, k3, exec, cron, store, net and assemble configs
+      - run: pnpm --filter inbash test
+      - run: pnpm --filter @inbash/react test
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/inbash/images
+          key: inbash-image-${{ hashFiles('images/alpine/**') }}
+      - name: Build Alpine image
+        run: bash images/alpine/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: alpine-image
+          path: images/alpine/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  real-v86:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alpine-image
+          path: images/alpine/dist
+      - run: pnpm --filter inbash exec vitest run --project kernel
+        timeout-minutes: 15
+      - run: pnpm --filter inbash exec vitest run --project exec-real
+        timeout-minutes: 10
+      - run: pnpm --filter inbash exec vitest run --project e2e
+        timeout-minutes: 15
+      - run: pnpm --filter inbash exec vitest run --project snapshot
+        timeout-minutes: 15
+
+  browser:
+    # Skip only in the release call. Inside a called workflow `github.*` is the caller's context,
+    # so ref_type is "tag" for the release and "branch" for pull_request/push. (`inputs.full != false`
+    # was wrong: on pull_request/push the input is null, which coerces like false, so the job never ran.)
+    if: ${{ github.ref_type != 'tag' }}
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alpine-image
+          path: images/alpine/dist
+      # The repo pins playwright-core 1.65.2 (packages/inbash); installing through it keeps the browser build in step.
+      - name: Install Chromium
+        run: pnpm --filter inbash exec playwright-core install --with-deps chromium
+      - run: pnpm -r build
+      - run: pnpm --filter inbash exec vitest run --project browser
+        timeout-minutes: 20
+      - run: pnpm smoke:next
+        timeout-minutes: 12
+
+  flyaux:
+    if: ${{ github.ref_type != 'tag' }} # see the browser job
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alpine-image
+          path: images/alpine/dist
+      - name: Install Chromium
+        run: pnpm --filter inbash exec playwright-core install --with-deps chromium
+      - run: pnpm --filter inbash --filter @inbash/react run build
+      - name: Flyaux end-to-end
+        run: pnpm --filter flyaux run e2e
+        timeout-minutes: 25

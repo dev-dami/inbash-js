@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: NPM_TOKEN is set
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "::error title=Missing secret::NPM_TOKEN is not set. Add an npm automation token as the repository secret NPM_TOKEN (Settings > Secrets and variables > Actions), then re-run."
+            exit 1
+          fi
+      - name: Tag matches package versions
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          for p in packages/image packages/inbash packages/react; do
+            got=$(node -p "require('./$p/package.json').version")
+            if [ "$got" != "$want" ]; then
+              echo "::error title=Version mismatch::tag $GITHUB_REF_NAME expects $want but $p/package.json has $got. Bump versions, commit, and re-tag."
+              exit 1
+            fi
+          done
+
+  # Static, unit and real-v86 jobs plus the image build (browser and flyaux are skipped on tag refs).
+  ci:
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+      # registry-url makes setup-node write an .npmrc that reads NODE_AUTH_TOKEN.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: alpine-image
+          path: images/alpine/dist
+      - name: Build packages
+        run: pnpm --filter inbash --filter @inbash/react run build
+      - name: Collect the image into @inbash/image
+        run: node packages/image/scripts/collect.mjs
+      # Order matters and the job is re-runnable: publish to npm first (the default image URL needs
+      # @inbash/image on npm), then create the GitHub release idempotently as a mirror.
+      # pnpm publishes in dependency order (inbash before @inbash/react) and skips versions already on npm, so a re-run resumes.
+      - name: Dry-run publish
+        run: pnpm publish -r --dry-run --no-git-checks
+      - name: Publish to npm with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: 'true'
+        run: |
+          tag=()
+          case "$GITHUB_REF_NAME" in *-*) tag=(--tag next) ;; esac
+          pnpm publish -r --access public --no-git-checks "${tag[@]}"
+      - name: Assemble release assets
+        run: |
+          mkdir release-assets
+          for f in manifest.json vmlinuz initrd.gz seabios.bin vgabios.bin; do
+            cp "images/alpine/dist/$f" release-assets/
+          done
+          cd release-assets
+          sha256sum manifest.json vmlinuz initrd.gz seabios.bin vgabios.bin > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create GitHub release (idempotent mirror of the image)
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" "${flags[@]}"
+          gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

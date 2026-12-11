@@ -1,0 +1,652 @@
+#!/bin/sh
+# inbashd: the inbash guest agent, wire protocol v2.
+# The protocol is specified in packages/inbash/src/kernel/guest.ts.
+# inittab starts it on ttyS0 (stdin/stdout are the serial line).
+#
+# One writer to serial: a single `cat` drains the FIFO $F onto ttyS0. Every
+# producer (this loop, per-process watchers, the `inbash` CLI) writes whole
+# frames with the `echo` builtin, which issues one write(2) per line; lines stay
+# under PIPE_BUF (4096), so FIFO writes are atomic and frames never interleave.
+# RPC requests from the `inbash` CLI do not use the FIFO: v2 sends them on port 1.
+#
+# Port 1 (v2, /dev/vport0p1, a generic virtio-console port, root 0600): RPC
+# requests (guest->host) and replies (host->guest) as INB2 frames, raw bytes:
+#   "INB2 <type 4> <tag %10s> <len %10s>\n" (32 bytes) then <len> payload bytes.
+# Types: RPCQ (CLI request, tag = CLI pid), RPCR (host reply, same tag). The host
+# driver keeps port 1 a generic port, not an hvc tty: hvc input moves 16 bytes per
+# poll pass (1 MiB host->guest 4.7 s vs 0.4 s). A generic port admits one opener,
+# so the agent holds it on fd 8 and is its only reader and writer:
+# - writer: the CLI writes its payload to $R/<pid>.q and "<pid> <size>" as one
+#   line to $Q; one loop sends header + payload per line, so frames never
+#   interleave.
+# - reader: reads each header line with the `read` builtin (31 one-byte reads
+#   cost less than one fork on v86). For an RPCR it reads the "<code>" line the
+#   same way, writes "<code> <body bytes>" to $R/<tag>.n, dds the body (if any)
+#   into $R/<tag>.res and wakes the CLI with SIGUSR1. Other types (test frames)
+#   are dd'd whole into $R/<tag>.res and woken through a FIFO $R/<tag>.w.
+# Hot path, one RPC: the agent forks one dd per direction (none for an empty
+# reply body) and nothing else (a fork + exec is ~20-80 ms on a loaded host); the
+# CLI's own forks are listed in inbash.
+#
+# Bulk channel: process output (OUT) goes raw over virtio-console port 0
+# (/dev/hvc0, stty raw), not serial. Measured on v86: serial carries ~136 KiB/s
+# of payload at best (guest 8250 driver cost); hvc0 carries MiB/s. A frame is a
+# header line followed by <len> raw bytes; writers hold $D/bulk.lock so header
+# and payload stay contiguous. The agent keeps hvc0 open on fd 5 (hvc resets
+# termios on last close).
+VERSION=2
+D=/tmp/inbash
+P=$D/p
+R=$D/rpc
+F=$D/out.fifo
+H=/dev/hvc0
+B=/dev/vport0p1
+Q=$D/rpcq.fifo
+MAX=8388608   # RPC request/reply limit (MAX_RPC_BYTES)
+PFX="$(printf '\036')INB1"
+# Card SEC: agent-trust runs execute as a pool user inbN (uid 10000+N, N=1..16).
+# Everything under $D is root-only except the per-run channel $C/<id>
+# (root:inbN 2750: the run's user can read replies and write its request FIFO,
+# nothing else; root-owned, so no symlink the agent plants is ever followed).
+#   $C/<id>/q    FIFO 0620: the CLI writes "<pid> <size>\n" + <size> payload bytes
+#                (write-only for inbN); the run's root relay holds it open and reads it
+#   $C/<id>/w    FIFO 0660: the CLI's sleep FIFO (never written) and its flock
+#   $C/<id>/t/   inbN 0700: the CLI's staged stdin values
+#   $C/<id>/tmp/ inbN 0700: the run's private TMPDIR (agent umask is 077; /proc is hidepid=2)
+#   $C/<id>/<pid>.n|.res   replies, root:inbN 0640
+# The relay stages each request in $S/<id>.<pid> and hands "<pid> <size> <id> <uid>"
+# to the writer, which sends it as RPCA with tag k >= SEQ0 (a relay seq, never a pid)
+# and payload "<id>\0" + request: the host attributes the call to <id> only. The
+# reader maps an RPCR tag >= SEQ0 back through slot $T/<k % 512> = "k id pid uid".
+C=$D/c
+S=$D/s
+T=$D/tag
+U=$D/uid
+SEQ0=1000000000
+# Each pool user runs in its own cgroup $G/inbN (pids.max 128): run end kills it with
+# cgroup.kill (atomic, no fork race); the /proc uid sweep is only the fallback, and a
+# uid that still has processes after it is quarantined ($U/inbN = "q <id>": never
+# reassigned, its files left alone). The su string also sets ulimit -u 128 -n 256.
+G=/sys/fs/cgroup
+# Size caps (tmpfs): /tmp and $D 25% of RAM each (inittab), each run's channel $C/<id> CSZ (> MAX).
+CSZ=12m
+
+umask 077
+stty raw -echo 2>/dev/null
+mkdir -p "$P" "$R" "$D/put" "$C" "$S" "$T" "$U"
+chmod 711 "$D" "$C"; chmod 700 "$P" "$R" "$D/put" "$S" "$T" "$U"
+[ -p "$F" ] || mkfifo -m 600 "$F"
+[ -p "$Q" ] || mkfifo -m 600 "$Q"
+[ -p "$D/sleep.fifo" ] || mkfifo -m 600 "$D/sleep.fifo"   # never written: CLIs block on it
+: >> "$D/bulk.lock"
+chmod 600 "$F" "$Q" "$D/sleep.fifo" "$D/bulk.lock"
+cat 0<>"$F" &      # the emitter; stdout is ttyS0
+exec 3>"$F" 1>/dev/null 2>>"$D/agent.log"
+chmod 600 "$D/agent.log"
+echo +pids > "$G/cgroup.subtree_control"
+set --; N=1; while [ $N -le 16 ]; do set -- "$@" "$G/inb$N"; N=$((N + 1)); done
+mkdir -p "$@"; for x; do echo 128 > "$x/pids.max"; done; set --
+modprobe virtio_pci; modprobe virtio_console
+i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+exec 5<>"$H"; stty raw -echo <&5
+i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
+exec 8<>"$B"
+chmod 600 /dev/ttyS* /dev/hvc* /dev/vport* /dev/console 2>/dev/null
+
+emit() { echo "$PFX $*" >&3; }
+b64() { printf '%s' "$1" | base64 -w0; }
+
+# Send bytes [$3, $4) of one stream on the bulk channel. $1=stream(1|2) $2=file.
+# hvc0 cost is per write(2), so dd with 64 KiB blocks (1 MiB: 0.85 s guest time;
+# `tail|head`: 2.5 s; base64 -w76 lines: 10.5 s).
+send() {
+  { flock 6; echo "$PFX OUT $id $1 $3 $(( $4 - $3 ))"
+    dd if="$2" bs=65536 iflag=skip_bytes,count_bytes skip="$3" count=$(( $4 - $3 )) 2>/dev/null
+  } >&5 6>"$D/bulk.lock"
+}
+
+# Like send, in frames of at most 1 MiB (the host rejects longer frames as a desync).
+sendr() {
+  s=$3
+  while [ "$s" -lt "$4" ]; do
+    e=$((s + 1048576)); [ "$e" -gt "$4" ] && e=$4
+    send "$1" "$2" "$s" "$e"; s=$e
+  done
+}
+
+flush() {
+  set -- $(stat -c %s "$d/out" "$d/err" 2>/dev/null)
+  if [ "${1:-0}" -gt "$o1" ]; then sendr 1 "$d/out" "$o1" "$1"; o1=$1; fi
+  if [ "${2:-0}" -gt "$o2" ]; then sendr 2 "$d/err" "$o2" "$2"; o2=$2; fi
+}
+
+# Per-process watcher: start the process in its own session, stream, report exit.
+# $u set (agent trust): the command runs as pool user $u (via su, from root) with
+# INBASH_CHAN=$C/<id>, and a root relay serves its RPCs. When the command exits,
+# every process of that uid is killed before the exit is reported and $u is freed.
+watch() {
+  id=$1; d=$P/$id; o1=0; o2=0
+  exec 4>"$F"
+  if [ -n "$u" ]; then
+    relay "$id" "$((10000 + ${u#inb}))" 2>>"$D/agent.log" &
+    echo $! > "$d/relay"
+    ( exec 3>&- 4>&- 5>&- 8>&-
+      INBASH_PROC=$id INBASH_CHAN=$C/$id setsid sh -c 'echo $$ > "$0/pid"; echo $$ > "$2/$1/cgroup.procs" || exit 126; exec su -s /bin/sh "$1" -c "ulimit -u 128; ulimit -n 256; cd /tmp; umask 077; export TMPDIR=\"\$INBASH_CHAN/tmp\"; exec sh \"\$INBASH_CHAN/cmd.sh\""' "$d" "$u" "$G" \
+        <"$d/in" >"$d/out" 2>"$d/err"
+      echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
+  else
+    ( exec 3>&- 4>&- 5>&- 8>&-
+      umask 022
+      INBASH_PROC=$id setsid sh -c 'echo $$ > "$0/pid"; cd /root 2>/dev/null; exec sh "$0/cmd.sh"' "$d" \
+        <"$d/in" >"$d/out" 2>"$d/err"
+      echo $? > "$d/code.tmp" && mv "$d/code.tmp" "$d/code" ) &
+  fi
+  echo $! > "$d/sub"
+  i=0; while [ ! -s "$d/pid" ]; do sleep 0.01; i=$((i+1)); [ $i -gt 500 ] && break; done
+  echo "$PFX PID $id $(cat "$d/pid" 2>/dev/null || echo 0)" >&4
+  while [ -d "$d" ] && [ ! -e "$d/code" ]; do flush; sleep 0.05; done
+  [ -d "$d" ] || exit 0
+  qu=
+  [ -n "$u" ] && { ukill "$u" || qu=1; }
+  flush
+  echo "$PFX EXIT $id $(cat "$d/code")" >&4
+  if [ -n "$u" ]; then
+    r=; read -r r < "$d/relay"; [ -n "$r" ] && kill -KILL "$r" 2>/dev/null
+    if [ -n "$qu" ]; then
+      echo "q $id" > "$U/$u"; echo "quarantine $u: processes survived run $id" >&2
+      sleep 60; rm -rf "$d"; exit 0
+    fi
+    # IPC objects and files the run left in the shared temp dirs (POSIX queues in
+    # /dev/mqueue) go before $u is reused (after EXIT: off the latency path). Its
+    # private TMPDIR is $C/<id>/tmp.
+    ipcclean "$((10000 + ${u#inb}))"
+    ufind -user "$((10000 + ${u#inb}))"
+    umount -l "$C/$id" 2>/dev/null; rm -rf "$C/$id" "$S/$id".* "$U/$u"
+  fi
+  sleep 60; rm -rf "$d"
+}
+
+# Kill every process of pool user $1 (inbN): cgroup.kill, then wait (fork-free) until
+# its cgroup is empty; fallback: the uid sweep. Returns 1 if processes remain.
+ukill() {
+  echo 1 > "$G/$1/cgroup.kill" 2>/dev/null
+  ck=0
+  while [ $ck -lt 50 ]; do
+    cp=; { while read -r ca cb; do [ "$ca" = populated ] && { cp=$cb; break; }; done; } 2>/dev/null < "$G/$1/cgroup.events"
+    [ "$cp" = 0 ] && return 0
+    read -t 0.02 -r _ <> "$D/sleep.fifo"
+    ck=$((ck + 1))
+  done
+  echo "ukill $1: cgroup not empty, sweeping" >&2
+  sweep "$((10000 + ${1#inb}))"
+}
+
+# Kill every process whose real uid matches the case pattern $1: STOP all (no
+# new forks), then KILL; rescan until none is left (zombies are skipped: init
+# reaps them). /proc is read with the `read` builtin (no fork per process).
+# Returns 1 if processes are still left after 20 rounds.
+sweep() {
+  k=0
+  while [ $k -lt 20 ]; do
+    ps=
+    for f in /proc/[0-9]*/status; do
+      st= a= b=
+      { while read -r a b _; do
+          case $a in State:) st=$b;; Uid:) break;; esac
+        done; } 2>/dev/null < "$f"
+      [ "$a" = Uid: ] && [ "$st" != Z ] || continue
+      case $b in $1) p=${f#/proc/}; ps="$ps ${p%/status}";; esac
+    done
+    [ -n "$ps" ] || return 0
+    kill -STOP $ps 2>/dev/null; kill -KILL $ps 2>/dev/null
+    k=$((k + 1)); sleep 0.05
+  done
+  return 1
+}
+
+# Remove the SysV IPC objects owned or created by uid $1: a fork-free scan of
+# /proc/sysvipc (uid/cuid columns: shm and msg 8/10, sem 5/7); ipcrm only if any.
+ipcclean() {
+  iu=$1; set --
+  { read -r _; while read -r _ i _ _ _ _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -m "$i"; done; } 2>/dev/null < /proc/sysvipc/shm
+  { read -r _; while read -r _ i _ _ _ _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -q "$i"; done; } 2>/dev/null < /proc/sysvipc/msg
+  { read -r _; while read -r _ i _ _ o _ c _; do { [ "$o" = "$iu" ] || [ "$c" = "$iu" ]; } && set -- "$@" -s "$i"; done; } 2>/dev/null < /proc/sysvipc/sem
+  [ $# -eq 0 ] || ipcrm "$@" 2>/dev/null
+}
+
+# Delete every file matching the find test "$@" (a uid) on the rootfs and the
+# writable mounts (/tmp, /dev/shm, /dev/mqueue): -P never follows a symlink (a
+# planted link is removed itself, its target is untouched), -xdev stays off /proc,
+# /sys, /dev and other runs' channels. nice'd: it runs after EXIT, off the latency path.
+ufind() {
+  nice -n 10 find -P / /tmp /dev/shm /dev/mqueue -xdev \( -path /proc -o -path /sys -o -path /dev \) -prune -o "$@" -delete 2>/dev/null
+}
+
+# Real uid of pid $1 into $ou (empty if gone).
+owner() {
+  ou= a=
+  { while read -r a ou _; do [ "$a" = Uid: ] && break; done; } 2>/dev/null < "/proc/$1/status"
+  [ "$a" = Uid: ] || ou=
+}
+
+# Per-run RPC relay (root). $1 = run id, $2 = its uid. Reads "<pid> <size>" lines
+# from the run's request FIFO, each followed by <size> payload bytes (CLIs of one run
+# serialise on flock). Root never opens anything the agent holds: the payload is
+# dd'd from the FIFO the relay opened itself, exactly <size> (<= MAX) bytes, and a
+# short copy is dropped. The pid must belong to the run's uid (it names the reply
+# files and the wake signal), checked before and after the copy (pid reuse). A
+# malformed line only garbles this run's own requests (attribution is by channel).
+# At most PEND (4) requests of a run are in flight: $S/<id>.<pid>.dd (dd's stderr,
+# non-empty) marks one from staging until the reader truncates it on the reply.
+# A 5th waits here unread (the CLI blocks on the FIFO, its run's other CLIs on the
+# flock); other runs are unaffected. Truncated markers are removed in batches.
+PEND=4
+relay() {
+  exec 0<>"$C/$1/q" 3>&- 4>&- 5>&- 8>&-
+  while pend "$1"; read -r t n x; do
+    case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
+    [ -z "$x" ] && [ ${#n} -le 8 ] && [ "$n" -le $MAX ] && [ "$n" -gt 0 ] || continue
+    owner "$t"; [ "$ou" = "$2" ] || continue
+    s=$S/$1.$t
+    dd of="$s" bs=65536 iflag=fullblock,count_bytes count="$n" 2>"$s.dd" || { rm -f "$s" "$s.dd"; continue; }
+    b=; { read -r _; read -r _; read -r b _; } < "$s.dd"
+    owner "$t"
+    if [ "$ou" != "$2" ] || [ "$b" != "$n" ]; then rm -f "$s" "$s.dd"; continue; fi
+    echo "$t $b $1 $2" 1<>"$Q"
+  done
+}
+# Wait (fork-free) until run $1 has fewer than PEND requests in flight.
+pend() {
+  while :; do
+    pn=0 pe=0
+    for f in "$S/$1".*.dd; do
+      if [ -s "$f" ]; then pn=$((pn + 1)); elif [ -f "$f" ]; then pe=$((pe + 1)); fi
+    done
+    [ $pe -ge 32 ] && for f in "$S/$1".*.dd; do [ -s "$f" ] || rm -f "$f"; done
+    [ $pn -lt $PEND ] && return 0
+    read -t 0.05 -r _ <> "$D/sleep.fifo"
+  done
+}
+
+# A free pool user for run $1: u=inbN (builtins only; do_run is serial).
+pick() {
+  N=1; u=
+  while [ $N -le 16 ]; do
+    if [ ! -e "$U/inb$N" ]; then echo "$1" > "$U/inb$N"; u=inb$N; return 0; fi
+    N=$((N + 1))
+  done
+  return 1
+}
+
+running() {
+  r=
+  for x in "$P"/*; do
+    [ -d "$x" ] || continue; [ -e "$x/code" ] && continue
+    r="$r${r:+,}${x##*/}"
+  done
+  echo "${r:--}"
+}
+
+# RUN <id> <b64 script> [<b64 stdin>|-] [app|agent]: a missing trust is agent.
+do_run() {
+  d=$P/$1; u=
+  case $1 in *[!a-z0-9]*|'') emit ERR "$1" "$(b64 'bad id')"; return;; esac
+  if [ -e "$d" ]; then emit ERR "$1" "$(b64 'id in use')"; return; fi
+  case ${4:-agent} in app|agent) ;; *) emit ERR "$1" "$(b64 'bad trust')"; return;; esac
+  if [ "${4:-agent}" = agent ]; then
+    pick "$1" || { emit ERR "$1" "$(b64 'no free user')"; return; }
+    c=$C/$1
+    rm -rf "$c"
+    # The channel is the run's own tmpfs (size $CSZ): filling its TMPDIR or staged
+    # values only starves this run's replies, never /tmp, $D or another run.
+    if ! { mkdir -m 700 "$c" && mount -t tmpfs -o "size=$CSZ,mode=2750,uid=0,gid=$((10000 + ${u#inb}))" tmpfs "$c" && mkdir -m 700 "$c/t" "$c/tmp" && chown "$u" "$c/t" "$c/tmp" && mkfifo -m 620 "$c/q" && mkfifo -m 660 "$c/w"; }; then
+      emit ERR "$1" "$(b64 'cannot make channel')"; umount "$c" 2>/dev/null; rm -rf "$c" "$U/$u"; return
+    fi
+    s=$c/cmd.sh
+  else
+    s=$d/cmd.sh
+  fi
+  mkdir -p "$d"
+  umask 027
+  echo "$2" | base64 -d > "$s" 2>/dev/null; e=$?
+  umask 077
+  [ $e = 0 ] || { emit ERR "$1" "$(b64 'bad script')"; rm -rf "$d" ${u:+"$c" "$U/$u"}; return; }
+  if [ -n "$3" ] && [ "$3" != - ]; then echo "$3" | base64 -d > "$d/in"; else : > "$d/in"; fi
+  : > "$d/out"; : > "$d/err"
+  watch "$1" &
+  echo $! > "$d/watcher"
+}
+
+# BusyBox kill takes no `--` ("invalid number '--'"): `kill -SIG -PGID` only.
+do_sig() {
+  pg=$(cat "$P/$1/pid" 2>/dev/null)
+  if [ -n "$pg" ] && kill -"$2" -"$pg" 2>/dev/null; then emit ACK "$1"; else emit ERR "$1" "$(b64 "no such process group for $1")"; fi
+}
+
+do_put() {
+  t=$D/put/$1
+  [ "$3" = - ] || echo "$3" | base64 -d >> "$t" || { emit ERR "$1" "$(b64 'bad chunk')"; return; }
+  [ -e "$t" ] || : > "$t"
+  if [ "$4" = 1 ]; then
+    p=$(echo "$2" | base64 -d)
+    mkdir -p "$(dirname "$p")" && mv "$t" "$p" || { emit ERR "$1" "$(b64 "cannot write $p")"; rm -f "$t"; return; }
+    [ -n "$5" ] && chmod "$5" "$p"
+  fi
+  emit ACK "$1"
+}
+
+# card FS: host-initiated file operations for trusted host code (runtime.fs), as root.
+# Protocol in guest.ts (GuestFs). The reader runs each FSRQ inline and queues its reply
+# on $Q for the writer (the only port-1 writer): "P <tag> <exit> [code]" (ASCII body),
+# "B <tag> <exit>" (body in $R/fs.<tag>.o), "R <tag>" (stream the file named in
+# $R/fs.<tag>.p as FSRD chunks), "E <tag> <inotifyd line>" (FSEV). Args are lines read
+# with the `read` builtin: the host refuses NUL and newline in them.
+# A write: wbeg makes <dir>/.inbash-w<tag> (state in $R/fs.<tag>.w: status, temp,
+# target, mode), FSWD frames append to it, wend renames it over the target.
+fsq() { echo "$*" >> "$Q"; }
+fsrq() {
+  ft=$1 fa= fb= fc=
+  IFS=' ' read -r fv fn
+  case $fn in [0-3]) ;; *) fsq P "$ft" 1 EPROTO; return;; esac
+  [ "$fn" -ge 1 ] && IFS= read -r fa
+  [ "$fn" -ge 2 ] && IFS= read -r fb
+  [ "$fn" -ge 3 ] && IFS= read -r fc
+  case $fv in wend|wabort|unwatch|wsync) ;; *) case $fa in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac;; esac
+  o=$R/fs.$ft.o
+  case $fv in
+    read)
+      if [ -f "$fa" ]; then printf '%s\n' "$fa" > "$R/fs.$ft.p"; fsq R "$ft"
+      elif [ -d "$fa" ]; then fsq P "$ft" 1 EISDIR
+      elif [ -e "$fa" ]; then fsq P "$ft" 1 EINVAL
+      else fsq P "$ft" 1 ENOENT; fi ;;
+    stat)
+      if [ -e "$fa" ] || [ -L "$fa" ]; then stat -c '%F|%s|%a|%u|%g|%Y' -- "$fa" > "$o" 2>&1; fsq B "$ft" $?
+      else fsq P "$ft" 0; fi ;;
+    list)
+      if [ -d "$fa" ]; then
+        d=${fa%/}; set --
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
+          case $x in *'
+'*) ;; *) set -- "$@" "$x" ;; esac
+        done
+        if [ $# -gt 0 ]; then stat -c '%F|%s|%a|%u|%g|%Y|%n' -- "$@" > "$o" 2>/dev/null; else : > "$o"; fi
+        # Names with a newline: one record each, "N<stat>|<name>" with \\ and \n escaped
+        # (a plain record starts with a stat type name, never N).
+        for x in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+          { [ -e "$x" ] || [ -L "$x" ]; } || continue
+          case ${x##*/} in .inbash-w*) continue;; esac
+          case $x in *'
+'*) { printf 'N%s|' "$(stat -c '%F|%s|%a|%u|%g|%Y' -- "$x" 2>/dev/null)"
+                printf '%s\n' "$x" | sed ':a;N;$!ba;s/\\/\\\\/g;s/\n/\\n/g'; } >> "$o" ;; esac
+        done
+        fsq B "$ft" 0
+      elif [ -e "$fa" ]; then fsq P "$ft" 1 ENOTDIR
+      else fsq P "$ft" 1 ENOENT; fi ;;
+    mkdir)
+      if [ "$fb" = 1 ]; then mkdir -p ${fc:+-m "$fc"} -- "$fa" > "$o" 2>&1
+      elif [ -e "$fa" ] || [ -L "$fa" ]; then fsq P "$ft" 1 EEXIST; return
+      else mkdir ${fc:+-m "$fc"} -- "$fa" > "$o" 2>&1; fi
+      fsq B "$ft" $? ;;
+    rm)
+      # Refuse / and anything that resolves to it ("/.", "/..", "//", "/a/..").
+      n=0; oIFS=$IFS; IFS=/; set -f
+      for x in $fa; do case $x in ''|.) ;; ..) [ $n -gt 0 ] && n=$((n - 1));; *) n=$((n + 1));; esac; done
+      IFS=$oIFS; set +f
+      [ $n -eq 0 ] && { fsq P "$ft" 1 EINVAL; return; }
+      if [ "$fc" != 1 ] && [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
+      if [ "$fb" != 1 ] && [ -d "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 EISDIR; return; fi
+      r=; [ "$fb" = 1 ] && r=-r
+      rm -f $r -- "$fa" > "$o" 2>&1; fsq B "$ft" $? ;;
+    rename)
+      case $fb in /*) ;; *) fsq P "$ft" 1 EINVAL; return;; esac
+      if [ ! -e "$fa" ] && [ ! -L "$fa" ]; then fsq P "$ft" 1 ENOENT; return; fi
+      mv -f -T -- "$fa" "$fb" > "$o" 2>&1; fsq B "$ft" $? ;;
+    wbeg)
+      d=${fa%/*}; d=${d:-/}; s=ok wt=
+      [ "$fc" = 1 ] && [ ! -d "$d" ] && mkdir -p -- "$d" 2>/dev/null
+      if [ ! -d "$d" ]; then s=ENOENT; elif [ -d "$fa" ]; then s=EISDIR; else
+        # Unpredictable name, created O_EXCL by mktemp (never follows a planted link).
+        wt=$(mktemp -p "$d" ".inbash-w$ft.XXXXXX" 2>/dev/null) && [ -f "$wt" ] && [ ! -L "$wt" ] || { s=EIO; wt="$d/.inbash-w$ft"; }
+      fi
+      printf '%s\n%s\n%s\n%s\n' "$s" "${wt:-$d/.inbash-w$ft}" "$fa" "$fb" > "$R/fs.$ft.w" ;;
+    wsync)
+      s=EPROTO; IFS= read -r s 2>/dev/null < "$R/fs.$fa.w"
+      if [ -f "$R/fs.$fa.e" ]; then fsq P "$ft" 1 ENOSPC; elif [ "$s" = ok ]; then fsq P "$ft" 0; else fsq P "$ft" 1 "$s"; fi ;;
+    wend|wabort)
+      s=EPROTO tmp= tgt= m=
+      { IFS= read -r s; IFS= read -r tmp; IFS= read -r tgt; IFS= read -r m; } 2>/dev/null < "$R/fs.$ft.w"
+      [ -f "$R/fs.$ft.e" ] && s=ENOSPC
+      rm -f "$R/fs.$ft.w" "$R/fs.$ft.e"
+      if [ "$fv" = wabort ] || [ "$s" != ok ]; then
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        [ "$fv" = wend ] && fsq P "$ft" 1 "$s"
+        return
+      fi
+      [ -z "$m" ] && { m=644; [ -f "$tgt" ] && m=$(stat -c %a -- "$tgt"); }
+      { chmod "$m" -- "$tmp" && mv -f -T -- "$tmp" "$tgt"; } > "$o" 2>&1 || { rm -f -- "$tmp"; fsq B "$ft" 1; return; }
+      fsq P "$ft" 0 ;;
+    watch)
+      [ -e "$fa" ] || { fsq P "$ft" 1 ENOENT; return; }
+      # Own session (setsid execs in place: this subshell is no group leader), so unwatch
+      # and REAP kill inotifyd and its forwarding loop as one group.
+      setsid sh -c 'inotifyd - "$1:nwdmyDM" 2>/dev/null | while IFS= read -r l; do printf '"'"'E %s %s\n'"'"' "$2" "$l" >> "$3"; done' sh "$fa" "$ft" "$Q" < /dev/null > /dev/null 2>&1 &
+      echo $! > "$R/fsw.$ft"
+      fsq P "$ft" 0 ;;
+    unwatch)
+      case $fa in *[!0-9]*|'') fsq P "$ft" 1 EINVAL; return;; esac
+      w=; read -r w 2>/dev/null < "$R/fsw.$fa"; [ -n "$w" ] && kill -TERM -- "-$w" 2>/dev/null
+      rm -f "$R/fsw.$fa"; fsq P "$ft" 0 ;;
+    *) fsq P "$ft" 1 ENOSYS ;;
+  esac
+}
+# FSWD: <len> bytes for write <tag>. The pipeline always consumes exactly <len> bytes
+# from the port, even when the append fails (ENOSPC): port 1 stays in sync.
+fswd() {
+  s=EPROTO tmp=
+  { IFS= read -r s; IFS= read -r tmp; } 2>/dev/null < "$R/fs.$1.w"
+  if [ "$s" = ok ] && [ ! -f "$R/fs.$1.e" ]; then
+    dd bs=65536 iflag=fullblock,count_bytes count="$2" 2>/dev/null | { cat >> "$tmp" || { : > "$R/fs.$1.e"; cat > /dev/null; }; }
+  else
+    dd of=/dev/null bs=65536 iflag=fullblock,count_bytes count="$2" 2>/dev/null
+  fi
+}
+
+# Port 1 reader: every host->guest INB2 frame. A header that does not parse
+# (never expected: only the host writes here) is logged and skipped, and so is a
+# length over the 8 MiB limit (+ the RPCR "<exit>" line), before any dd.
+# The CLI wake is a signal to pid <tag>, so it is sent only to a live inbash CLI
+# with a request pending: $R/<tag>.q non-empty (the CLI empties it as soon as it
+# wakes; its error exits remove it) and /proc/<tag>/cmdline naming /usr/bin/inbash
+# (`read` drops the NULs: "/bin/sh/usr/bin/inbashstoreget..."). A pid that died or
+# was reused by another program gets files only; the writer's prune removes them.
+reader() {
+  exec 0<&8 3>&- 5>&-
+  while :; do
+    IFS= read -r h || continue
+    set -f; set -- $h; set +f
+    if [ "$1" != INB2 ] || [ $# -ne 4 ] || [ ${#h} -ne 31 ]; then echo "port1: bad header [$h]" >&2; continue; fi
+    case $3:$4 in *[!0-9:]*) echo "port1: bad header [$h]" >&2; continue;; esac
+    if [ "$4" -gt $((MAX + 16)) ]; then echo "port1: frame too long [$h]" >&2; continue; fi
+    case $2 in
+      FSWD) fswd "$3" "$4"; continue;;
+      FSRQ) fsrq "$3"; continue;;
+    esac
+    # The waiter opens .res only after the wake, so no .part + mv (one fork less).
+    t=$R/$3.res
+    if [ "$2" = RPCR ]; then
+      # A relay tag (>= SEQ0) names a slot "k id pid uid": the reply goes to that
+      # run's channel as <pid>.n/.res (root:inbN 0640 via the setgid dir). A stale
+      # slot or a finished run gets its bytes read to /dev/null (port 1 stays in sync).
+      dir=$R p=$3 pu=
+      if [ "$3" -ge $SEQ0 ]; then
+        sk= sc= sp= pu=
+        read -r sk sc sp pu 2>/dev/null < "$T/$(($3 % 512))"
+        dir=$C/$sc p=$sp
+        { [ "$sk" = "$3" ] && [ -n "$sc" ] && [ -d "$dir" ]; } || dir=
+      fi
+      # An empty RPCR (no "<exit>" line) still answers the CLI: "-" is a bad reply.
+      st=- left=0
+      umask 027
+      if [ "$4" -gt 0 ]; then
+        IFS= read -r st
+        left=$(($4 - ${#st} - 1))
+        [ $left -gt $MAX ] && left=0 st=-
+        [ $left -gt 0 ] && dd of="${dir:-/dev/null}${dir:+/$p.res}" bs=65536 iflag=fullblock,count_bytes count=$left 2>/dev/null
+      fi
+      [ -n "$dir" ] && echo "$st $left" > "$dir/$p.n"
+      # Relay reply: the request is no longer in flight (truncate its marker, no fork).
+      [ -n "$dir" ] && [ -n "$pu" ] && [ -f "$S/$sc.$sp.dd" ] && : > "$S/$sc.$sp.dd"
+      umask 077
+      [ -n "$dir" ] || continue
+      if [ -z "$pu" ]; then
+        [ -s "$R/$p.q" ] || continue
+      else
+        owner "$p"; [ "$ou" = "$pu" ] || continue
+      fi
+      c=; IFS= read -r c < "/proc/$p/cmdline" 2>/dev/null
+      case $c in */usr/bin/inbash*) kill -USR1 "$p" 2>/dev/null;; esac
+      continue
+    fi
+    if [ "$4" -gt 0 ]; then dd of="$t" bs=65536 iflag=fullblock,count_bytes count="$4" 2>/dev/null; else : > "$t"; fi
+    [ -p "$R/$3.w" ] && echo "$4" 1<>"$R/$3.w"
+  done
+}
+
+# Port 1 writer: one RPCQ frame per "<pid> <size>" line on $Q. The CLI counts
+# the size as it writes $R/<pid>.q (no stat fork here); a missing file is skipped
+# (a `{ } 4<` redirect failure does not exit ash, an `exec 4<` one would).
+# Every 64 lines it also removes the files the CLI leaves behind (.q, .n, .res,
+# .q.dd) once their pid is gone, found by .n or .q (a CLI killed before any reply
+# has no .n): one rm for the batch.
+# card FS replies (queued by the reader's fsrq/watchers): one frame, or for R the
+# FSRD chunks then an FSRP "0\n<total bytes>". Each chunk is staged with dd first, so
+# its header length is exact even if the file changes while it is read.
+FSCH=4194304   # FS_CHUNK
+fsw() {
+  case $1 in
+    P) printf 'INB2 FSRP %10s %10s\n%s\n%s' "$2" "$((${#3} + 1 + ${#4}))" "$3" "$4" ;;
+    B) f=$R/fs.$2.o; n=$(wc -c < "$f" 2>/dev/null); n=${n:-0}
+       printf 'INB2 FSRP %10s %10s\n%s\n' "$2" "$((${#3} + 1 + n))" "$3"
+       [ "$n" -gt 0 ] && dd if="$f" bs=65536 2>/dev/null
+       rm -f "$f" ;;
+    R) p=; IFS= read -r p < "$R/fs.$2.p"; rm -f "$R/fs.$2.p"
+       f=$R/fs.$2.r o=0 e=0
+       while :; do
+         b=; dd if="$p" of="$f" bs=65536 iflag=skip_bytes,count_bytes skip=$o count=$FSCH 2>"$f.dd" || { e=1; break; }
+         { read -r _; read -r _; read -r b _; } < "$f.dd"
+         case $b in ''|*[!0-9]*) e=1; break;; esac
+         if [ "$b" -gt 0 ]; then printf 'INB2 FSRD %10s %10s\n' "$2" "$b"; dd if="$f" bs=65536 2>/dev/null; fi
+         o=$((o + b))
+         [ "$b" -lt $FSCH ] && break
+       done
+       rm -f "$f" "$f.dd"
+       if [ $e = 0 ]; then printf 'INB2 FSRP %10s %10s\n0\n%s' "$2" "$((2 + ${#o}))" "$o"
+       else printf 'INB2 FSRP %10s %10s\n1\nEIO' "$2" 5; fi ;;
+    E) f=$R/fse.$2; printf '%s\t%s' "$3" "$4" > "$f"; n=$(wc -c < "$f")
+       printf 'INB2 FSEV %10s %10s\n' "$2" "$n"; dd if="$f" bs=65536 2>/dev/null; rm -f "$f" ;;
+  esac
+}
+
+writer() {
+  exec 0<>"$Q" 1>&8 3>&- 5>&- 8>&-
+  i=0 k=$SEQ0
+  while read -r t n c cu; do
+    case $t in P|B|R|E) fsw "$t" "$n" "$c" "$cu"; continue;; esac
+    case $t:$n in *[!0-9:]*|:*|*:) continue;; esac
+    if [ -z "$c" ]; then
+      # Root CLI (app trust): byte-identical to v2 (tag = CLI pid, unprefixed payload).
+      { printf 'INB2 RPCQ %10s %10s\n' "$t" "$n"
+        dd bs=65536 iflag=count_bytes count="$n" <&4 2>/dev/null
+      } 4<"$R/$t.q"
+    else
+      # From a run's relay: RPCA, tag = relay seq, payload "<run id>\0" + staged request.
+      k=$((k + 1))
+      echo "$k $c $t $cu" > "$T/$((k % 512))"
+      { printf 'INB2 RPCA %10s %10s\n' "$k" "$((n + ${#c} + 1))"
+        printf '%s\0' "$c"
+        dd bs=65536 iflag=count_bytes count="$n" <&4 2>/dev/null
+      } 4<"$S/$c.$t"
+      rm -f "$S/$c.$t"   # $S/$c.$t.dd stays: the in-flight marker (relay's PEND)
+    fi
+    i=$((i + 1))
+    [ $i -ge 64 ] && { i=0; prune; }
+  done
+}
+prune() {
+  set --
+  for f in "$R"/*.n "$R"/*.q "$C"/*/*.n; do
+    [ -f "$f" ] || continue
+    p=${f##*/}; p=${p%.?}; r=${f%/*}
+    [ -d "/proc/$p" ] || set -- "$@" "$r/$p.n" "$r/$p.q" "$r/$p.res" "$r/$p.q.dd"
+  done
+  [ $# -eq 0 ] || rm -f "$@"
+}
+
+do_reap() {
+  # Take the bulk lock first so no watcher is killed between an OUT header and
+  # the end of its payload (a cut frame would desync the host's bulk parser).
+  # flock(2) locks the open file description, so the lock taken by the child
+  # `flock` stays held through fd 7 until `exec 7>&-`. The timeout bounds a
+  # guest process squatting on the lock; the host resyncs on `ACK reap` anyway.
+  #
+  # One pass, fork-free except timeout/flock/rm: right after a snapshot restore v86
+  # has no compiled code, so every fork+exec costs ~100+ ms (the old per-process
+  # cat/pkill loop took ~3.9 s). `read` and `kill` are ash builtins. Per process:
+  # the watcher (STOPped first so it forks nothing new), its subshell (it would
+  # otherwise write code into a dir being removed) and the process group (the
+  # setsid'd command and everything it started).
+  exec 7>"$D/bulk.lock"
+  timeout 5 flock 7 2>/dev/null
+  ws= ks= late=
+  for x in "$P"/*; do
+    [ -d "$x" ] || continue
+    w=; s=; g=; r=
+    read -r w 2>/dev/null < "$x/watcher"; read -r s 2>/dev/null < "$x/sub"; read -r g 2>/dev/null < "$x/pid"
+    read -r r 2>/dev/null < "$x/relay"
+    ws="$ws $w"; ks="$ks $s${r:+ $r}${g:+ -$g}"
+    [ -n "$g" ] || late="$late $x"
+  done
+  [ -n "${ws# }" ] && kill -STOP $ws 2>/dev/null
+  # A command that started but has not written its pid yet does so first thing.
+  if [ -n "$late" ]; then
+    sleep 0.2
+    for x in $late; do g=; read -r g 2>/dev/null < "$x/pid"; [ -n "$g" ] && ks="$ks -$g"; done
+  fi
+  [ -n "${ks# }$ws" ] && kill -KILL $ks $ws 2>/dev/null
+  # Pool-user processes that left their process group (setsid, double fork): kill
+  # every pool cgroup at once, then wait per taken uid. A uid with survivors stays
+  # quarantined; the others' temp files go (find is a fork, only if a uid was taken).
+  N=1; while [ $N -le 16 ]; do echo 1 > "$G/inb$N/cgroup.kill" 2>/dev/null; N=$((N + 1)); done
+  qs=; set --
+  for x in "$U"/inb*; do
+    [ -e "$x" ] || break
+    if ukill "${x##*/}"; then set -- "$@" -o -user "$((10000 + ${x##*/inb}))"; else qs="$qs ${x##*/}"; fi
+  done
+  for x in "$@"; do case $x in -*) ;; *) ipcclean "$x";; esac; done
+  if [ $# -gt 0 ]; then shift; ufind \( "$@" \); fi
+  for x in "$C"/*; do [ -d "$x" ] && umount -l "$x" 2>/dev/null; done
+  # card FS: watchers die with the host listeners they fed (their own session groups).
+  for x in "$R"/fsw.*; do w=; read -r w 2>/dev/null < "$x"; [ -n "$w" ] && kill -TERM -- "-$w" 2>/dev/null; done
+  rm -rf "$P"/* "$R"/* "$D"/put/* "$C"/* "$S"/* "$T"/* "$U"/*
+  for x in $qs; do echo "q reap" > "$U/$x"; echo "quarantine $x: processes survived reap" >&2; done
+  emit ACK reap
+  exec 7>&-
+}
+
+reader 2>>"$D/agent.log" &
+writer 2>>"$D/agent.log" &
+emit READY "$VERSION"
+while IFS= read -r line; do
+  set -f; set -- $line; set +f
+  case $1 in
+    RUN) do_run "$2" "$3" "$4" "$5" ;;
+    SIG) do_sig "$2" "$3" ;;
+    PUT) do_put "$2" "$3" "$4" "$5" "$6" ;;
+    PING) date -s "@$3" >/dev/null 2>&1; emit PONG "$2" "$(running)" "$VERSION" ;;
+    REAP) do_reap ;;
+    '') ;;
+    *) emit ERR - "$(b64 "unknown command $1")" ;;
+  esac
+done

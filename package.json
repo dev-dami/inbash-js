@@ -1,0 +1,27 @@
+{
+  "name": "inbash-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.28.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "check:pkg": "pnpm -r --filter \"./packages/*\" exec publint --strict && pnpm -r --filter \"./packages/*\" --filter \"!@inbash/image\" exec attw --pack --profile esm-only",
+    "treeshake": "node scripts/treeshake.mjs",
+    "typecheck": "pnpm -r --parallel run typecheck",
+    "test": "pnpm -r --parallel run test",
+    "smoke:consumer": "node scripts/consumer-smoke.mjs",
+    "check:graph": "node scripts/check-graph.mjs",
+    "smoke:next": "node scripts/next-smoke.mjs",
+    "perf:bridge": "pnpm --filter inbash run perf:bridge"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@types/node": "^26.6.11",
+    "publint": "0.3.25",
+    "tsdown": "0.23.7",
+    "vitest": "^5.1.2"
+  }
+}

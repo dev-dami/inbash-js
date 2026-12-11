@@ -1,0 +1,20 @@
+{
+  "title": "Docs",
+  "pages": [
+    "index",
+    "---Primitives---",
+    "exec",
+    "cron",
+    "store",
+    "net",
+    "security",
+    "---Runtime---",
+    "fs",
+    "---Contract---",
+    "controllers",
+    "kernels",
+    "---Guarantees and limits---",
+    "durable-cron",
+    "browser-limits"
+  ]
+}

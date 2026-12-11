@@ -1,0 +1,216 @@
+---
+title: Getting started
+description: Boot a machine, run a command, read the ledger.
+---
+
+Inbash boots an emulated i386 Alpine Linux inside v86, in a browser tab or in Node. You get one `Runtime` with four primitives on it: `exec`, `cron`, `store` and `net`. Each running thing they create is a [controller](/docs/controllers), and every change to every controller is one line in one ordered event stream.
+
+This page boots a machine and touches each primitive once. The pages after it say what each call guarantees.
+
+## Install
+
+```sh
+pnpm add inbash
+pnpm add @inbash/react   # optional: hooks and headless components
+```
+
+`inbash` has four entry points you import from: `inbash` (the runtime), `inbash/command` (the pure `Command` helpers, no v86, safe on a server), `inbash/server` (a reference receiver for [reported cron runs](/docs/durable-cron#reporting-runs-to-a-server)) and `inbash/testing`. Two more, `inbash/v86.worker` and `inbash/db.worker`, are worker bundles; you do not import them yourself.
+
+## Boot in Node
+
+```ts
+import { Inbash, v86Driver } from "inbash";
+
+const runtime = await Inbash.boot({
+  storage: "memory",                       // Node is always "memory" in v1
+  memory: 128 * 1024 * 1024,               // guest RAM in bytes; the default
+  image: { dir: "images/alpine/dist" },    // the output of images/alpine/build.sh
+  kernel: v86Driver(),                     // the default driver
+});
+```
+
+`Inbash.boot` creates the runtime and starts its machine controller. It resolves when the guest agent has answered `READY`, and rejects (after shutting down) if the boot fails. In Node, `image` may be omitted: the runtime reads `INBASH_IMAGE`, then the newest `~/.cache/inbash/images/alpine-*` that holds a `manifest.json`. If neither exists, it falls back to the release image below.
+
+Guest RAM must exceed 64 MiB plus the initrd. With the default image that is about 75 MiB; below it, boot rejects with `KernelError("memory")`.
+
+`kernel` is optional: leave it out for the default v86 adapter. [Kernels](/docs/kernels) covers adapters and their capabilities.
+
+## Boot in the browser
+
+```ts
+import { Inbash, v86Driver } from "inbash";
+
+const runtime = await Inbash.boot({
+  // SQLite on OPFS; the browser default
+  storage: "persistent",
+  memory: 128 * 1024 * 1024,
+  image: { url: "/image/manifest.json" },        // same-origin or CORS-enabled
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),   // copy of v86/build/v86.wasm
+});
+```
+
+Three things have to be reachable from the page.
+
+1. **The image.** `image: { url }` points at the image's `manifest.json`; kernel, initrd and BIOS paths resolve relative to it. Each artifact is checked against its sha256 and cached in OPFS. Pass `integrity` next to `url` for an SRI check on the manifest itself. Leave `image` out and the runtime fetches `https://cdn.jsdelivr.net/npm/@inbash/image@<version>/manifest.json`: the default image ships as the `@inbash/image` npm package at the `inbash` version you installed, and jsDelivr serves npm files with CORS headers (GitHub release downloads do not, so browsers cannot fetch them). Every artifact is still checked against its sha256. If that fetch fails (say, the version is not published yet), boot rejects with an error naming the URL and telling you to pass `options.image` or host the image. Self-hosting with `image: { url }` stays supported; the same files are attached to each GitHub release as a mirror. There is no environment override in browsers; `options.image` is the knob.
+2. **The v86 wasm.** Serve `node_modules/v86/build/v86.wasm` and pass its URL as `wasmUrl`. Relative URLs resolve against the page.
+3. **The two workers.** The runtime starts v86 and SQLite in dedicated workers with the literal form `new Worker(new URL("./v86.worker.js", import.meta.url), { type: "module" })`, and the same for `./db.worker.js`. Vite, webpack 5 and Next detect that form and bundle the worker for you. With any other bundler, emit `inbash/v86.worker` and `inbash/db.worker` as `v86.worker.js` and `db.worker.js` next to the chunk that contains the runtime. Our browser test also serves `sqlite3.wasm` from `@sqlite.org/sqlite-wasm` at the same path.
+
+The opfs-sahpool VFS needs no COOP/COEP headers.
+
+While it boots, the machine controller reports where it is. `detail.phase` moves through `fetching-image`, `booting` and `ready`; during the download `detail.image.bytesFetched` and `bytesTotal` grow.
+
+```ts
+import { create, v86Driver } from "inbash";
+
+const runtime = create({
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+});
+const stop = runtime.machine.observe((snap) => {
+  const { phase, image } = snap.detail;
+  console.log(phase, image.bytesFetched, image.bytesTotal);
+});
+await runtime.machine.start();
+stop();
+```
+
+`create` takes the same options as `boot` and opens nothing until `machine.start()`.
+
+## Run a command
+
+```ts
+import { sh } from "inbash";
+
+// a string becomes Script data
+const { stdout } = await runtime.exec("uname -a");
+
+const file = "/tmp/user's notes.txt";
+// the value is quoted, never parsed
+await runtime.exec(sh`echo hello > ${file}`);
+```
+
+A command runs as an unprivileged user with its own uid. Commands that need root opt in:
+
+```ts
+await runtime.exec("apk add curl jq sqlite", { trust: "app" });
+```
+
+See [security](/docs/security) for what each trust level can reach.
+
+`runtime.exec` returns a `Process`. Awaiting it gives an `ExecResult` on exit 0 and rejects with `ExecError` otherwise. The process is also a controller: `pause()` sends `SIGSTOP` to its process group. See [exec](/docs/exec).
+
+## Store a value
+
+```ts
+const flights = runtime.store("flights");
+// ttl in seconds
+await flights.set("LOS-LHR", { fares: [412, 455] }, { ttl: 300 });
+const value = await flights.get("LOS-LHR");
+```
+
+Values are JSON, kept in SQLite on the host, never in the guest. A guest process granted the namespace (`grants: { store: ["flights"] }`) reads the same row with `inbash store get flights LOS-LHR`. See [store](/docs/store).
+
+## Schedule a job
+
+```ts
+await runtime.cron.register({
+  id: "flight-search",
+  schedule: "*/5 * * * *",          // 5-field cron, UTC unless tz
+  command: "jq -c . /tmp/q.json",
+  // one coalesced run for fires missed while closed
+  catchUp: true,
+});
+```
+
+There is no crond in the guest. The tab's scheduler is the only clock, and the job row lives in SQLite. Nothing fires after the tab closes. See [cron](/docs/cron) and [the durable cron model](/docs/durable-cron).
+
+## Fetch through the gateway
+
+```ts
+runtime.net.setPolicy({ allow: ["self", "api.example.com"] });
+
+const res = await runtime.net.fetch("https://api.example.com/fares", {
+  cache: { ttl: 60 },
+});
+const fares = res.json<{ fares: number[] }>();
+```
+
+Every request, from your code or from the guest, goes through one host-side gateway with an allowlist. The default policy allows `self` only. The gateway is page JavaScript, so CORS applies to it like any `fetch`. See [net](/docs/net).
+
+## React
+
+`@inbash/react` holds the runtime outside React, one per scope, so StrictMode double mounts and quick remounts reuse the same machine.
+
+```tsx
+import {
+  ControllerVerbs,
+  InbashProvider,
+  useBoot,
+  useController,
+  useRuntime,
+} from "@inbash/react";
+import { v86Driver } from "inbash";
+import type { BootOptions, Process } from "inbash";
+import { useState } from "react";
+
+const options: BootOptions = {
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+};
+
+export function App() {
+  return (
+    <InbashProvider options={options} fallback={<p>booting…</p>}>
+      <Runner />
+    </InbashProvider>
+  );
+}
+
+function Runner() {
+  const runtime = useRuntime();
+  const [proc, setProc] = useState<Process | null>(null);
+  const snap = useController(proc);
+  return (
+    <>
+      <button onClick={() => setProc(runtime.exec("sleep 30; echo done"))}>run</button>
+      {proc && <ControllerVerbs controller={proc} />}
+      <p>{snap?.status}</p>
+    </>
+  );
+}
+```
+
+- `InbashProvider` boots on mount when given `options`, or uses a `runtime` you pass. It renders `fallback` until a runtime exists, which includes server rendering.
+- `useBoot(options)` is the hook underneath. It returns `{ runtime, machine, error }`: `runtime` is `null` until acquired, `machine` is the boot controller's snapshot (read `machine.detail.phase` for a progress bar), and `error` is set if `machine.start()` rejected. Pass `null` to boot nothing.
+- `useController(controller)` subscribes with `useSyncExternalStore(c.observe, c.inspect)`. It re-renders exactly when the snapshot's `rev` changes.
+- `ControllerVerbs` renders one button per supported verb, enabled exactly when the verb is legal now. A button's name is the verb; its `title` is the kind's meaning (`SIGSTOP`). It ships unstyled: `role="group"` with `data-kind`, `data-status` and `data-verb` attributes to style against.
+
+```tsx
+import { useBoot } from "@inbash/react";
+import { v86Driver } from "inbash";
+
+const opts = {
+  image: { url: "/image/manifest.json" },
+  kernel: v86Driver({ wasmUrl: "/v86.wasm" }),
+};
+
+export function BootBar() {
+  const { runtime, machine, error } = useBoot(opts);
+  if (error) return <p>boot failed: {String(error)}</p>;
+  const img = machine?.detail.image;
+  const phase = runtime ? machine?.detail.phase : "starting";
+  return <p>{phase} {img?.bytesFetched}/{img?.bytesTotal ?? "?"}</p>;
+}
+```
+
+`useBoot` reads its options once, on first render. Changing them later does not reboot.
+
+The package also exports `useMachine`, `useVerbs`, `useEvents`, `EventLog`, `ProcessOutput` and `useStoreKey`.
+
+## Shut down
+
+```ts
+await runtime.shutdown();   // machine.cancel(), then close SQLite and channels
+```
+
+Shutting down the machine cancels every live process: cancel cascades from the machine to its children.
