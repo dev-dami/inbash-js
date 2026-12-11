@@ -284,10 +284,10 @@ pick() {
   while [ $N -le $POOL ]; do
     qa= qi=; read -r qa qi < "$U/inb$N" 2>/dev/null
     if [ "$qa" = q ]; then
-      if ukill "inb$N"; then
+      # Subshell: ukill/ipcclean/sweep set globals (ck, cp, i, o, c, ...) that do_run reuses.
+      if ( ukill "inb$N" ) ; then
         case $qi in *[!a-z0-9]*|'') qi=-;; esac
-        ipcclean "$((10000 + N))"
-        ufind -user "$((10000 + N))"
+        ( ipcclean "$((10000 + N))"; ufind -user "$((10000 + N))" )
         umount -l "$C/$qi" 2>/dev/null; rm -rf "$C/$qi" "$S/$qi".*
         echo "$pi" > "$U/inb$N"; u=inb$N; return 0
       fi
