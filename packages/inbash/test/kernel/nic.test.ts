@@ -54,7 +54,10 @@ describe("NIC isolation of agent runs", () => {
     expect(await counter()).toBe(before);
   }, 60_000);
 
-  // Open: with a NIC device present at boot, guest RPC (`inbash ...`) hangs on this image, for app runs
-  // too and before eth0 is configured. Not caused by the isolation rules (RPC rides virtio-console).
-  it.todo("an agent `inbash fetch` still reaches the host gateway while a NIC is present");
+  it("an agent `inbash fetch` still reaches the host RPC while a NIC is present", async () => {
+    const before = fetches.length;
+    const r = await agent("inbash fetch http://example.test/x");
+    expect(r.stdout).toContain("granted-body");
+    expect(fetches.length).toBe(before + 1);
+  }, 20_000);
 });
