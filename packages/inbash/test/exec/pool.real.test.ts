@@ -45,7 +45,7 @@ async function plant(rt: Harness, content: (n: number) => string, count: number)
   const r = await rt.runtime.exec(lines, { trust: "app" });
   expect(r.exitCode).toBe(0);
 }
-const unplant = (rt: Harness): Promise<unknown> => rt.runtime.exec(`rm -f ${UID_DIR}/inb*`, { trust: "app", reject: false });
+const unplant = async (rt: Harness): Promise<unknown> => await rt.runtime.exec(`rm -f ${UID_DIR}/inb*`, { trust: "app", reject: false });
 
 describe("exec pool: real guest", () => {
   it("the guest image carries the pool (32 users)", async () => {

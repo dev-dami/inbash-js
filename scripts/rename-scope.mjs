@@ -27,6 +27,10 @@ const RULES = [
   [/\/\^inbash\\\//g, "/^@dev-dami\\/inbash\\/"],
 ];
 
+// Bare or quoted object keys named exactly `inbash`, only in files that map package specifiers.
+const SPECIFIER_MAPS = /^(docs\/scripts\/check-apis\.mjs)$/;
+const KEY_RULE = [/^(\s*)(?:"inbash"|'inbash'|inbash)(\s*:)/, '$1"@dev-dami/inbash"$2'];
+
 const files = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
 let changed = 0;
 for (const f of files) {
@@ -41,7 +45,7 @@ for (const f of files) {
   }
   const out = text
     .split("\n")
-    .map((line) => (SKIP_LINE.test(line) ? line : RULES.reduce((l, [re, to]) => l.replace(re, to), line)))
+    .map((line) => (SKIP_LINE.test(line) ? line : (SPECIFIER_MAPS.test(f) ? [...RULES, KEY_RULE] : RULES).reduce((l, [re, to]) => l.replace(re, to), line)))
     .join("\n");
   if (out === text) continue;
   changed++;
