@@ -82,7 +82,7 @@ try {
       truncated: cut(".f-carrier .name, .opt-label, .pipe .p-text, .l-what, .l-type, .device-machine, .device-note, .f-seller, .fares-head span"),
       ledgerKeysCut: cut(".l-key").length,
       wrappedNames: wrapped(".f-carrier .name, .opt-label, .f-times"),
-      ledger: box ? { top: Math.round(boxTop), height: box.clientHeight, rows: rows.length, rowsVisible: rows.filter((r) => r.getBoundingClientRect().bottom <= edge + 0.5).length, straddlingEdge: straddle } : null,
+      ledger: box ? { scrollTop: box.scrollTop, scrollHeight: box.scrollHeight, top: Math.round(boxTop), height: box.clientHeight, rows: rows.length, rowsVisible: rows.filter((r) => r.getBoundingClientRect().bottom <= edge + 0.5).length, straddlingEdge: straddle } : null,
       appRows: [...document.querySelectorAll('.lrow[data-src="app"]')].map((r) => r.textContent.replace(/\s+/g, " ").trim()).slice(0, 3),
       panel: rect("section.device"),
       storeInView: sr ? sr.top >= 0 && sr.top < innerHeight - 40 : false,

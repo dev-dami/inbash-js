@@ -11,6 +11,8 @@ Paths are absolute guest paths. Every call runs as root in the guest, so it sees
 const fs = runtime.fs;
 ```
 
+<div className="ib-fs">
+
 | method | signature | returns |
 |---|---|---|
 | `readFile` | `(path, { encoding? })` | `Uint8Array`, or `string` with `encoding: "utf8"` |
@@ -21,6 +23,8 @@ const fs = runtime.fs;
 | `rename` | `(from, to)` | `void` |
 | `rm` | `(path, { recursive?, force? })` | `void` |
 | `watch` | `(path, (event) => void, { recursive? })` | `stop()`, with a `ready` promise |
+
+</div>
 
 ## Reading
 
