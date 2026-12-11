@@ -833,11 +833,19 @@ pre {
     white-space: normal;
     overflow-wrap: break-word;
   }
-  .prose .ib-plain th:first-child {
+  .prose .ib-plain table:not(:has(th:nth-child(3))) th:first-child {
     width: 44%;
   }
-  .prose .ib-plain th:last-child {
+  .prose .ib-plain table:not(:has(th:nth-child(3))) th:last-child {
     width: 56%;
+  }
+  /* three columns (storage quotas): 20 / 40 / 40 so the middle one is not crushed */
+  .prose .ib-plain table:has(th:nth-child(3)) th:first-child {
+    width: 20%;
+  }
+  .prose .ib-plain table:has(th:nth-child(3)) th:nth-child(2),
+  .prose .ib-plain table:has(th:nth-child(3)) th:last-child {
+    width: 40%;
   }
 }
 .prose td .ib-status {
