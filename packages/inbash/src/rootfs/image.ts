@@ -27,6 +27,8 @@ export interface ImageManifest {
   readonly packages: readonly string[];
   /** Smallest legal guest RAM: 64 MiB + initrd bytes, rounded up to 16 MiB. */
   readonly minMemoryBytes: number;
+  /** Agent-trust pool users baked into the guest (INBASH_UID_POOL). Absent (older images): 16. */
+  readonly uidPool?: number;
   /** Optional published golden snapshot per (memory, network) so first visit skips the cold boot. */
   readonly snapshots?: readonly { readonly key: string; readonly artifact: Artifact }[];
 }

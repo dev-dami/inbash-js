@@ -31,6 +31,7 @@ import { ControllerMachine } from "../../core/machine.ts";
 import type { PendingEvent, StateWriter } from "../../core/state.ts";
 import type { Guest, GuestExit, SpawnHandle } from "../../kernel/guest.ts";
 import { PID_WAIT_MS } from "../machine/gate.ts";
+import { DEFAULT_QUEUE_TIMEOUT_MS, PoolWaitError, quarantinedOf, type Slot, type UidPool } from "./pool.ts";
 import { ExecError, type ExecResult, type Process } from "../process.ts";
 
 export const PROCESS_CAPS: Caps<"process"> = { start: "spawn", pause: "SIGSTOP", resume: "SIGCONT", cancel: "SIGTERM-then-SIGKILL" };
@@ -53,6 +54,8 @@ export interface ProcessInit {
   readonly maxBuffer?: number;
   readonly graceMs?: number;
   readonly timeoutMs?: number;
+  /** Agent trust: how long to wait for a free pool uid before failing `pool_exhausted`. Default DEFAULT_QUEUE_TIMEOUT_MS. */
+  readonly queueTimeoutMs?: number;
 }
 
 export interface ProcessDeps {
@@ -61,6 +64,10 @@ export interface ProcessDeps {
   readonly now: () => number;
   /** The kernel's process caps (`processCaps(adapter.caps)`). Default PROCESS_CAPS (v86). */
   readonly caps?: Caps<"process">;
+  /** The agent-trust uid pool. Absent: no queueing (app trust never uses it). */
+  readonly pool?: UidPool;
+  /** First wait before re-sending a RUN the guest bounced for want of a uid (doubles, capped at 1 s). Default 50. */
+  readonly retryMs?: number;
 }
 
 interface Capture {
@@ -95,6 +102,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   readonly #maxBuffer: number;
   readonly #graceMs: number;
   readonly #timeoutMs: number | undefined;
+  readonly #queueTimeoutMs: number;
   readonly #listeners = new Set<OutputListener>();
   readonly #out: Record<Stream, Capture> = { stdout: capture(), stderr: capture() };
   readonly #result: Promise<ExecResult>;
@@ -106,6 +114,9 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   #timedOut = false;
   #killTimer: ReturnType<typeof setTimeout> | null = null;
   #timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  #slot: Slot | null = null;
+  /** Aborts the wait for a pool uid when the process settles by other means (down, fail). */
+  #waiting: AbortController | null = null;
 
   constructor(deps: ProcessDeps, init: ProcessInit) {
     super(deps.state, {
@@ -125,6 +136,7 @@ export class ProcessController extends ControllerMachine<"process"> implements P
     this.#maxBuffer = init.maxBuffer ?? DEFAULT_MAX_BUFFER;
     this.#graceMs = init.graceMs ?? DEFAULT_GRACE_MS;
     this.#timeoutMs = init.timeoutMs;
+    this.#queueTimeoutMs = init.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS;
     this.#result = new Promise<ExecResult>((resolve) => (this.#settleResult = resolve));
     this.output = (listener) => {
       this.#listeners.add(listener);
@@ -174,19 +186,115 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   }
 
   async #spawn(signal: AbortSignal): Promise<void> {
+    const pool = this.#trust === "agent" ? this.#deps.pool : undefined;
+    const t0 = Date.now();
+    let attempt = 0;
+    let head = false;
+    for (;;) {
+      // Agent trust: hold a pool uid for the whole run; a RUN the guest bounces goes back to the head of the queue.
+      if (pool !== undefined) {
+        const slot = await this.#acquire(pool, signal, t0, head);
+        if (slot === null) return;
+        this.#slot = slot;
+      }
+      const quarantined = await this.#attempt(signal);
+      if (quarantined === null) return;
+      pool?.setQuarantined(quarantined);
+      this.#slot?.release();
+      this.#slot = null;
+      this.#handle = null;
+      this.#startedAt = null;
+      if (this.#timeoutTimer !== null) clearTimeout(this.#timeoutTimer);
+      this.#timeoutTimer = null;
+      head = true;
+      // The guest keeps bouncing the RUN: the queue deadline covers these retries too.
+      const left = this.#queueTimeoutMs - (Date.now() - t0);
+      if (left <= 0) {
+        this.#end(null, { name: "ControllerError", code: "pool_exhausted", message: `no free pool user for ${this.id} within ${this.#queueTimeoutMs}ms` }, {}, []);
+        return;
+      }
+      const backoff = Math.min(1000, left, (this.#deps.retryMs ?? 50) * 2 ** Math.min(attempt++, 10));
+      if (!(await this.#sleep(backoff, signal))) return;
+    }
+  }
+
+  /** Wait for a pool slot. null: the wait ended without one (timed out, or already settled) and is recorded. */
+  async #acquire(pool: UidPool, signal: AbortSignal, t0: number, head: boolean): Promise<Slot | null> {
+    const remaining = Math.max(0, this.#queueTimeoutMs - (Date.now() - t0));
+    const waiting = new AbortController();
+    this.#waiting = waiting;
+    const abort = (): void => waiting.abort(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    const ticket = pool.enter({ signal: waiting.signal, timeoutMs: remaining, head });
+    const queuedAt = this.#deps.now();
+    if (ticket.queued !== null) {
+      this.update({}, [{ type: "process.queued", data: { ...ticket.queued, pool: pool.info() } }]);
+    }
+    const dequeued = (outcome: "acquired" | "cancelled" | "timeout"): void => {
+      if (ticket.queued !== null) this.update({}, [{ type: "process.dequeued", data: { waitedMs: Math.max(0, this.#deps.now() - queuedAt), outcome } }]);
+    };
+    try {
+      const slot = await ticket.slot;
+      if (this.#settled) {
+        slot.release();
+        return null;
+      }
+      dequeued("acquired");
+      return slot;
+    } catch (error) {
+      if (error instanceof PoolWaitError && error.kind === "timeout") {
+        dequeued("timeout");
+        this.#end(null, { name: "ControllerError", code: "pool_exhausted", message: `no free pool user for ${this.id} within ${this.#queueTimeoutMs}ms` }, {}, []);
+        return null;
+      }
+      dequeued("cancelled");
+      if (signal.aborted) throw signal.reason;
+      return null;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (this.#waiting === waiting) this.#waiting = null;
+    }
+  }
+
+  /** Abortable delay; false when the process settled meanwhile. Throws the start's abort reason. */
+  async #sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+    await new Promise<void>((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener("abort", done, { once: true });
+    });
+    if (signal.aborted) throw signal.reason;
+    return !this.#settled;
+  }
+
+  /**
+   * One RUN. Returns null when it is settled or running (the normal path), or the
+   * guest's quarantined count when it answered "no free user": the caller retries.
+   */
+  async #attempt(signal: AbortSignal): Promise<number | null> {
     let handle: SpawnHandle;
     try {
       handle = this.#deps.guest.spawn({ id: this.guestId, command: this.#command, trust: this.#trust });
     } catch (error) {
       this.#end(null, { ...serializeError(error), code: "spawn" }, {}, []);
-      return;
+      return null;
     }
     this.#handle = handle;
     this.#startedAt = this.#deps.now();
+    let bounced: number | null = null;
+    const retrying = this.#deps.pool !== undefined && this.#trust === "agent";
     handle.onOutput((stream, bytes) => this.#onOutput(stream, bytes));
     handle.exit.then(
       (exit) => this.#onExit(exit),
-      (error: unknown) => this.#end(null, { ...serializeError(error), code: "spawn" }, {}, []),
+      (error: unknown) => {
+        if (retrying && quarantinedOf(error) !== null) return;
+        this.#end(null, { ...serializeError(error), code: "spawn" }, {}, []);
+      },
     );
     if (this.#timeoutMs !== undefined) {
       this.#timeoutTimer = setTimeout(() => {
@@ -206,12 +314,17 @@ export class ProcessController extends ControllerMachine<"process"> implements P
         signal.removeEventListener("abort", aborted);
         resolve(value);
       };
-      handle.pid.then(done, () => done(null));
+      handle.pid.then(done, (error: unknown) => {
+        bounced = retrying ? quarantinedOf(error) : null;
+        done(null);
+      });
       void this.#result.then(() => done(null));
     });
+    if (bounced !== null) return bounced;
     if (pid !== null && !this.#settled) {
       this.update({ detail: { ...this.inspect().detail, pid, startedAt: this.#startedAt } }, [{ type: "process.spawned", data: { pid } }]);
     }
+    return null;
   }
 
   /** SIG to the process group; commits `process.signalled` once the guest acknowledged it (even after the exit it caused). */
@@ -308,6 +421,9 @@ export class ProcessController extends ControllerMachine<"process"> implements P
   #end(exit: GuestExit | null, error: SerializedError | null, patch: Partial<ProcessDetail>, events: readonly PendingEvent[]): void {
     if (this.#settled) return;
     this.#settled = true;
+    this.#waiting?.abort();
+    this.#slot?.release();
+    this.#slot = null;
     if (this.#killTimer !== null) clearTimeout(this.#killTimer);
     if (this.#timeoutTimer !== null) clearTimeout(this.#timeoutTimer);
     const now = this.#deps.now();

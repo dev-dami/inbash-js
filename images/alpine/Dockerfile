@@ -35,6 +35,7 @@ RUN apk add --no-cache linux-virt=$PIN_LINUX_VIRT kmod=$PIN_KMOD && cp /boot/vml
 # Stage 2: the guest rootfs. Base alpine = busybox + apk-tools + musl.
 FROM --platform=linux/386 ${I386_ALPINE} AS rootfs
 ARG PIN_CURL PIN_JQ PIN_SQLITE
+ARG INBASH_UID_POOL=32
 RUN apk add curl=$PIN_CURL jq=$PIN_JQ sqlite=$PIN_SQLITE && apk info -v | sort > /etc/inbash-packages
 COPY inittab /etc/inittab
 COPY inbashd /usr/sbin/inbashd
@@ -45,8 +46,9 @@ RUN chmod 755 /usr/sbin/inbashd /usr/bin/inbash && \
     echo localhost > /etc/hostname && \
     ln -s /sbin/init /init && \
     sed -i 's/^root:[^:]*:/root:!:/' /etc/shadow && grep -q '^root:!:' /etc/shadow && \
-    for i in $(seq 1 16); do \
+    for i in $(seq 1 $INBASH_UID_POOL); do \
       addgroup -g $((10000 + i)) inb$i && adduser -D -H -h /tmp -s /bin/sh -u $((10000 + i)) -G inb$i inb$i; done && \
+    echo $INBASH_UID_POOL > /etc/inbash-uidpool && \
     find / -xdev -perm -4000 -type f -exec chmod u-s {} + && \
     find / -xdev -perm -2000 -type f -exec chmod g-s {} + && \
     test -z "$(find / -xdev -perm /6000 -type f)" && \

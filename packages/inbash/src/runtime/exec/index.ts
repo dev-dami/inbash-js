@@ -42,16 +42,18 @@
 import { toCommand } from "../../core/command.ts";
 import type { CommandInput } from "../../core/command.ts";
 import { ControllerError, isTerminal, serializeError } from "../../core/controller.ts";
-import type { Caps, ControllerId, Listener, Snapshot, Unsubscribe } from "../../core/controller.ts";
+import type { Caps, ControllerId, Listener, PoolInfo, Snapshot, Unsubscribe } from "../../core/controller.ts";
 import { DEFAULT_TRUST, envelope, isGrants } from "../../core/ops.ts";
 import type { Dispatch, ExecSpec, Grants, OpHandlers, Trust } from "../../core/ops.ts";
 import type { StateWriter } from "../../core/state.ts";
 import type { Guest, GuestRpc, GuestRpcCall, GuestRpcResult } from "../../kernel/guest.ts";
 import type { ExecController, ExecOptions, Process } from "../process.ts";
 import { ProcessController } from "./process.ts";
+import { DEFAULT_POOL_SIZE, UidPool } from "./pool.ts";
 
 export { ProcessController, PROCESS_CAPS, DEFAULT_GRACE_MS, DEFAULT_MAX_BUFFER } from "./process.ts";
 export type { ProcessInit, ProcessDeps } from "./process.ts";
+export { UidPool, PoolWaitError, DEFAULT_POOL_SIZE, DEFAULT_QUEUE_TIMEOUT_MS } from "./pool.ts";
 
 /**
  * Who made a guest RPC, from the host spawn table (never from the frame). `grants` is
@@ -81,6 +83,8 @@ export interface ExecRuntimeOptions {
   readonly id?: () => string;
   /** Caps for each new process, read at exec() time (the kernel's `processCaps`). Default PROCESS_CAPS. */
   readonly caps?: () => Caps<"process">;
+  /** The agent-trust uid pool (§11). `size` default 16 until the machine reads the image's; `retryMs` is the first retry wait after a guest "no free user". */
+  readonly pool?: { readonly size?: number; readonly retryMs?: number };
 }
 
 export interface ExecRuntime {
@@ -92,6 +96,12 @@ export interface ExecRuntime {
   readonly machineDown: (message?: string) => void;
   /** The machine is back (restore finished): exec() works again. */
   readonly machineUp: () => void;
+  /** Resize the agent-trust uid pool (the machine calls it with the image's `uidPool`). Waiters are woken if it grew. */
+  readonly setPool: (size: number) => PoolInfo;
+  /** The pool right now. */
+  readonly pool: () => PoolInfo;
+  /** Called when the pool's size or the guest's quarantined count changes. */
+  readonly onPool: (listener: (info: PoolInfo) => void) => Unsubscribe;
   /** Detach the RPC router. */
   readonly dispose: () => void;
 }
@@ -114,6 +124,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   const now = options.now ?? Date.now;
   const nextId = options.id ?? guestId;
   const processes = new Map<ControllerId<"process">, ProcessController>();
+  const pool = new UidPool(options.pool?.size ?? DEFAULT_POOL_SIZE);
   /** The host spawn table: guest id -> caller, for every process not yet settled. */
   const spawns = new Map<string, RpcCaller>();
   /** Controllers built by exec() whose envelope has not reached the handler yet. */
@@ -140,7 +151,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     const trust = spec.trust ?? DEFAULT_TRUST;
     const grants = trust === "agent" && spec.grants !== undefined ? freezeGrants(spec.grants) : NO_GRANTS;
     const proc = new ProcessController(
-      { state, guest, now, ...(options.caps === undefined ? {} : { caps: options.caps() }) },
+      { state, guest, now, pool, ...(options.pool?.retryMs === undefined ? {} : { retryMs: options.pool.retryMs }), ...(options.caps === undefined ? {} : { caps: options.caps() }) },
       {
         guestId: nextId(),
         command: spec.command,
@@ -151,6 +162,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
         ...(spec.maxBuffer !== undefined && { maxBuffer: spec.maxBuffer }),
         ...(spec.graceMs !== undefined && { graceMs: spec.graceMs }),
         ...(spec.timeoutMs !== undefined && { timeoutMs: spec.timeoutMs }),
+        ...(spec.queueTimeoutMs !== undefined && { queueTimeoutMs: spec.queueTimeoutMs }),
       },
     );
     prune();
@@ -237,10 +249,14 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
   return {
     exec: controller,
     handlers: { exec },
+    setPool: (size) => pool.setSize(size),
+    pool: () => pool.info(),
+    onPool: (listener) => pool.onChange(listener),
     async reap() {
       // The guest stays up: only exec() calls made while REAP is in flight fail machine-down.
       reaping = true;
       for (const p of all()) p.down("the guest was reaped");
+      pool.clearQuarantine();
       try {
         await guest.reap();
       } finally {
@@ -253,6 +269,7 @@ export function createExecRuntime(options: ExecRuntimeOptions): ExecRuntime {
     },
     machineUp() {
       down = false;
+      pool.clearQuarantine();
     },
     dispose() {
       offRpc();

@@ -47,6 +47,9 @@ const harness = (kernel: KernelSource | undefined, snapshots?: MachineSnapshots)
     exec: {
       machineUp: () => void order.push("exec.machineUp"),
       machineDown: () => void order.push("exec.machineDown"),
+      setPool: (size) => ({ size, free: size, quarantined: 0 }),
+      pool: () => ({ size: 16, free: 16, quarantined: 0 }),
+      onPool: () => () => {},
     },
     cron: {
       open: async () => void order.push("cron.open"),

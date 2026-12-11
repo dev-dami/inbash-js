@@ -42,6 +42,8 @@ export interface ExecSpec {
   readonly command: Command;
   /** Kill (TERM then KILL) after this many ms. Default none. */
   readonly timeoutMs?: number;
+  /** Agent trust only: fail with code `pool_exhausted` after waiting this long for a free pool uid. Default 60000. */
+  readonly queueTimeoutMs?: number;
   /** Default true: non-zero exit makes the process `failed` and the thenable reject with ExecError. */
   readonly reject?: boolean;
   /** Per-stream capture cap for the ExecResult. Default 1 MiB; events are not capped. */
@@ -278,6 +280,7 @@ const OPS: { readonly [N in OpName]: Readonly<Record<string, Check>> } = {
       fields(v, "exec spec", {
         command: isCommand,
         "timeoutMs?": ms,
+        "queueTimeoutMs?": ms,
         "reject?": bool,
         "maxBuffer?": int,
         "graceMs?": ms,
