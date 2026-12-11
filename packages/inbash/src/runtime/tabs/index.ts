@@ -183,6 +183,8 @@ export function createTabbed(options: BootOptions, makeLeader: (options: BootOpt
     (closing ??= (async () => {
       waitLock.abort();
       const running = started;
+      // A follower still waiting for a welcome would hold `started` open forever: close it first.
+      if (running !== null) follower?.close();
       if (running !== null) await running.catch(() => undefined);
       // Flush first (the runtime's own shutdown drains the persist chain), then release the lock.
       if (promoting !== null) await promoting.catch(() => undefined);

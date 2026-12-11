@@ -58,7 +58,6 @@ export interface FsApi {
   readonly mkdir: (path: string, options?: { readonly recursive?: boolean; readonly mode?: number }) => Promise<void>;
   readonly rm: (path: string, options?: { readonly recursive?: boolean; readonly force?: boolean }) => Promise<void>;
   readonly rename: (from: string, to: string) => Promise<void>;
-  /** Non-recursive (see the file header). */
   /**
    * Non-recursive unless `recursive` (see the file header). The returned function stops the
    * watch; its `ready` promise resolves once inotifyd is armed, so a change made after

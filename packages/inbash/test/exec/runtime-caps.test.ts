@@ -107,9 +107,12 @@ describe("runtime: capabilities drive behaviour", () => {
     await rt2.shutdown();
   });
 
-  it("a failed restore cold-boots on a fresh adapter from the factory", async () => {
+  it.each([
+    ["a failed restore (retried once, then rejected)", () => new KernelError("state-mismatch", "broken snapshot"), 3],
+    ["a restore timeout (blob kept, no retry)", () => new KernelError("boot-timeout", "handshake timed out"), 2],
+  ])("%s cold-boots on a fresh adapter from the factory", async (_name, failure, minAdapters) => {
     // Own scope; seed a golden snapshot first so the restore path is actually taken.
-    const ownScope = `${scope}-restore`;
+    const ownScope = `${scope}-restore-${minAdapters}`;
     const seed = testAdapter();
     const seedRt = create({ kernel: () => seed, image: { dir }, storage: "memory", scope: ownScope });
     await seedRt.machine.start();
@@ -122,9 +125,8 @@ describe("runtime: capabilities drive behaviour", () => {
       kernel: () => {
         const a = testAdapter();
         a.script(script("echo hi"), { stdout: "hi\n" });
-        if (made.length === 0) {
-          Object.assign(a, { restore: async () => Promise.reject(new KernelError("state-mismatch", "broken snapshot")) });
-        }
+        // Every restore fails, so the retry (a fresh adapter too) fails and the boot ends up cold.
+        Object.assign(a, { restore: async () => Promise.reject(failure()) });
         made.push(a);
         return a;
       },
@@ -134,9 +136,10 @@ describe("runtime: capabilities drive behaviour", () => {
     });
     await rt.machine.start();
     expect(rt.machine.inspect().status).toBe("running");
-    expect(made.length).toBeGreaterThanOrEqual(2);
-    expect(made[0]!.calls().boot).toBe(0);
-    expect(made[0]!.calls().destroy).toBe(1);
+    expect(made.length).toBeGreaterThanOrEqual(minAdapters);
+    // A v86 that failed a restore is in an unknown state: every failed adapter is destroyed, never booted,
+    // and the cold boot happens on the last, fresh one.
+    for (const failed of made.slice(0, -1)) expect(failed.calls()).toMatchObject({ boot: 0, destroy: 1 });
     expect(made.at(-1)!.calls().boot).toBe(1);
     expect(await rt.exec("echo hi")).toMatchObject({ stdout: "hi\n", exitCode: 0 });
     await rt.shutdown();
