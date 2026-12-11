@@ -166,6 +166,7 @@ export class MachineController extends ControllerMachine<"machine"> {
         if (snaps !== null) {
           const key = await snaps.store.key(keyParts(image.manifest, adapter.name, deps.memoryBytes, deps.network.mode));
           this.#key = key;
+          let retried: string | null = null;
           for (;;) {
             const best = await snaps.store.loadBest(key, snaps.mode).catch((error: unknown) => {
               deps.onError(error);
@@ -187,6 +188,16 @@ export class MachineController extends ControllerMachine<"machine"> {
             } catch (error) {
               if (signal.aborted) throw error;
               const reason = `restore failed: ${reasonOf(error)}`;
+              // One retry on the same blob before rejecting it: rejecting deletes the snapshot, and a
+              // restore that only missed its handshake window on a loaded box would cost the user their disk.
+              if (retried !== best.info.file) {
+                retried = best.info.file;
+                deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${reasonOf(error)}); retrying once`));
+                this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: best.info.kind, reason: `${reason} (retrying once)` } }, `${best.info.kind} snapshot ${reason}; retrying once`);
+                await this.#teardown();
+                adapter = await this.#newAdapter();
+                continue;
+              }
               deps.onError(new Error(`inbash: ${best.info.kind} snapshot failed to restore (${reasonOf(error)}); trying the next`));
               this.#phase("restoring", { image: imageDetail, restoreFallback: { candidate: best.info.kind, reason } }, `${best.info.kind} snapshot ${reason}; trying the next`);
               await snaps.store.reject(best.info).catch(deps.onError);

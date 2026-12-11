@@ -77,7 +77,9 @@ jobs:
         timeout-minutes: 10
       - run: pnpm --filter @dev-dami/inbash exec vitest run --project e2e
         timeout-minutes: 15
-      - run: pnpm --filter @dev-dami/inbash exec vitest run --project snapshot
+      # Three runs back to back: the visibility-save restore flaked once in a few full-matrix runs (issue #11);
+      # a failure prints restoreFallback, saveError and the slot index (test/snapshot/boot.test.ts).
+      - run: for i in 1 2 3; do pnpm --filter @dev-dami/inbash exec vitest run --project snapshot || exit 1; done
         timeout-minutes: 15
 
   browser:
