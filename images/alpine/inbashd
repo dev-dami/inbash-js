@@ -44,7 +44,7 @@ P=$D/p
 R=$D/rpc
 F=$D/out.fifo
 H=/dev/hvc0
-B=/dev/vport0p1
+B=/dev/vport0p1   # resolved after virtio_console loads: with a NIC the console is vport1pN, not vport0pN
 B2=/dev/vport0p2
 Q=$D/rpcq.fifo
 MAX=8388608   # RPC request/reply limit (MAX_RPC_BYTES)
@@ -95,6 +95,11 @@ echo +pids > "$G/cgroup.subtree_control"
 set --; N=1; while [ $N -le $POOL ]; do set -- "$@" "$G/inb$N"; N=$((N + 1)); done
 mkdir -p "$@"; for x; do echo 128 > "$x/pids.max"; done; set --
 modprobe virtio_pci; modprobe virtio_console
+# The virtio device index depends on PCI order (a NIC at boot takes virtio0), so find the console's port 1
+# by glob. Never open a guessed path: `exec 8<>` on a missing /dev node would create a plain file.
+i=0; while [ $i -lt 250 ]; do for B in /dev/vport*p1; do [ -c "$B" ] && break 2; done; sleep 0.02; i=$((i+1)); done
+[ -c "$B" ] || B=/dev/vport0p1
+B2=${B%p1}p2
 i=0; while [ ! -c "$H" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
 exec 5<>"$H"; stty raw -echo <&5
 i=0; while [ ! -c "$B" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done
