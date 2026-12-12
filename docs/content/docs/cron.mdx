@@ -5,7 +5,7 @@ description: Recurring execution with durable state in SQLite. The tab that owns
 
 `runtime.cron.register(spec)` stores a job in SQLite and arms it. A job is a `Controller<"job">`: you pause, resume and cancel it like any other controller, and each fire starts a [process](/docs/exec) whose parent is `job:<id>`.
 
-There is no `crond` in the guest. The scheduler runs on the host, in the one tab that owns the scope, and it is the only clock. Today one tab owns a scope; multi-tab leader election is designed but not built (see [one tab per scope](/docs/browser-limits#one-tab-per-scope)). What happens to fires that came due while the tab was closed is on [durable cron](/docs/durable-cron).
+There is no `crond` in the guest. The scheduler runs on the host, in the one tab that owns the scope, and it is the only clock. With [`tabs: "leader"`](/docs/browser-limits#tabs-per-scope), the elected tab runs the scheduler for all tabs in the scope. [Durable cron](/docs/durable-cron) explains how to catch up on missed runs.
 
 ## Registering a job
 

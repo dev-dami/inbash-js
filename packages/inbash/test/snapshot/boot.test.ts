@@ -116,7 +116,11 @@ async function seed(withProcs: boolean): Promise<Seeded> {
   // Wait for the golden write (idle time after the cold boot).
   await until(async () => ((await sc.store.list()).some((i) => i.kind === "golden") ? true : undefined), 60_000, "golden snapshot");
   if (withProcs) {
-    oldPids = (await sleeps(first)).map(([pid]) => pid!);
+    // Cron claims the run before the guest starts its process. Wait for both PIDs in one ps listing.
+    oldPids = await until(async () => {
+      const rows = await sleeps(first);
+      return rows.length >= 2 ? rows.map(([pid]) => pid!) : undefined;
+    }, 20_000, "both sleep processes to appear in the guest");
     expect(oldPids.length).toBe(2);
   }
   tab.kill();

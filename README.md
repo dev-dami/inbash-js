@@ -1,15 +1,60 @@
 # Inbash
 
-Inbash is a local-first compute runtime for web applications that run agents. It boots an emulated Alpine Linux machine (v86, i386) in a browser tab or in Node, and exposes four primitives on one `Runtime`: `exec` (real Linux processes), `cron` (durable schedules), `store` (a SQLite key-value store) and `net` (an allowlisted fetch gateway). Each running thing is a controller with the same contract, and every change is one line in one ordered event stream. Agent code runs as an unprivileged user and reaches the host only through grants you pass per run.
+[![CI](https://github.com/dev-dami/inbash-js/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dev-dami/inbash-js/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/dev-dami/inbash-js)](https://github.com/dev-dami/inbash-js/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Packages
+**Run Linux commands in a browser tab or Node.js.** Inbash boots Alpine Linux with v86 and gives your JavaScript app a shell, a SQLite store, a scheduler and a network gateway.
 
-| package | what | version |
-|---|---|---|
-| [`@dev-dami/inbash`](packages/inbash) | the runtime, command helpers, a reference cron-report server, test helpers | 0.1.0 |
-| [`@dev-dami/inbash-react`](packages/react) | hooks and headless components over a runtime | 0.1.0 |
+Give an agent a workspace on the user's device. Let it run a script, save the result and refresh it on a schedule. Your app chooses which stores and hosts each run can access and follows the work through one ordered event stream.
 
-## Install
+[Browser setup](docs/content/docs/index.mdx#boot-in-the-browser) · [React hooks](docs/content/docs/index.mdx#react) · [Flight tracker example](examples/flyaux) · [Contributing](CONTRIBUTING.md)
+
+## Run a command and read its result
+
+Here the guest writes its kernel name to SQLite. JavaScript reads it back through the same runtime.
+
+```js
+import { Inbash } from "@dev-dami/inbash";
+
+const runtime = await Inbash.boot({ image: { dir: "images/alpine/dist" } });
+try {
+  await runtime.exec("uname -s | inbash store set demo kernel", {
+    grants: { store: ["demo"] },
+  });
+  console.log(await runtime.store("demo").get("kernel"));
+} finally {
+  await runtime.shutdown();
+}
+```
+
+### Try it from source
+
+With Node 24, pnpm and the GitHub CLI, run the [example](packages/inbash/examples/quickstart.mjs) from a fresh checkout. The release includes the kernel, initrd, BIOS files and manifest.
+
+```sh
+git clone https://github.com/dev-dami/inbash-js.git
+cd inbash-js
+pnpm install --frozen-lockfile
+pnpm --filter @dev-dami/inbash build
+gh release download v0.1.0 -D images/alpine/dist -p manifest.json -p vmlinuz -p initrd.gz -p '*.bin' -p SHA256SUMS
+(cd images/alpine/dist && sha256sum -c SHA256SUMS)
+node packages/inbash/examples/quickstart.mjs
+```
+
+The example prints `Linux` and shuts down the machine.
+
+## Build with Inbash
+
+| What you want to do | Where to start |
+| --- | --- |
+| Stream command output, cancel a process or move files into the guest | [Exec](docs/content/docs/exec.mdx) · [Files](docs/content/docs/fs.mdx) |
+| Save JSON in SQLite and watch a key for changes | [Store](docs/content/docs/store.mdx) |
+| Schedule jobs and catch up on the next visit | [Cron](docs/content/docs/cron.mdx) · [Durable jobs](docs/content/docs/durable-cron.mdx) |
+| Grant a run access to specific hosts and stores | [Network](docs/content/docs/net.mdx) · [Security](docs/content/docs/security.mdx) |
+| Share one machine across tabs and track its lifecycle | [Tabs and performance](docs/content/docs/browser-limits.mdx) · [Controllers](docs/content/docs/controllers.mdx) |
+
+## Install in your app
 
 GitHub Packages hosts these packages, and it asks for a token even to install a public package. Create a personal access token (classic) with `read:packages`, export it as `GITHUB_TOKEN`, and add a `.npmrc` next to your `package.json`:
 
@@ -27,44 +72,9 @@ pnpm add @dev-dami/inbash-react react   # optional
 
 ESM only. Node 22 or later, or a modern browser with a bundler.
 
-## Quick start
+Use the [getting started guide](docs/content/docs/index.mdx) to serve the image and WebAssembly files in a browser or select a local image in Node.
 
-```ts
-import { Inbash, sh, v86Driver } from "@dev-dami/inbash";
-
-// Node. In a browser pass image: { url } and v86Driver({ wasmUrl }) instead.
-const runtime = await Inbash.boot({ storage: "memory", image: { dir: "images/alpine/dist" }, kernel: v86Driver() });
-
-// an agent run: unprivileged, and it reaches nothing unless granted
-const route = "LOS-LHR";
-runtime.net.setPolicy({ allow: ["self"], guest: ["api.example.com"] });
-await runtime.exec(sh`inbash fetch https://api.example.com/fares/${route} > $TMPDIR/r.json && inbash store set flights ${route} < $TMPDIR/r.json`, {
-  grants: { store: ["flights"], net: ["https://api.example.com"] },
-});
-
-// your own setup code runs as root with trust: "app"
-await runtime.exec("apk add curl jq sqlite", { trust: "app" });
-
-console.log(await runtime.store("flights").get(route));
-await runtime.shutdown();
-```
-
-The image is not bundled. Build it with `images/alpine/build.sh` or serve your own; see the [getting started guide](docs/content/docs/index.mdx) for the browser setup (image URL, v86 wasm, workers).
-
-## Docs
-
-The pages live in [`docs/content/docs`](docs/content/docs):
-[getting started](docs/content/docs/index.mdx), [exec](docs/content/docs/exec.mdx), [cron](docs/content/docs/cron.mdx), [store](docs/content/docs/store.mdx), [net](docs/content/docs/net.mdx), [security](docs/content/docs/security.mdx), [fs](docs/content/docs/fs.mdx), [controllers](docs/content/docs/controllers.mdx), [kernels](docs/content/docs/kernels.mdx), [durable cron](docs/content/docs/durable-cron.mdx), [browser limits](docs/content/docs/browser-limits.mdx). [ARCHITECTURE.md](ARCHITECTURE.md) has the design.
-
-## Limits
-
-- Closing the tab stops the machine. Cron fires only while a tab is open; missed fires can catch up on the next visit.
-- One tab per storage scope today ([#2](https://github.com/dev-dami/inbash-js/issues/2)).
-- The guest is emulated i386 and slow. Cold boot in Node is 8-11 s; snapshot restore is about 1.5 s.
-- Guest network card modes can bypass grants for agent runs ([#3](https://github.com/dev-dami/inbash-js/issues/3)); the default has no NIC.
-- The default image is served from GitHub Pages (`https://dev-dami.github.io/inbash-js/image/v<version>/manifest.json`, with CORS), which works once the repository is public; self-host with `image: { url }` until then. There is no golden snapshot yet; benchmarks are not yet reproducible on reference hardware ([#8](https://github.com/dev-dami/inbash-js/issues/8)).
-
-The full list is in the [changelog](CHANGELOG.md).
+[Runtime](packages/inbash) · [React](packages/react) · [Kernel adapters](docs/content/docs/kernels.mdx) · [Architecture](ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
