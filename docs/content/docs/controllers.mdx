@@ -93,4 +93,4 @@ Each controller change and its events are committed together with a gap-free `se
 
 ## Errors
 
-Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. `leader-lost` is reserved for multi-tab operation, which is designed but not built: today one tab owns a scope and nothing produces it.
+Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. A follower receives `leader-lost` when its [leader changes or a relayed call times out](/docs/browser-limits#tabs-per-scope).
