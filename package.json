@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "pnpm -r build",
+    "check:static": "pnpm -r build && git diff --exit-code HEAD -- packages/inbash/src/version.ts && pnpm -r run typecheck && pnpm check:pkg && pnpm check:graph && pnpm treeshake && pnpm smoke:consumer && pnpm --filter docs run check:apis",
     "check:pkg": "pnpm -r --filter \"./packages/*\" exec publint --strict && pnpm -r --filter \"./packages/*\" exec attw --pack --profile esm-only",
     "treeshake": "node scripts/treeshake.mjs",
     "typecheck": "pnpm -r --parallel run typecheck",
