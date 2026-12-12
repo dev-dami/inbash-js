@@ -89,9 +89,9 @@ The tab crashed at 08:57, during the 08:55 run of `flight-search`, and reopened 
 
 A run that starts writes `lease_tab` (this tab) and `lease_until` (now plus `leaseMs`, 30 s). While the process runs, the tab renews the lease every `leaseMs / 3`, 10 s. Neither value is a boot option.
 
-Recovery leaves runs with an unexpired lease alone. With [multiple tabs](/docs/browser-limits#tabs-per-scope), a new leader can recover expired runs after a handover.
+A normal reopen leaves runs with an unexpired lease alone. After a snapshot restore, the scheduler also recovers running jobs owned by another tab, even if their leases are still valid. During a [leader change](/docs/browser-limits#tabs-per-scope), this can interrupt a run and trigger a retry before its lease expires.
 
-The failure case is a tab that is alive but stops renewing: a frozen main thread, or a hidden tab throttled hard enough to miss three heartbeats. Its lease expires while its process is still running. Once multi-tab lands, if another tab takes over in that window, recovery marks the run `interrupted` and starts the next attempt. **For a moment two attempts of the same fire run at once.** The primary key does not prevent this, because the second attempt is a different row.
+The failure case is a tab that is alive but stops renewing: a frozen main thread, or a hidden tab throttled hard enough to miss three heartbeats. Its lease expires while its process is still running. If another tab takes over in that window, recovery marks the run `interrupted` and starts the next attempt. **For a moment two attempts of the same fire run at once.** The primary key does not prevent this, because the second attempt is a different row.
 
 When the first tab next tries to renew, it finds the row no longer leased to it and emits `job.lease-lost` with the job and its process id. Listen for it if a double run matters:
 

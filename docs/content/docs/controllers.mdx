@@ -93,4 +93,4 @@ Each controller change and its events are committed together with a gap-free `se
 
 ## Errors
 
-Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. A follower receives `leader-lost` when its [leader changes or a relayed call times out](/docs/browser-limits#tabs-per-scope).
+Verbs reject with a `ControllerError` whose `code` is one of `invalid-transition`, `cancelled`, `unsupported`, `leader-lost`, `machine-down`, `timeout` or `not-found`. On a [leader change](/docs/browser-limits#tabs-per-scope), the follower marks its non-terminal controller snapshots as `failed` with `leader-lost`. It resends pending controller verbs to the new leader. A relayed call that goes unanswered for 30 seconds rejects with `leader-lost`.
